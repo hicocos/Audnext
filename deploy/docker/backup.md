@@ -12,13 +12,15 @@
   umask 077
   backup_dir="$HOME/audnext-backup-$(date +%Y%m%d-%H%M%S)"
   mkdir -m 700 "$backup_dir"
-  project=$(docker inspect -f '{{ index .Config.Labels "com.docker.compose.project" }}' "$(docker compose ps -q api)")
+  api=$(docker compose ps -q api)
+  project=$(docker inspect -f '{{ index .Config.Labels "com.docker.compose.project" }}' "$api")
+  image=$(docker inspect -f '{{.Image}}' "$api")
   git rev-parse HEAD > "$backup_dir/REVISION"
   docker compose stop
   for volume in pg-data media postgres-secrets owner-secrets api-secrets worker-secrets smtp-secrets tls edge-logs; do
     docker volume inspect "${project}_${volume}" >/dev/null
     docker run --rm --network none --mount "type=volume,src=${project}_${volume},dst=/data,readonly" \
-      --entrypoint tar "audnext-local:$project" --numeric-owner -cpf - -C /data . > "$backup_dir/$volume.tar"
+      --entrypoint tar "$image" --numeric-owner -cpf - -C /data . > "$backup_dir/$volume.tar"
   done
   (cd "$backup_dir" && sha256sum REVISION *.tar > SHA256SUMS)
   docker compose up -d
@@ -37,12 +39,14 @@
   set -eu
   read -r -p '备份目录的完整路径：' backup_dir
   (cd "$backup_dir" && sha256sum --check SHA256SUMS)
-  docker compose build
+  bash deploy/docker/pull-image.sh
   docker compose create
-  project=$(docker inspect -f '{{ index .Config.Labels "com.docker.compose.project" }}' "$(docker compose ps -aq api)")
+  api=$(docker compose ps -aq api)
+  project=$(docker inspect -f '{{ index .Config.Labels "com.docker.compose.project" }}' "$api")
+  image=$(docker inspect -f '{{.Image}}' "$api")
   for volume in pg-data media postgres-secrets owner-secrets api-secrets worker-secrets smtp-secrets tls edge-logs; do
     docker run --rm -i --network none --mount "type=volume,src=${project}_${volume},dst=/data" \
-      --entrypoint sh "audnext-local:$project" -ec \
+      --entrypoint sh "$image" -ec \
       'test -z "$(ls -A /data)" && tar --numeric-owner -xpf - -C /data' < "$backup_dir/$volume.tar"
   done
   docker compose up -d

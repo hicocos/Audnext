@@ -18,10 +18,10 @@ Audnext 是基于 Rust 与 PostgreSQL 构建的开源有声书服务器，面向
 git clone https://github.com/hicocos/Audnext.git
 cd Audnext
 mkdir -p library
-docker compose up -d --build
+bash deploy/docker/pull-image.sh && docker compose up -d
 ```
 
-首次构建会下载依赖并编译服务端。启动后打开 [https://localhost:8443](https://localhost:8443)。创建首位管理员、挂载有声书目录及使用自己的域名，请见 [Docker 部署指南](deploy/docker/README.md)。
+GitHub Actions 为 Linux amd64 和 arm64 提前构建镜像。安装时只下载当前提交对应的镜像。启动后打开 [https://localhost:8443](https://localhost:8443)。创建首位管理员、挂载有声书目录及使用自己的域名，请见 [Docker 部署指南](deploy/docker/README.md)。
 
 ## 在主机上从源码构建
 

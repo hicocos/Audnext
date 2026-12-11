@@ -5,8 +5,8 @@ x-logging: &logging
     max-file: "3"
 
 x-app: &app
-  image: audnext-local:${COMPOSE_PROJECT_NAME:-audnext}
-  pull_policy: never
+  image: ${AUDNEXT_IMAGE:-ghcr.io/hicocos/audnext:main}
+  pull_policy: missing
   init: true
   read_only: true
   cap_drop: [ALL]
@@ -27,8 +27,6 @@ x-library: &library
 services:
   prepare:
     <<: *app
-    build:
-      context: .
     user: "0:0"
     cap_add: [CHOWN, DAC_OVERRIDE, FOWNER]
     network_mode: none

@@ -1,6 +1,6 @@
 # 用 Docker Compose 运行 Audnext
 
-在 Linux 主机上安装 Docker Engine 和当前版 Compose 插件。书库扫描需要宿主内核支持 `openat2`（Linux 5.6 起提供）。首次启动会从源码构建 Web、API 和后台 worker，使用 PostgreSQL 17 保存账号和书库数据。请为首次构建留出下载依赖、编译 Rust 和存放镜像的空间。[Docker Compose 安装说明](https://docs.docker.com/compose/install/) · [内核接口说明](https://man7.org/linux/man-pages/man2/openat2.2.html)
+在 Linux 主机上准备 Docker Engine、当前版 Compose 插件、Git、Bash、curl 和 Python 3。书库扫描需要宿主内核支持 `openat2`（Linux 5.6 起提供）。GitHub Actions 在 Linux amd64 和 arm64 上分别构建并启动验证 Web、API 和 worker。安装脚本按 Docker 服务端架构获取当前提交对应的镜像，数据库使用 PostgreSQL 17。[Docker Compose 安装说明](https://docs.docker.com/compose/install/) · [内核接口说明](https://man7.org/linux/man-pages/man2/openat2.2.html)
 
 ## 启动
 
@@ -8,11 +8,13 @@
 git clone https://github.com/hicocos/Audnext.git
 cd Audnext
 mkdir -p library
-docker compose up -d --build
+bash deploy/docker/pull-image.sh && docker compose up -d
 docker compose ps -a
 ```
 
 在安装 Docker 的机器上打开 [https://localhost:8443](https://localhost:8443)。默认监听本机回环地址，首次安装使用为该实例生成的自签名证书，浏览器会提示核对证书。若 Docker 跑在远程 Linux 主机，可从自己电脑用 SSH 转发 8443 端口后访问 localhost，或按下文配置域名。
+
+安装脚本优先使用与当前 Git 提交对应的 GHCR 镜像，注册表不可用时从公开的 GitHub Release 下载并校验 SHA-256。重复执行会复用已校验提交和架构的本地镜像。已有源码版实例可在原项目目录按下方「从 GitHub 更新」操作。[镜像构建记录](https://github.com/hicocos/Audnext/actions/workflows/docker.yml)
 
 ## 创建首位管理员
 
@@ -74,7 +76,7 @@ AB_APP_TRUST_DIR=/srv/audnext/app-trust
 AB_APP_PORT=8444
 ```
 
-运行 `docker compose up -d --build` 后，App 使用同一主机名和新端口，提交设备证书与登录令牌。App 端口沿用 `AB_HTTPS_BIND`。通过反向代理对外提供 App 服务时，应将此端口按 TCP 透传。更新吊销列表后运行 `docker compose restart edge`。[设备证书与吊销说明](../stage8/README.md#app-播放入口与下载组)
+运行 `docker compose up -d` 后，App 使用同一主机名和新端口，提交设备证书与登录令牌。App 端口沿用 `AB_HTTPS_BIND`。通过反向代理对外提供 App 服务时，应将此端口按 TCP 透传。更新吊销列表后运行 `docker compose restart edge`。[设备证书与吊销说明](../stage8/README.md#app-播放入口与下载组)
 
 ## 日常维护
 
@@ -83,6 +85,11 @@ AB_APP_PORT=8444
 | 查看服务及初始化任务 | `docker compose ps -a` |
 | 查看启动故障 | `docker compose logs --tail=80` |
 | 停止，再使用原有数据启动 | `docker compose down`，随后 `docker compose up -d` |
-| 从 GitHub 更新 | 完成备份后执行 `git pull --ff-only` 和 `docker compose up -d --build` |
+| 从 GitHub 更新 | 完成备份后在原项目目录执行 `git pull --ff-only && bash deploy/docker/pull-image.sh && docker compose up -d` |
 
 请在同一项目目录、使用同一 Compose 项目名管理实例。数据库、扫描入库的音轨与封面、转码产物和安装密钥保存在 Docker 命名卷中。`docker compose down -v` 会删除该项目的命名卷。做停机备份时，保留该项目的命名卷，尤其是 `pg-data`、`media` 和各密钥卷（包括 MFA 和 SMTP），同时保存原始书库、`.env` 与自有证书。[源码部署的停机备份与恢复步骤](backup.md)
+
+
+## 开发时从本地源码构建镜像
+
+如需测试自己的改动，先执行 `docker build -t audnext-local:dev .`，然后在当前项目的 `.env` 中设置 `AUDNEXT_IMAGE=audnext-local:dev`，再运行 `docker compose up -d`。使用自己的镜像仓库时，也可通过 `AUDNEXT_IMAGE` 指定完整标签或镜像摘要。
