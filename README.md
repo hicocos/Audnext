@@ -1,6 +1,6 @@
 # Audnext
 
-Audnext 是一个自托管的有声书库。管理员可以扫描自己的音频目录、整理书目并邀请读者加入。读者在网页上找书、收藏和管理书单，通过受信客户端播放并同步进度。
+Audnext 是基于 Rust 与 PostgreSQL 构建的开源有声书服务器，面向个人、家庭及多人共享的自托管场景。管理员可以自动扫描多个书库、整理元数据并邀请读者加入。读者可以在桌面或手机网页上搜索中文书目、收藏和管理书单，通过受信客户端播放并跨设备同步进度。
 
 ## 功能
 
@@ -29,3 +29,7 @@ bash web/build.sh "$PWD/web/dist"
 | 为客户端对接接口 | [OpenAPI 契约](api/openapi.json) · [Linux 离线参考客户端](clients/offline/README.md) |
 | 配置 Web 或更新中文字体 | [Web 构建说明](web/README.md) |
 | 打包发行、备份和恢复 | [发行与运维](deploy/stage8/README.md) |
+
+## 许可证
+
+[GNU Affero General Public License v3.0](LICENSE)
