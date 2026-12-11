@@ -26,7 +26,7 @@
 
 | 字段 | 规则 |
 | --- | --- |
-| `name` | 1–48 个字符，格式与插件 ID 相同 |
+| `name` | 1–48 个 ASCII 字符，以小写字母开头，后续使用小写字母、数字和单个连字符 |
 | `limit` | 1–100 的整数，决定默认条数和调用上限 |
 | `sort` | `title_asc`、`title_desc`、`duration_asc`、`duration_desc`。同值按书目 ID 升序，时长缺失排在末尾 |
 | `match` | 可省略。可声明最多 8 个 `{ "field": "…", "operator": "…", "value": "…" }`，各条件均须满足 |
@@ -43,7 +43,11 @@
 | `duration_ms` | 整数或 `null` |
 | `availability` | `available`、`processing` 或 `unavailable` |
 
-使用现有 B Bearer 访问令牌调用。以下示例把返回的 JSON 保存为文件。
+## 调用读取接口
+
+使用 Audnext 原生访问令牌调用 `GET /extensions/{id}/{endpoint}`。`id` 为已开启的插件包 ID，`endpoint` 为包中声明的端点名称。请求必须带 `Authorization: Bearer <access_token>`，网页会话 Cookie、刷新令牌和 Audiobookshelf 凭据不能用于此接口。
+
+例如，安装并开启示例包后，可以把 `books` 端点的结果保存为文件。
 
 ```sh
 curl --fail --silent --show-error \
@@ -52,9 +56,34 @@ curl --fail --silent --show-error \
   -o books.json
 ```
 
-可选参数 `limit` 只能下调条数，`library_id` 按书库 UUID 缩小范围，`q` 增加一个在 `catalog` 检索的 `contains` 条件。其他参数和重复参数会被拒绝。响应包含 `items` 和 `has_more`。`items` 中的每个对象只包含端点配置映射的字段。条数或 1 MiB 的书目 JSON 上限截断结果时，`has_more` 为 `true`。v1 返回一个有界结果集。
+| 可选查询参数 | 规则 |
+| --- | --- |
+| `limit` | 省略时使用端点的 `limit`，传入值须在 1 到该上限之间 |
+| `library_id` | 小写连字符 UUID。按指定书库缩小结果范围，调用者读不到该书库时结果为空 |
+| `q` | 1–128 字符，首尾无空白且不含控制字符。追加一个 `catalog` 的 `contains` 条件，与清单中的条件同时生效 |
 
-停用、卸载或不存在的端点返回 `404`。已开启端点的请求必须携带 Bearer 凭据，即使同时登录了网页版。单次查询始终按调用者的读权限限制结果。
+编码后的查询串上限为 2,048 字节。接口拒绝未知或重复参数。成功返回 `200`，其中 `items` 只包含调用者有权读取的已发布书目，每条书目的键由端点的 `fields` 决定。条数或 1 MiB 的书目 JSON 预算截断结果时，`has_more` 为 `true`。v1 没有游标或后续页。
+
+示例包的 `books` 端点返回形如以下的 JSON。
+
+```json
+{
+  "items": [
+    {
+      "id": "10000000-0000-4000-8000-000000000001",
+      "library": "10000000-0000-4000-8000-000000000002",
+      "book_title": "示例书目",
+      "author_names": ["示例作者"],
+      "labels": ["科幻"]
+    }
+  ],
+  "has_more": false
+}
+```
+
+接口在验证凭据前检查路径和启用状态。插件或端点不存在、停用或已卸载时返回 `404 NOT_FOUND`。请求期间插件修订变化也可能返回 `404`。对已启用端点，缺少有效 Bearer 返回 `401 UNAUTHENTICATED`，查询参数无效返回 `400 INVALID_REQUEST`，系统容量或依赖暂不可用返回 `503 TEMPORARY_UNAVAILABLE`。`HEAD` 使用同样的鉴权和查询规则，返回状态和响应头。
+
+完整请求和响应结构见 [Audnext OpenAPI 规范](../../api/openapi.json)中的 `/extensions/{id}/{endpoint}`。
 
 ## 管理 API
 

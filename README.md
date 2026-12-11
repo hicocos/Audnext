@@ -26,7 +26,7 @@ bash web/build.sh "$PWD/web/dist"
 | 我想做什么 | 入口 |
 | --- | --- |
 | 邀请读者、开通会员和配置通知 | [账号与通知](docs/accounts.md) |
-| 为客户端对接接口 | [OpenAPI 契约](api/openapi.json) · [Linux 离线参考客户端](clients/offline/README.md) |
+| 为客户端对接接口 | [API 接入指南](api/README.md) · [原生 OpenAPI](api/openapi.json) · [Audiobookshelf 兼容 API](api/audiobookshelf.openapi.json) |
 | 配置 Web 或更新中文字体 | [Web 构建说明](web/README.md) |
 | 打包发行、备份和恢复 | [发行与运维](deploy/stage8/README.md) |
 
