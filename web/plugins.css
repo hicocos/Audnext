@@ -1,0 +1,48 @@
+.library-app #plugins-view { max-inline-size: 64rem; margin-inline: auto; }
+.library-app .plugin-heading { align-items: end; margin-bottom: 1.5rem; }
+.library-app .plugin-heading h1 { margin: .3rem 0 0; }
+.library-app .plugin-back { background: transparent; color: var(--library-muted); padding-inline: 0; border: 0; }
+.library-app .plugin-toolbar { display: flex; flex-wrap: wrap; gap: .75rem; align-items: center; justify-content: space-between;
+  padding-block: .8rem; border-block: 1px solid var(--library-line); }
+.library-app #plugin-filters { display: flex; gap: .25rem; }
+.library-app #plugin-filters button { border: 0; background: transparent; padding-inline: .85rem; }
+.library-app #plugin-filters [aria-pressed=true] { background: var(--library-wash); color: var(--library-accent); font-weight: 650; }
+.library-app #plugin-search { inline-size: min(100%, 15rem); }
+.library-app #plugin-status:empty, .library-app #plugin-dialog-status:empty { display: none; }
+.library-app .plugin-list { display: grid; gap: .85rem; margin-block: 1.3rem; }
+.library-app .plugin-card { display: grid; grid-template-columns: auto 1fr auto; align-items: center; gap: 1.3rem;
+  padding: clamp(1rem, 3vw, 1.8rem); border: 1px solid var(--library-line); border-radius: .75rem; background: var(--library-paper); }
+.library-app .plugin-mark { height: 3.75rem; width: 3.75rem; border-radius: .7rem; display: grid; place-items: center;
+  font: bold 1.5rem/1 Georgia, serif; color: var(--library-accent); background: var(--library-wash); }
+.library-app .plugin-mark[data-builtin=true] { color: #ffedc5; background: #394b3d; box-shadow: inset 0 -.3rem #827755; letter-spacing: -.08em; }
+.library-app .plugin-card h2 { margin: .15rem 0 .35rem; }
+.library-app .plugin-byline, .library-app .plugin-card small, .library-app .plugin-card p, .library-app .plugin-empty { color: var(--library-muted); }
+.library-app .plugin-card p { margin: 0; }
+.library-app .plugin-controls { display: grid; gap: .25rem; justify-items: end; }
+.library-app .plugin-controls button { border: 0; background: transparent; }
+.library-app .plugin-switch { display: flex; align-items: center; gap: .45rem; }
+.library-app .plugin-switch::before { content: ''; width: 2rem; height: 1.15rem; border-radius: 2rem;
+  background: radial-gradient(circle at .59rem 50%, white .39rem, transparent .43rem), #65716c; }
+.library-app .plugin-switch[aria-checked=true]::before { background: radial-gradient(circle at 1.42rem 50%, white .39rem, transparent .43rem), #326549; }
+.library-app #plugin-dialog { width: min(32rem, calc(100vw - 2rem)); max-height: 85dvh; overflow-y: auto;
+  padding: clamp(1rem, 3vw, 1.7rem); background: var(--library-paper); color: var(--library-ink); border: 1px solid var(--library-line); border-radius: .75rem; }
+.library-app #plugin-dialog::backdrop { background: rgb(17 25 21 / 54%); }
+.library-app #plugin-dialog header { display: flex; align-items: center; justify-content: space-between; gap: .75rem; margin-bottom: 1rem; }
+.library-app #plugin-dialog h2 { margin: 0; }
+.library-app #plugin-dialog h3 { margin-top: 1.2rem; }
+.library-app #plugin-dialog-body > button { margin: .4rem .5rem .3rem 0; }
+.library-app .plugin-file-label { display: block; margin-bottom: .5rem; }
+.library-app #plugin-file { inline-size: 100%; }
+.library-app .plugin-guide { margin-top: 1.2rem; }
+.library-app .plugin-address, .library-app .plugin-endpoints { display: block; background: var(--library-wash); border-radius: .35rem; padding: .7rem 1rem; }
+.library-app .plugin-endpoints { list-style: none; }
+.library-app .plugin-endpoints small { display: block; }
+.library-app .plugin-endpoints li + li { border-top: 1px solid var(--library-line); margin-top: .5rem; padding-top: .5rem; }
+.library-app #plugin-dialog .plugin-danger { color: var(--app-error); }
+@media (max-width: 38rem) {
+  .library-app .plugin-card { grid-template-columns: auto 1fr; gap: .75rem; align-items: start; }
+  .library-app .plugin-mark { width: 2.8rem; height: 2.8rem; font-size: 1.15rem; }
+  .library-app .plugin-controls { grid-column: 1/-1; display: flex; justify-content: space-between;
+    padding-top: .4rem; border-top: 1px solid var(--library-line); }
+  .library-app #plugin-search { inline-size: 100%; }
+}

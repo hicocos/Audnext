@@ -1,0 +1,738 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta name="app-release" content="WEB_RELEASE">
+  <!-- REVIEW_PREVIEW -->
+  <meta http-equiv="Content-Security-Policy" content="media-src 'none'; object-src 'none'">
+  <meta charset="utf-8">
+  <meta name="referrer" content="no-referrer">
+  <script src="/ASSETS/invite-link.js"></script>
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+  <meta name="theme-color" media="(prefers-color-scheme: light)" content="#fffdf8">
+  <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#202a25">
+  <title>Audnext</title>
+  <link rel="icon" href="/ASSETS/app-icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/ASSETS/fonts/chinese.css">
+  <link rel="stylesheet" href="/ASSETS/styles.css">
+  <!-- DESIGN_THEME -->
+  <link rel="stylesheet" href="/ASSETS/dock.css">
+  <link rel="stylesheet" href="/ASSETS/invite-registration.css">
+  <link rel="stylesheet" href="/ASSETS/plugins.css">
+  <script type="module" src="/ASSETS/app.js"></script>
+  <script type="module" src="/ASSETS/dock.js"></script>
+</head>
+<body class="library-app">
+  <a class="skip-link" href="#main-content">跳到主要内容</a>
+  <header class="site-header">
+    <div class="site-header-inner">
+      <a id="site-home" class="site-brand" href="/">
+        <span class="brand-mark" aria-hidden="true"></span>
+        <span id="site-name">Audnext</span>
+      </a>
+      <div id="library-scope" class="library-scope" hidden>
+        <label for="search-library">当前书库</label>
+        <select id="search-library" disabled><option>正在读取授权书库…</option></select>
+      </div>
+      <div class="site-header-actions">
+        <details id="account-menu" hidden>
+          <summary id="account-menu-toggle">账户</summary>
+          <div class="account-menu-panel">
+            <span id="account-menu-name" hidden></span>
+            <button id="open-personal" type="button">账户与设备</button>
+            <button id="open-downloads" type="button">下载中心</button>
+            <button id="open-operations" type="button" hidden>运营工作台</button>
+            <button id="open-plugins" type="button" hidden>插件中心</button>
+            <button id="refresh" type="button">刷新会话</button>
+            <button id="logout" type="button">退出登录</button>
+          </div>
+        </details>
+      </div>
+    </div>
+  </header>
+  <main id="main-content" tabindex="-1">
+    <p id="session-loading" role="status">正在检查登录状态…</p>
+    <p id="site-announcement" class="site-banner" hidden></p>
+    <p id="site-maintenance" class="site-banner" hidden>维护中，暂停接受新的加入、App 播放和下载。</p>
+    <div id="sign-in" class="sign-in-layout" hidden>
+      <section id="login-panel" class="sign-in-panel" aria-labelledby="login-heading">
+        <h1 id="login-heading" tabindex="-1">登录书库</h1>
+        <div id="login-status"><p id="status" role="status" aria-live="polite"></p></div>
+        <form id="login" method="post" hidden>
+          <fieldset>
+            <legend class="visually-hidden">登录信息</legend>
+            <label>账号 <input required name="username" autocomplete="username" autocapitalize="none" autocorrect="off" maxlength="256"></label>
+            <label>密码 <input required name="password" type="password" autocomplete="current-password" maxlength="2048"></label>
+            <details id="login-options" class="login-options">
+              <summary>管理员验证与设备选项</summary>
+              <div id="login-second-factor">
+                <label>管理员验证码 <input name="second_factor" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" autocomplete="one-time-code" aria-describedby="second-factor-help"></label>
+                <p id="second-factor-help" class="secondary-text">管理员请输入验证器中的 6 位验证码。</p>
+              </div>
+              <label>设备名称 <input required name="device" value="网页浏览器" maxlength="128"></label>
+              <label><input name="fresh_device" type="checkbox"> 作为新设备登录</label>
+            </details>
+            <button type="submit">登录</button>
+          </fieldset>
+        </form>
+        <div id="registration-entry" hidden>
+          <p id="registration-summary" class="secondary-text" hidden></p>
+          <button id="open-registration" type="button" aria-controls="registration-panel" hidden></button>
+        </div>
+      </section>
+      <section id="registration-panel" class="sign-in-panel" aria-labelledby="registration-heading" hidden>
+        <h1 id="registration-heading" tabindex="-1"></h1>
+        <form id="join-form" method="post" autocomplete="off" novalidate>
+          <fieldset>
+            <legend class="visually-hidden">注册信息</legend>
+            <div>
+              <label><span id="registration-invite-label">邀请码</span>
+                <input id="registration-invite" type="password" name="invite" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" enterkeyhint="next">
+              </label>
+            </div>
+            <div>
+              <label>账号名
+                <input id="registration-username" required name="username" autocomplete="username" autocapitalize="none" autocorrect="off" spellcheck="false" maxlength="256" enterkeyhint="next">
+              </label>
+            </div>
+            <div>
+              <label>密码
+                <input id="registration-password" required name="password" type="password" autocomplete="new-password" maxlength="2048" aria-describedby="registration-password-help" enterkeyhint="next">
+              </label>
+              <p id="registration-password-help" class="secondary-text">至少 12 个字符。</p>
+            </div>
+            <div>
+              <label>邮箱（选填）
+                <input id="registration-email" name="email" type="email" autocomplete="email" autocapitalize="none" spellcheck="false" maxlength="254" aria-describedby="registration-email-help" enterkeyhint="done">
+              </label>
+              <p id="registration-email-help" class="secondary-text">登录后可在「账户与设备」中验证邮箱，接收服务通知。</p>
+            </div>
+          </fieldset>
+          <p id="registration-status" class="site-banner" role="status"></p>
+          <button type="submit">创建账号</button>
+        </form>
+        <button id="return-to-login" type="button">返回登录</button>
+      </section>
+      <section id="grace-panel" class="sign-in-panel membership-panel" aria-labelledby="grace-heading" hidden>
+        <h1 id="grace-heading" tabindex="-1">账号已到期</h1>
+        <div id="grace-renewal"></div>
+        <button id="leave-grace" type="button">返回登录</button>
+      </section>
+      <aside id="sign-in-help" class="sign-in-help" tabindex="-1" aria-labelledby="sign-in-help-heading">
+        <h2 id="sign-in-help-heading">登录帮助</h2>
+        <section id="signed-out-tools" hidden aria-label="账户恢复">
+          <details name="login-help">
+            <summary>使用恢复码重设密码</summary>
+            <form id="recover-form">
+              <label>账号 <input required name="username" autocomplete="username"></label>
+              <label>密码恢复码 <input required name="code" autocomplete="off" type="password"></label>
+              <label>新密码 <input required name="password" autocomplete="new-password" type="password" minlength="12"></label>
+              <button>重设密码</button>
+            </form>
+          </details>
+          <details id="enroll-entry" name="login-help">
+            <summary>绑定或恢复管理员验证器</summary>
+            <form id="enroll-form">
+              <label>管理员账号 <input required name="username" autocomplete="username"></label>
+              <label>当前密码 <input required name="password" autocomplete="current-password" type="password"></label>
+              <label>绑定或恢复码 <input required name="code" autocomplete="off" type="password"></label>
+              <button>生成验证器密钥</button>
+            </form>
+            <pre id="enrollment-result" aria-live="polite"></pre>
+          </details>
+          <p id="signed-out-status" role="status" aria-live="polite"></p>
+        </section>
+        <p id="standard-login-help" class="secondary-text">账号与登录问题请联系书库管理员。</p>
+        <p id="preview-login-help" class="secondary-text" hidden>使用审阅账号登录，也可<a href="/">浏览公开书目</a>。</p>
+      </aside>
+    </div>
+    <div id="account" hidden>
+      <div id="account-status"></div>
+      <p id="account-data-status" role="status" aria-live="polite"></p>
+      <nav id="library-tabs" aria-label="书库视图" hidden></nav>
+      <section id="listening-home" aria-labelledby="home-heading">
+        <h1 id="home-heading" class="visually-hidden" tabindex="-1">书库首页</h1>
+        <button id="home-search" class="dock-search" type="button">搜索书名、作者或演播者</button>
+        <p id="home-status" role="status"></p>
+        <section id="continue-panel" class="home-shelf" aria-labelledby="continue-heading" hidden>
+          <div class="section-heading">
+            <h2 id="continue-heading" tabindex="-1">继续收听</h2>
+            <button id="reload-home" type="button">刷新</button>
+          </div>
+          <ul id="continue-list" aria-labelledby="continue-heading"></ul>
+          <p id="continue-policy" class="secondary-text" hidden>收听请使用 App</p>
+        </section>
+        <section id="home-library" class="home-shelf" aria-labelledby="home-library-heading">
+          <div class="section-heading">
+            <h2 id="home-library-heading">最近入藏</h2>
+            <button id="home-browse" type="button">全部书目</button>
+          </div>
+          <ul id="home-books" class="book-grid shelf-track" aria-labelledby="home-library-heading"></ul>
+        </section>
+        <section id="home-series" class="home-shelf" aria-labelledby="home-series-heading" hidden>
+          <div class="section-heading"><h2 id="home-series-heading">继续系列</h2></div>
+          <ul id="home-series-books" class="book-grid shelf-track" aria-labelledby="home-series-heading"></ul>
+        </section>
+        <section id="home-progress" class="home-shelf" aria-labelledby="home-progress-heading" hidden>
+          <div class="section-heading"><h2 id="home-progress-heading">收听概况</h2></div>
+          <dl id="home-counts">
+            <div><dt>书库书目</dt><dd id="home-total"></dd></div>
+            <div><dt>收听中</dt><dd id="home-in-progress"></dd></div>
+            <div><dt>已听完</dt><dd id="home-completed"></dd></div>
+          </dl>
+        </section>
+        <details id="featured-books" class="disclosure" hidden>
+          <summary>精选与专题</summary>
+          <form id="featured-filter" class="form-grid">
+            <label>专题 <input name="topic" maxlength="120" type="search"></label>
+            <button>查询精选</button>
+          </form>
+          <ul id="featured-list" class="record-list" aria-live="polite"></ul>
+          <button id="more-featured" type="button" hidden>更多精选</button>
+        </details>
+      </section>
+      <section id="collection-view" hidden aria-labelledby="collection-heading">
+        <div class="page-heading"><h1 id="collection-heading" tabindex="-1">我的收藏与书单</h1></div>
+        <div id="collection-content"></div>
+      </section>
+      <section id="download-view" hidden aria-labelledby="download-heading">
+        <div class="page-heading"><h1 id="download-heading" tabindex="-1">下载中心</h1></div>
+        <div class="app-panel">
+          <h2>书目附件</h2>
+          <p id="download-info">在书目详情查看可下载的文件。下载权限由管理员按书库分配。</p>
+          <button id="download-browse" class="primary-button" type="button">浏览书目</button>
+        </div>
+        <ul id="download-list" class="record-list app-panel" hidden></ul>
+      </section>
+      <section id="catalog-view" hidden aria-labelledby="catalog-heading">
+        <div id="browse-view">
+          <div class="page-heading catalog-heading"><h1 id="catalog-heading" tabindex="-1">书架</h1></div>
+          <form id="search" aria-label="书目搜索">
+            <div class="search-fields">
+              <label for="query" class="visually-hidden">关键词</label>
+              <input id="query" type="search" enterkeyhint="search" maxlength="128" placeholder="书名、作者或演播者">
+              <button type="submit">搜索</button>
+            </div>
+          </form>
+          <div id="catalog-tools" class="catalog-tools">
+            <button id="search-filter-summary" type="button" aria-haspopup="dialog">筛选与排序</button>
+            <div id="catalog-layout" role="group" aria-label="书架显示方式">
+              <button id="catalog-covers" type="button" aria-pressed="false">封面</button>
+              <button id="catalog-list" type="button" aria-pressed="false">列表</button>
+            </div>
+          </div>
+          <p id="catalog-filters-active" class="secondary-text"></p>
+          <p id="catalog-status" role="status"></p>
+          <ul id="books" class="book-grid" aria-label="书目"></ul>
+          <div id="catalog-pagination" class="actions"></div>
+        </div>
+        <section id="book-detail" aria-labelledby="book-detail-title" hidden></section>
+      </section>
+      <section id="entity-view" hidden aria-labelledby="entity-heading">
+        <div class="page-heading"><h1 id="entity-heading" tabindex="-1"></h1></div>
+        <ul id="entities" class="entity-list" aria-live="polite"></ul>
+        <div id="entity-pagination" class="actions"></div>
+      </section>
+      <section id="operations-view" hidden aria-labelledby="operations-heading">
+        <div class="page-heading">
+          <h1 id="operations-heading" tabindex="-1">运营工作台</h1>
+          <div class="actions admin-shortcuts" id="admin-shortcuts" role="group" aria-label="管理员快捷入口" hidden>
+            <button id="open-invites" type="button" class="primary-button" aria-controls="admin-invites">邀请管理</button>
+            <button id="open-account-management" type="button" aria-controls="admin-access">账号管理</button>
+            <button id="open-points-policy" type="button" aria-controls="admin-points-policy">积分设置</button>
+            <button id="open-download-group" type="button" aria-controls="admin-download-group">管理书库下载组</button>
+            <button id="manage-plugins" type="button">插件中心</button>
+            <button id="open-smtp" type="button" aria-controls="admin-smtp">SMTP 发信</button>
+            <button id="open-mail-templates" type="button" aria-controls="admin-mail-templates">邮件模板</button>
+          </div>
+        </div>
+        <details id="admin-tools" class="disclosure" hidden>
+          <summary>站点与账号运营</summary>
+          <div class="section-heading">
+            <div class="actions">
+              <button id="refresh-admin" type="button">刷新运营数据</button>
+              <button id="more-admin-libraries" type="button" hidden>加载更多书库</button>
+            </div>
+            <p id="admin-status" role="status" aria-live="polite"></p>
+          </div>
+          <details id="admin-invites" class="nested-disclosure" name="admin-tool">
+            <summary>邀请管理</summary>
+            <div class="admin-registration">
+              <p id="invite-registration" role="status">正在读取注册模式…</p>
+              <button id="open-registration-settings" type="button" hidden>设置注册模式</button>
+            </div>
+            <form class="form-grid" id="invite-form" aria-describedby="invite-scope">
+              <label>书库范围 <select name="library_id" required disabled></select></label>
+              <label>注册码有效期（小时） <input required name="hours" type="number" inputmode="numeric" min="1" max="720" value="24" aria-describedby="invite-code-duration"></label>
+              <p id="invite-code-duration" class="form-wide secondary-text">从签发起计算，此期限内可使用注册码。</p>
+              <label>注册后账号有效期 <select name="membership_term">
+                <option value="permanent">长期</option><option value="limited">限时（按天）</option>
+              </select></label>
+              <label id="invite-membership-days" hidden>账号天数（从注册起）
+                <input name="membership_days" type="number" inputmode="numeric" min="1" max="3650" required disabled>
+              </label>
+              <label>每份可用次数 <input required name="uses" type="number" inputmode="numeric" min="1" max="1000" value="1"></label>
+              <label>签发份数 <input required name="quantity" type="number" inputmode="numeric" min="1" max="50" value="1"></label>
+              <p class="form-wide secondary-text" id="invite-scope"></p>
+              <button type="submit" disabled>签发邀请</button>
+            </form>
+            <p class="admin-message" id="invite-issue-status" role="status"></p>
+            <section class="admin-issued" id="invite-issued" aria-labelledby="invite-issue-heading" hidden>
+              <div class="section-heading">
+                <h3 id="invite-issue-heading" tabindex="-1">本次签发</h3>
+                <button id="dismiss-invite-codes" type="button">清除本次邀请码</button>
+              </div>
+              <p class="secondary-text">邀请码和链接仅在本次签发时显示。复制后请发给受邀者。</p>
+              <ul class="admin-records" id="invite-codes"></ul>
+            </section>
+            <div class="section-heading admin-list-heading">
+              <h3>已签发邀请</h3>
+              <div class="actions admin-list-controls">
+                <label>邀请状态 <select id="invite-filter">
+                  <option value="">全部</option><option value="active">可领取</option><option value="expired">已过期</option>
+                  <option value="exhausted">已用完</option><option value="revoked">已撤销</option>
+                </select></label>
+                <button id="refresh-invites" type="button">刷新邀请</button>
+              </div>
+            </div>
+            <p class="secondary-text" id="invite-stats"></p>
+            <p class="admin-message" id="invite-list-status" role="status"></p>
+            <ul class="admin-records" id="invite-list"></ul>
+            <button id="more-invites" type="button" hidden>更多邀请</button>
+          </details>
+          <details id="admin-points-policy" class="nested-disclosure membership-panel" name="admin-tool">
+            <summary>积分设置</summary>
+            <p class="secondary-text">关闭后暂停加分、扣分和积分续期，余额与记录仍可查看。账号期限照常计算，可在账号管理中手动续期。</p>
+            <form id="points-policy-form" class="form-grid" method="post">
+              <fieldset class="form-wide form-grid" disabled>
+                <legend class="visually-hidden">全局积分规则</legend>
+                <label><input name="enabled" type="checkbox"> 开启积分</label>
+                <label>每服务日所需积分 <input name="points_per_day" type="number" inputmode="numeric" min="1" max="2147483647" value="1" required></label>
+                <button type="submit">保存积分设置</button>
+              </fieldset>
+            </form>
+            <p id="points-policy-status" class="admin-message" role="status"></p>
+            <button id="reload-points-policy" type="button">刷新积分设置</button>
+          </details>
+          <details id="admin-smtp" class="nested-disclosure mail-panel" name="admin-tool">
+            <summary>SMTP 发信</summary>
+            <form id="smtp-form" method="post" autocomplete="off" hidden>
+              <fieldset class="form-grid" disabled>
+                <legend class="visually-hidden">SMTP 设置</legend>
+                <label class="form-wide"><input name="enabled" type="checkbox"> 启用邮件发送</label>
+                <label>发件邮箱 <input name="from_address" type="email" maxlength="254" autocapitalize="none" spellcheck="false"></label>
+                <label>授权码 <input name="password" type="password" autocomplete="new-password" maxlength="1024" aria-describedby="smtp-password-help"></label>
+                <p id="smtp-password-help" class="form-wide secondary-text">留空保留已保存的授权码。</p>
+                <label id="smtp-clear-password" class="form-wide" hidden><input name="clear_password" type="checkbox"> 保存时清除授权码</label>
+                <label>SMTP 服务器 <input name="host" type="text" maxlength="253" autocapitalize="none" spellcheck="false"></label>
+                <label>端口 <input name="port" type="number" inputmode="numeric" min="1" max="65535" value="465" required></label>
+                <label>加密方式
+                  <select name="security"><option value="tls">隐式 TLS</option><option value="starttls">STARTTLS</option></select>
+                </label>
+                <details id="smtp-advanced" class="form-wide mail-disclosure">
+                  <summary>高级认证设置</summary>
+                  <label><input name="auth" type="checkbox" checked> 使用 SMTP 认证</label>
+                  <label>认证用户名（选填） <input name="username" type="text" maxlength="254" autocapitalize="none" spellcheck="false" aria-describedby="smtp-username-help"></label>
+                  <p id="smtp-username-help" class="secondary-text">留空使用发件邮箱作为用户名。</p>
+                </details>
+                <button type="submit">保存 SMTP 设置</button>
+              </fieldset>
+            </form>
+            <p id="smtp-status" class="admin-message" role="status"></p>
+            <button id="reload-smtp" type="button" hidden>重试读取 SMTP 设置</button>
+            <section id="smtp-test" class="mail-subsection" aria-labelledby="smtp-test-heading" hidden>
+              <h3 id="smtp-test-heading">测试邮件</h3>
+              <p id="smtp-test-help" class="secondary-text"></p>
+              <form id="smtp-test-form" method="post" autocomplete="off">
+                <fieldset class="form-grid" disabled>
+                  <legend class="visually-hidden">发送测试邮件</legend>
+                  <label>测试收件邮箱
+                    <input name="to" type="email" required maxlength="254" autocomplete="off" autocapitalize="none" spellcheck="false" aria-describedby="smtp-test-help" enterkeyhint="send">
+                  </label>
+                  <button type="submit">发送测试邮件</button>
+                </fieldset>
+              </form>
+              <p id="smtp-test-status" class="admin-message" role="status"></p>
+            </section>
+          </details>
+          <details id="admin-mail-templates" class="nested-disclosure mail-panel" name="admin-tool">
+            <summary>邮件模板</summary>
+            <form id="mail-template-form" method="post" autocomplete="off" hidden>
+              <fieldset class="form-grid" disabled>
+                <legend class="visually-hidden">编辑邮件模板</legend>
+                <label>邮件类型 <select id="mail-template-kind"></select></label>
+                <p id="mail-template-state" class="form-wide secondary-text"></p>
+                <label class="form-wide">邮件标题 <input name="subject" required></label>
+                <label class="form-wide">邮件正文 <textarea name="body" rows="6" required></textarea></label>
+                <p id="mail-template-code-help" class="form-wide secondary-text" hidden>邮箱验证邮件的正文须保留验证码变量。</p>
+                <details id="mail-template-variables" class="form-wide mail-disclosure">
+                  <summary>插入变量</summary>
+                  <p class="secondary-text">选择后会插入到最近编辑的位置。发信时会自动填入对应内容。</p>
+                  <div id="mail-variable-buttons" class="actions"></div>
+                </details>
+                <details id="mail-template-preview" class="form-wide mail-disclosure">
+                  <summary>示例预览</summary>
+                  <div class="mail-preview">
+                    <div class="mail-paper">
+                      <div class="mail-paper-brand">
+                        <span class="mail-paper-wave" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></span>
+                        Audnext
+                      </div>
+                      <div class="mail-paper-content">
+                        <h3 id="mail-preview-subject"></h3>
+                        <p id="mail-preview-body"></p>
+                      </div>
+                      <div class="mail-paper-footer">
+                        此邮件由 Audnext 自动发送。<br>
+                        <a href="/" target="_blank" rel="noopener">访问 Audnext</a>
+                      </div>
+                    </div>
+                  </div>
+                </details>
+                <div class="actions form-wide">
+                  <button type="submit">保存模板</button>
+                  <button id="restore-mail-template" type="button">恢复默认</button>
+                </div>
+                <div id="restore-mail-confirm" class="form-wide mail-confirm" hidden>
+                  <p>恢复后将使用站点默认的标题和正文。</p>
+                  <div class="actions">
+                    <button id="cancel-mail-restore" type="button">取消</button>
+                    <button id="confirm-mail-restore" type="button">确认恢复</button>
+                  </div>
+                </div>
+              </fieldset>
+            </form>
+            <p id="mail-template-status" class="admin-message" role="status" tabindex="-1"></p>
+            <button id="reload-mail-templates" type="button" hidden>重试读取模板</button>
+          </details>
+          <details id="admin-access" class="nested-disclosure" name="admin-tool">
+            <summary>账号管理</summary>
+            <form id="account-search-form" class="actions admin-search">
+              <label>查找账号 <input type="search" name="q" maxlength="128" autocomplete="off" spellcheck="false" autocapitalize="none" enterkeyhint="search"></label>
+              <button type="submit">查找</button>
+              <button id="clear-account-search" type="button" hidden>显示全部</button>
+            </form>
+            <p class="admin-message" id="admin-user-status" role="status"></p>
+            <section id="admin-member-points" class="membership-panel" aria-labelledby="member-points-heading" hidden>
+              <div class="section-heading">
+                <h3 id="member-points-heading" tabindex="-1"></h3>
+                <button id="reload-member-points" type="button">刷新账号积分</button>
+              </div>
+              <p id="member-points-summary"></p>
+              <p id="member-points-note" class="secondary-text" hidden></p>
+              <p id="member-points-status" class="admin-message" role="status"></p>
+              <form id="adjust-points-form" class="form-grid" method="post">
+                <fieldset class="form-wide form-grid" disabled>
+                  <legend>调整积分</legend>
+                  <label>操作 <select name="direction"><option value="add">增加</option><option value="subtract">扣除</option></select></label>
+                  <label>积分数 <input name="amount" type="number" inputmode="numeric" min="1" max="9007199254740991" required></label>
+                  <label class="form-wide">调整原因 <input name="reason" maxlength="400" required aria-describedby="points-reason-help">
+                    <span id="points-reason-help" class="secondary-text">最多 200 字，原因会记入积分记录。</span>
+                  </label>
+                  <button type="submit">确认调整</button>
+                </fieldset>
+              </form>
+              <form id="extend-membership-form" class="form-grid" method="post" hidden>
+                <fieldset class="form-wide form-grid" disabled>
+                  <legend>手动延长服务</legend>
+                  <label>延长天数 <input name="days" type="number" inputmode="numeric" min="1" max="3650" required></label>
+                  <button type="submit">确认延长（免扣分）</button>
+                </fieldset>
+              </form>
+              <h4>积分与续期记录</h4>
+              <ul id="member-points-events" class="admin-records"></ul>
+            </section>
+            <ul class="admin-records" id="admin-users" aria-label="账号"></ul>
+            <button id="more-users" type="button" hidden>更多账号</button>
+            <pre id="issued-reset" aria-live="polite"></pre>
+            <h3 id="grant-heading" class="admin-list-heading" tabindex="-1">书库权限</h3>
+            <form class="form-grid" id="grant-form" aria-labelledby="grant-heading" aria-describedby="grant-scope">
+              <label>账号 <select name="user_id" required></select></label>
+              <label>书库 <select name="library_id" required></select></label>
+              <label><input type="checkbox" name="read"> 浏览</label>
+              <label><input type="checkbox" name="play"> App 播放</label>
+              <label><input type="checkbox" name="edit"> 编辑</label>
+              <label><input type="checkbox" name="manage"> 管理书库</label>
+              <label><input type="checkbox" name="publish"> 发布与隐藏</label>
+              <p class="form-wide secondary-text" id="grant-scope">所选权限仅适用于指定账号和书库。下载权限在书库下载组中单独管理。</p>
+              <button type="submit">保存书库权限</button>
+              <p class="form-wide admin-message" id="grant-result" role="status"></p>
+            </form>
+          </details>
+          <details id="admin-download-group" class="nested-disclosure" name="admin-tool">
+            <summary>书库下载组</summary>
+            <p id="download-group-help">为有书库浏览权限的账号授予下载权限。勾选加入，取消勾选撤销，保存后生效。</p>
+            <form class="form-grid" id="download-group-form" aria-describedby="download-group-help">
+              <label>账号 <select name="user_id" required></select></label>
+              <label>书库 <select name="library_id" required></select></label>
+              <p class="form-wide" id="download-group-status" aria-live="polite">请选择账号和书库</p>
+              <label><input type="checkbox" name="enabled" disabled> 加入下载组</label>
+              <button type="submit" disabled>保存下载组</button>
+              <p class="form-wide" id="download-group-result" role="status"></p>
+            </form>
+            <button id="more-download-group-users" type="button" hidden>加载更多账号</button>
+          </details>
+          <details id="admin-rules" class="nested-disclosure" name="admin-tool">
+            <summary>站点规则</summary>
+            <form class="form-grid" id="registration-form" aria-describedby="registration-help">
+              <label>注册模式 <select name="registration" disabled><option value="closed">关闭注册</option><option value="invite">仅限邀请</option><option value="open">开放注册</option></select></label>
+              <button type="submit" disabled>保存注册模式</button>
+              <p class="form-wide secondary-text" id="registration-help">设置新账号的注册方式。维护模式期间暂停注册。</p>
+              <p class="form-wide admin-message" id="registration-result" role="status"></p>
+            </form>
+            <form class="form-grid" id="rules-form">
+              <output name="version" class="form-wide"></output>
+              <label>站名 <input name="name" required maxlength="100"></label>
+              <label class="form-wide">公告 <textarea name="announcement" maxlength="500"></textarea></label>
+              <label>帮助 <input name="help" maxlength="300"></label>
+              <label>联系 <input name="contact" maxlength="200"></label>
+              <label>默认授权书库 <select name="default_library"></select></label>
+              <label><input name="maintenance" type="checkbox"> 开启维护模式</label>
+              <details class="form-wide nested-disclosure">
+                <summary>使用限额与后台队列</summary>
+                <div class="form-grid">
+                  <label>每人设备 <input name="device_limit" type="number" min="1" max="100" required></label>
+                  <label>每人同时在 App 播放 <input name="playback_limit" type="number" min="1" max="100" required></label>
+                  <label>每人同时下载 <input name="download_limit" type="number" min="1" max="20" required></label>
+                  <label>下载租期（秒） <input name="download_seconds" type="number" min="10" max="1800" required></label>
+                  <label>扫描排队 <input name="scan_queue" type="number" min="1" max="1000" required></label>
+                  <label>转码排队 <input name="transcode_queue" type="number" min="1" max="1000" required></label>
+                  <label>同步批次 <input name="sync_batch" type="number" min="1" max="100" required></label>
+                  <label>管理批次 <input name="admin_batch" type="number" min="1" max="50" required></label>
+                </div>
+              </details>
+              <button>保存站点规则</button>
+            </form>
+          </details>
+          <details class="nested-disclosure" name="admin-tool">
+            <summary>审计记录</summary>
+            <div class="form-grid">
+              <label>审计动作 <input id="audit-action" maxlength="64"></label>
+              <label>审计对象编号 <input id="audit-object" maxlength="36"></label>
+              <button id="load-audit" type="button">查看运营审计</button>
+            </div>
+            <ul id="audit-events"></ul>
+            <button id="more-audit" type="button" hidden>更多审计记录</button>
+          </details>
+        </details>
+        <details id="scan-section" class="disclosure" hidden>
+          <summary>扫描管理</summary>
+          <form id="scan" class="form-grid">
+            <label>书库 <select id="scan-library" required></select></label>
+            <label>模式 <select id="scan-mode"><option value="incremental">增量</option><option value="full">全量</option></select></label>
+            <button id="submit-scan" type="submit">提交扫描</button>
+          </form>
+          <p id="scan-result" role="status" aria-live="polite"></p>
+        </details>
+        <div id="operations-content"></div>
+      </section>
+      <section id="plugins-view" hidden aria-labelledby="plugins-heading">
+        <div class="page-heading plugin-heading">
+          <div><button id="plugins-back" type="button" class="plugin-back">‹ 运营工作台</button>
+            <h1 id="plugins-heading" tabindex="-1">插件中心</h1></div>
+          <button type="button" class="primary-button" id="plugin-upload">上传插件包</button>
+        </div>
+        <div class="plugin-toolbar">
+          <div id="plugin-filters" role="group" aria-label="按启用状态筛选">
+            <button type="button" data-filter="all" aria-pressed="true">全部</button>
+            <button type="button" data-filter="enabled" aria-pressed="false">已启用</button>
+            <button type="button" data-filter="disabled" aria-pressed="false">已停用</button>
+          </div>
+          <input type="search" id="plugin-search" aria-label="搜索插件名称或作者" placeholder="搜索插件或作者">
+        </div>
+        <p id="plugin-status" role="status" aria-live="polite"></p>
+        <div id="plugin-list" class="plugin-list"></div>
+        <dialog id="plugin-dialog" aria-labelledby="plugin-dialog-title">
+          <header><h2 id="plugin-dialog-title"></h2><button id="plugin-dialog-close" type="button">关闭</button></header>
+          <div id="plugin-dialog-body"></div><p id="plugin-dialog-status" role="status" aria-live="polite"></p>
+        </dialog>
+      </section>
+      <details id="catalog-editor" hidden></details>
+      <section id="personal-view" hidden aria-labelledby="personal-heading">
+        <div class="page-heading">
+          <div><h1 id="personal-heading" tabindex="-1">账户与设备</h1><p id="personal-account"></p></div>
+        </div>
+        <section class="app-panel membership-panel" aria-labelledby="personal-membership-heading">
+          <h2 id="personal-membership-heading">服务期限与积分</h2>
+          <div id="personal-renewal"></div>
+          <button id="reload-personal-membership" type="button">刷新服务期限与积分</button>
+        </section>
+        <details id="reader-email" class="disclosure mail-panel" name="personal-tool" hidden>
+          <summary>邮箱与邮件通知</summary>
+          <div id="reader-email-content" hidden>
+            <dl id="reader-email-state" class="mail-addresses" tabindex="-1">
+              <div><dt>当前邮箱</dt><dd id="reader-current-email"></dd></div>
+              <div id="reader-pending-email-row" hidden><dt>待验证邮箱</dt><dd id="reader-pending-email"></dd></div>
+              <div id="reader-email-notifications-row" hidden><dt>邮件通知</dt><dd id="reader-email-notifications"></dd></div>
+            </dl>
+            <p id="reader-email-availability" class="secondary-text" hidden>书库暂无法发送邮件。已收到的有效验证码仍可验证。</p>
+            <form id="reader-email-bind" method="post">
+              <fieldset class="form-grid" disabled>
+                <legend class="visually-hidden">设置邮箱</legend>
+                <label><span id="reader-email-label">邮箱地址</span>
+                  <input name="email" type="email" maxlength="254" required autocomplete="email" autocapitalize="none" spellcheck="false" enterkeyhint="send">
+                </label>
+                <button id="reader-email-bind-submit" type="submit">发送验证码</button>
+              </fieldset>
+            </form>
+            <section id="reader-email-verification" class="mail-subsection" aria-labelledby="reader-email-verify-heading" hidden>
+              <h3 id="reader-email-verify-heading" tabindex="-1">验证邮箱</h3>
+              <p id="reader-email-code-help" class="secondary-text">请使用最新收到的 6 位验证码，有效期 15 分钟。换绑成功前，当前邮箱继续保留。</p>
+              <form id="reader-email-verify" method="post" autocomplete="off">
+                <fieldset class="form-grid" disabled>
+                  <legend class="visually-hidden">邮箱验证码</legend>
+                  <label>验证码
+                    <input name="code" required type="text" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" aria-describedby="reader-email-code-help" enterkeyhint="done">
+                  </label>
+                  <button type="submit">验证邮箱</button>
+                </fieldset>
+              </form>
+              <button id="reader-email-resend" type="button">重发验证码</button>
+            </section>
+            <div id="reader-email-actions" class="actions mail-subsection" hidden>
+              <button id="reader-email-toggle" type="button" hidden></button>
+              <button id="reader-email-remove" type="button">移除邮箱</button>
+            </div>
+            <div id="reader-email-remove-confirm" class="mail-confirm" hidden>
+              <p id="reader-email-remove-help">移除后，当前邮箱和待验证邮箱都会清空。</p>
+              <div class="actions">
+                <button id="reader-email-cancel-remove" type="button">取消</button>
+                <button id="reader-email-confirm-remove" type="button" aria-describedby="reader-email-remove-help">确认移除</button>
+              </div>
+            </div>
+          </div>
+          <p id="reader-email-status" class="mail-status" role="status"></p>
+          <button id="reload-reader-email" type="button" hidden>重试读取邮箱状态</button>
+        </details>
+        <section class="app-panel" aria-labelledby="device-heading">
+          <div class="section-heading">
+            <h2 id="device-heading">我的设备</h2>
+            <button id="logout-others" type="button">撤销其他设备</button>
+          </div>
+          <ul id="devices" class="record-list"></ul>
+          <button id="more-devices" type="button" hidden>更多设备</button>
+        </section>
+        <details id="personal-tools" class="disclosure" name="personal-tool">
+          <summary>密码与安全</summary>
+          <form id="password-form" class="form-grid">
+            <label>当前密码 <input required type="password" name="current_password" autocomplete="current-password"></label>
+            <label>新密码 <input required type="password" name="new_password" minlength="12" autocomplete="new-password"></label>
+            <button>修改密码</button>
+          </form>
+          <button id="load-events" type="button">查看我的安全事件</button>
+          <ul id="security-events" class="record-list"></ul>
+        </details>
+        <details class="disclosure" name="personal-tool">
+          <summary>显示设置</summary>
+          <form id="preferences-form" class="form-grid">
+            <label>主题 <select name="theme"><option value="system">跟随系统</option><option value="light">浅色</option><option value="dark">深色</option></select></label>
+            <label>字号（%） <input required type="number" name="font_size" min="80" max="150" value="100"></label>
+            <button>保存偏好</button>
+          </form>
+        </details>
+        <details class="disclosure" name="personal-tool">
+          <summary>个人数据与注销</summary>
+          <div class="actions">
+            <button id="export-request" type="button">申请个人数据导出</button>
+            <button id="export-refresh" type="button">查询导出状态</button>
+            <a id="export-link" hidden>下载我的数据</a>
+            <button id="export-next" type="button" hidden>生成下一卷</button>
+          </div>
+          <p id="export-state" role="status"></p>
+          <p id="closure-state"></p>
+          <button id="close-account" type="button" hidden>申请注销账号</button>
+        </details>
+        <details class="disclosure" name="personal-tool">
+          <summary>反馈与通知</summary>
+          <form id="feedback-form" class="form-grid">
+            <label>反馈类型 <select name="category"><option value="general">一般反馈</option><option value="playback">App 播放问题</option><option value="metadata">章节或元数据错误</option><option value="dispute">内容争议</option></select></label>
+            <label class="form-wide">反馈 <textarea required name="message" maxlength="2000"></textarea></label>
+            <button>提交反馈</button>
+          </form>
+          <div class="actions">
+            <button id="load-feedback" type="button">查看我的反馈</button>
+            <button id="load-notifications" type="button">查看站内通知</button>
+          </div>
+          <ul id="feedback-list" class="record-list"></ul>
+          <button id="more-feedback" type="button" hidden>更多反馈</button>
+          <ul id="notification-list" class="record-list"></ul>
+          <button id="more-notifications" type="button" hidden>更多通知</button>
+        </details>
+      </section>
+    </div>
+    <dialog id="search-filters" aria-labelledby="search-filter-heading">
+      <form id="catalog-filter-form">
+        <div class="section-heading">
+          <h2 id="search-filter-heading">筛选与排序</h2>
+          <button id="close-search-filters" type="button" autofocus>关闭</button>
+        </div>
+        <div class="form-grid">
+          <label>作者 <select id="search-author"><option value="">全部作者</option></select></label>
+          <label>演播者 <select id="search-narrator"><option value="">全部演播者</option></select></label>
+          <label>系列 <select id="search-series"><option value="">全部系列</option></select></label>
+          <label>状态 <select id="search-availability"><option value="">全部状态</option><option value="available">可用</option><option value="processing">处理中</option><option value="unavailable">暂不可用</option></select></label>
+          <label>排序 <select id="search-sort"><option value="title">书名</option><option value="relevance">相关程度</option><option value="volume">卷序</option><option value="approximate">相关程度（拼写容错）</option></select></label>
+        </div>
+        <p id="filter-status" role="status"></p>
+        <div class="catalog-filter-actions">
+          <button id="reset-search-filters" type="button">清空</button>
+          <button type="submit">应用</button>
+        </div>
+      </form>
+    </dialog>
+    <footer id="site-support" class="site-support" hidden>
+      <p id="site-help" hidden></p>
+      <p id="site-contact" hidden></p>
+    </footer>
+    <dialog id="feedback-dialog" aria-labelledby="feedback-heading">
+      <h2 id="feedback-heading">提交反馈</h2>
+      <p id="feedback-context"></p>
+      <form id="context-feedback-form">
+        <label>反馈类型 <select name="category"><option value="general">一般反馈</option><option value="playback">App 播放问题</option><option value="metadata">章节或元数据错误</option><option value="dispute">内容争议</option></select></label>
+        <label>反馈 <textarea required name="message" maxlength="2000"></textarea></label>
+        <button>提交反馈</button>
+        <button id="close-feedback-dialog" type="button">关闭</button>
+      </form>
+      <p id="context-feedback-status" role="status"></p>
+    </dialog>
+    <noscript>登录需要启用 JavaScript。</noscript>
+  </main>
+  <nav id="guest-dock" class="library-dock guest-dock" aria-label="登录导航" hidden>
+    <a id="public-browse" href="/" data-icon="books" hidden>浏览样书</a>
+    <a id="guest-login-link" href="#login-heading" data-icon="login" aria-current="location">登录</a>
+    <a id="login-help-link" href="#sign-in-help" data-icon="help">登录帮助</a>
+  </nav>
+  <template id="membership-renewal-template">
+    <dl class="membership-facts" hidden>
+      <div><dt>服务截止</dt><dd data-expiry></dd></div>
+      <div><dt>积分余额</dt><dd data-balance></dd></div>
+      <div data-grace-row hidden><dt>宽限期注销日期</dt><dd data-grace-end></dd></div>
+      <div><dt>兑换标准</dt><dd data-rate></dd></div>
+    </dl>
+    <p data-guidance class="secondary-text"></p>
+    <form data-quote class="membership-form" method="post" hidden>
+      <label>续期天数 <input name="days" type="number" inputmode="numeric" min="1" max="3650" value="1" required></label>
+      <button type="submit">核对续期费用</button>
+    </form>
+    <form data-confirm class="membership-confirm" method="post" autocomplete="off" hidden>
+      <fieldset>
+        <legend data-confirm-heading tabindex="-1">确认积分续期</legend>
+        <p data-quote-details></p>
+        <label data-password hidden>再次输入密码
+          <input name="password" type="password" autocomplete="off" maxlength="2048" disabled>
+        </label>
+        <div class="actions">
+          <button type="submit" class="primary-button">确认扣分并续期</button>
+          <button data-cancel type="button">返回修改</button>
+        </div>
+      </fieldset>
+    </form>
+    <p data-status class="membership-status" role="status"></p>
+  </template>
+  <nav id="account-dock" class="library-dock" aria-label="书库导航" hidden>
+    <button id="open-home" type="button" data-icon="home" aria-controls="listening-home" aria-current="page">首页</button>
+    <button id="open-catalog" type="button" data-icon="books" aria-controls="catalog-view">书架</button>
+    <button id="open-search" type="button" data-icon="search" aria-controls="catalog-view">搜索</button>
+    <button id="open-collection" type="button" data-icon="bookmark" aria-controls="collection-view" aria-label="我的收藏与书单">我的</button>
+  </nav>
+</body>
+</html>

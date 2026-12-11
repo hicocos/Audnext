@@ -1,0 +1,31 @@
+# Audnext
+
+Audnext 是一个自托管的有声书库。管理员可以扫描自己的音频目录、整理书目并邀请读者加入。读者在网页上找书、收藏和管理书单，通过受信客户端播放并同步进度。
+
+## 功能
+
+- **书库管理**：扫描本地音频，管理封面、章节、作者、演播者和系列，按书库分配访问权限。
+- **邀请与会员**：生成邀请链接，分别设置邀请码有效期、使用次数和注册后的会员期限，支持积分续期。
+- **邮件通知**：管理员配置 SMTP，可直接使用中文默认模板，也可自定义验证、欢迎、续期和到期提醒等邮件。
+- **播放与下载**：App 通过独立的 mTLS 入口播放，公开 Web 入口禁播。读者获得相应书库的下载组授权后才能下载。
+- **插件中心**：按需启用 Audiobookshelf 兼容接口，也可安装第三方声明式插件，按读者已有权限提供书目查询。[插件格式与示例](docs/plugins/README.md) · [Audiobookshelf 兼容范围](docs/plugins/audiobookshelf.md)
+
+## 从源码构建
+
+在 Linux 上准备 C 编译和链接工具、Rust 1.96.0、Node.js 24.23.0、Python 3 和 curl。仓库固定了 Rust 依赖及 TypeScript 编译器版本，首次构建需要下载依赖。
+
+```bash
+cargo build --release --locked --workspace
+bash web/build.sh "$PWD/web/dist"
+```
+
+构建生成 `target/release/audiobook-api`、`target/release/audiobook-worker` 和 `web/dist/`。前两者沿用既有二进制名称。部署还需 PostgreSQL 17、Nginx、FFmpeg 和 FFprobe。数据库角色、首次管理员初始化、HTTPS 与媒体目录设置见[单机部署指南](deploy/README.md)。
+
+## 文档
+
+| 我想做什么 | 入口 |
+| --- | --- |
+| 邀请读者、开通会员和配置通知 | [账号与通知](docs/accounts.md) |
+| 为客户端对接接口 | [OpenAPI 契约](api/openapi.json) · [Linux 离线参考客户端](clients/offline/README.md) |
+| 配置 Web 或更新中文字体 | [Web 构建说明](web/README.md) |
+| 打包发行、备份和恢复 | [发行与运维](deploy/stage8/README.md) |

@@ -1,0 +1,603 @@
+[hidden] { display: none !important; }
+
+.library-app :where(input, textarea, select, button) { font: inherit; }
+.library-app :where(button, summary) { cursor: pointer; }
+.library-app button:disabled { cursor: default; }
+.library-app :where(pre, .description) { white-space: pre-wrap; overflow-wrap: anywhere; }
+
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+.library-app .reader-tools,
+.library-app .personal-collection,
+.library-app .personal-favorites,
+.library-app .personal-list-form,
+.library-app .personal-pick-list {
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
+}
+
+.library-app .reader-completion {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0 .85rem;
+  padding-block: .3rem;
+  border-block-start: 1px solid var(--library-line, currentColor);
+}
+
+.library-app .reader-completion label,
+.library-app .reader-rows label {
+  min-block-size: 44px;
+}
+
+.library-app .reader-completion label,
+.library-app :is(.reader-tools, .personal-collection, .personal-favorites, .personal-list-form, .personal-pick-list)
+  :is(button, summary) {
+  touch-action: manipulation;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.library-app :is(.reader-tools, .personal-collection, .personal-favorites, .personal-list-form, .personal-pick-list) button {
+  min-block-size: 44px;
+  max-inline-size: 100%;
+  white-space: normal;
+}
+
+.library-app :is(.reader-tools, .personal-collection, .personal-favorites, .personal-list-form, .personal-pick-list)
+  button:active:not(:disabled) {
+  transform: scale(.98);
+}
+
+.library-app .reader-status {
+  margin-block: .4rem;
+  overflow-wrap: anywhere;
+}
+
+.library-app .reader-status:empty {
+  position: absolute;
+  margin: 0;
+}
+
+.library-app .personal-list-actions:empty {
+  display: none;
+}
+
+.library-app .reader-form.actions,
+.library-app .personal-list-form.actions {
+  align-items: end;
+}
+
+.library-app .reader-form label,
+.library-app .personal-list-form label {
+  flex: 1 1 13rem;
+}
+
+.library-app .reader-form input,
+.library-app .personal-list-form input {
+  font-size: 1rem;
+}
+
+.library-app .personal-list-form .reader-status {
+  flex-basis: 100%;
+}
+
+.library-app .reader-tools .reader-rows,
+.library-app .personal-pick-list {
+  padding: 0;
+  list-style: none;
+  margin-block: .65rem;
+}
+
+.library-app .reader-rows > li,
+.library-app .personal-pick-list > li {
+  padding-block: .65rem;
+  border-block-start: 1px solid var(--library-line, currentColor);
+  overflow-wrap: anywhere;
+}
+
+.library-app .reader-note {
+  margin-block: 0 .5rem;
+  white-space: pre-wrap;
+}
+
+.library-app .reader-actions,
+.library-app .personal-list-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: .45rem;
+  align-items: center;
+  margin-block: .4rem;
+}
+
+.library-app .reader-secondary {
+  color: var(--library-muted, currentColor);
+}
+
+.library-app .reader-history .reader-rows > li {
+  display: grid;
+  gap: .2rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.library-app #collection-content > .personal-collection {
+  padding-block: 0;
+  margin-block-end: .5rem;
+}
+
+.library-app .personal-collection > .personal-list {
+  border-block-start: 0;
+}
+
+.library-app .personal-list > summary {
+  min-block-size: 44px;
+}
+
+.library-app .personal-list > summary > h3 {
+  min-inline-size: 0;
+  margin: 0;
+}
+
+.library-app .personal-entries > li,
+.library-app .personal-pick-list > li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  column-gap: .85rem;
+}
+
+.library-app .personal-pick-list {
+  flex-basis: 100%;
+}
+
+.library-app .personal-pick-list > li > span,
+.library-app .personal-entries .personal-book {
+  flex: 1 1 14rem;
+  min-inline-size: 0;
+}
+
+.library-app .personal-entries .personal-book {
+  text-align: start;
+  border-color: transparent;
+  background: transparent;
+  padding-inline: 0;
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 32rem) {
+  .library-app .personal-entries .personal-book {
+    flex-basis: 100%;
+  }
+}
+
+.library-app .admin-shortcuts {
+  justify-content: start;
+  margin-block-start: .25rem;
+}
+
+.library-app #sign-in:has(#grace-panel:not([hidden])) {
+  grid-template-columns: minmax(0, 29rem);
+}
+
+.library-app .membership-panel {
+  overflow-wrap: anywhere;
+}
+
+.library-app #admin-member-points {
+  padding: clamp(.85rem, 3vw, 1.25rem);
+  margin-block: 1rem;
+  border: 1px solid var(--library-line);
+  border-radius: var(--app-radius);
+}
+
+.library-app .membership-panel :is(button, summary) {
+  touch-action: manipulation;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.library-app .membership-panel :is(input:not([type="checkbox"]), select) {
+  font-size: max(16px, 1rem);
+}
+
+.library-app .membership-facts {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 9.5rem), 1fr));
+  gap: .75rem 1rem;
+  margin-block: .8rem 1rem;
+}
+
+.library-app .membership-facts dt {
+  color: var(--library-muted);
+  font-size: .88rem;
+}
+
+.library-app .membership-facts dd {
+  margin: .15rem 0 0;
+  font-weight: 580;
+  font-variant-numeric: tabular-nums;
+}
+
+.library-app .membership-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: .65rem;
+  margin-block: .75rem;
+}
+
+.library-app .membership-panel .membership-form label {
+  flex: 0 1 11rem;
+}
+
+.library-app .membership-panel .membership-form button {
+  margin: 0;
+}
+
+.library-app .membership-panel fieldset {
+  padding: .8rem;
+  margin: 0;
+  border: 1px solid var(--library-line);
+  border-radius: var(--app-radius);
+}
+
+.library-app .membership-panel legend {
+  padding-inline: .35rem;
+  font-weight: 580;
+}
+
+.library-app .membership-confirm,
+.library-app .membership-status:not(:empty) {
+  margin-block: .75rem;
+}
+
+.library-app .membership-confirm fieldset {
+  display: grid;
+  gap: .65rem;
+}
+
+.library-app .membership-confirm fieldset p {
+  margin: 0;
+}
+
+.library-app .membership-status:not(:empty) {
+  padding: .65rem .85rem;
+  border: 1px solid var(--library-line);
+  border-radius: var(--app-radius);
+}
+
+.library-app .membership-status:empty {
+  position: absolute;
+  margin: 0;
+}
+
+.library-app #leave-grace {
+  margin-block-start: .5rem;
+}
+
+.library-app #admin-tools :is(button, summary, select, input:not([type="checkbox"])) {
+  min-block-size: 44px;
+}
+
+.library-app #admin-tools :is(button, summary):active:not(:disabled),
+.library-app .admin-shortcuts button:active:not(:disabled) {
+  outline: 2px solid var(--library-focus);
+  outline-offset: -2px;
+}
+
+.library-app #admin-tools :is(input:not([type="checkbox"]), select, textarea) {
+  min-inline-size: 0;
+  max-inline-size: 100%;
+  font-size: max(16px, 1rem);
+}
+
+.library-app .admin-registration,
+.library-app .admin-issued {
+  padding: clamp(.85rem, 3vw, 1.25rem);
+  margin-block: .4rem 1rem;
+  background: var(--library-wash);
+  border: 1px solid var(--library-line);
+  border-radius: var(--app-radius);
+}
+
+.library-app .admin-registration {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: .55rem .85rem;
+}
+
+.library-app #admin-tools :is(.admin-registration, .admin-records > li) p {
+  margin: 0;
+}
+
+.library-app #admin-tools .admin-message:not(:empty) {
+  padding: .3rem .6rem;
+  border-inline-start: 2px solid var(--field-line);
+  margin-block: .5rem;
+}
+
+.library-app .admin-list-heading {
+  margin-block-start: 1.35rem;
+}
+
+.library-app .admin-list-controls,
+.library-app .admin-search {
+  align-items: end;
+}
+
+.library-app #admin-tools .admin-records {
+  list-style: none;
+  padding: 0;
+}
+
+.library-app #admin-tools .admin-records > li {
+  display: grid;
+  gap: .36rem;
+  padding-block: .75rem;
+  border-block-start: 1px solid var(--library-line);
+}
+
+.library-app .admin-records > li + li {
+  margin-block-start: 0;
+}
+
+.library-app .admin-record-heading {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .25rem .75rem;
+}
+
+.library-app .admin-invite-state {
+  padding: .1rem .5rem;
+  border-radius: var(--app-radius);
+  background: var(--library-wash);
+  color: var(--library-muted);
+  font-size: .85rem;
+}
+
+.library-app .admin-invite-state[data-state="active"] {
+  color: var(--library-on-accent);
+  background: var(--library-accent);
+}
+
+.library-app .admin-redemptions summary {
+  display: inline-flex;
+  align-items: center;
+  color: var(--library-accent);
+}
+
+.library-app .admin-redemptions summary::before {
+  content: "＋";
+  margin-inline-end: .35rem;
+}
+
+.library-app .admin-redemptions[open] summary::before {
+  content: "−";
+}
+
+.library-app #admin-tools .admin-redemptions li {
+  display: flex;
+  flex-wrap: wrap;
+  column-gap: .85rem;
+}
+
+.library-app .admin-redemptions time,
+.library-app .admin-issued time {
+  color: var(--library-muted);
+}
+
+.library-app .admin-redemptions button + button {
+  margin-inline-start: .45rem;
+}
+
+.library-app .admin-search label {
+  flex: 1 1 13rem;
+}
+
+.library-app #registration-form {
+  padding-block-end: 1rem;
+  border-block-end: 1px solid var(--library-line);
+}
+
+.library-app .mail-panel {
+  overflow-wrap: anywhere;
+}
+
+.library-app .mail-panel fieldset.form-grid {
+  margin-block: .65rem 1rem;
+  padding: 0;
+  border: 0;
+}
+
+.library-app .mail-panel fieldset :is(input:not([type="checkbox"]), select, textarea) {
+  font-size: max(16px, 1rem);
+}
+
+.library-app .mail-panel label:has(> input[type="checkbox"]),
+.library-app .mail-panel summary {
+  min-block-size: 44px;
+}
+
+.library-app .mail-panel .secondary-text {
+  margin-block: 0 .45rem;
+  font-size: .9rem;
+}
+
+.library-app .mail-disclosure {
+  border-block-start: 1px solid var(--library-line);
+}
+
+.library-app .mail-disclosure > summary {
+  display: flex;
+  align-items: center;
+  gap: .6rem;
+}
+
+.library-app .mail-disclosure > summary::before {
+  flex: none;
+  inline-size: .75rem;
+  content: "+";
+  color: var(--library-accent);
+}
+
+.library-app .mail-disclosure[open] > summary::before {
+  content: "−";
+}
+
+.library-app .mail-confirm {
+  padding: .8rem 1rem;
+  border: 1px solid var(--library-line);
+  border-radius: var(--app-radius);
+  background: var(--library-wash);
+}
+
+.library-app .mail-confirm p {
+  margin: 0;
+}
+
+/* The template editor uses the same dimensions and colors as the HTML email. */
+.library-app .mail-preview {
+  padding: 24px 12px;
+  background: #080d15;
+  font-family: Arial, "PingFang SC", "Microsoft YaHei", sans-serif;
+}
+.library-app .mail-paper {
+  box-sizing: border-box;
+  max-width: 600px;
+  margin: 0 auto;
+  border: 1px solid #283344;
+  border-radius: 18px;
+  background: #101319;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+.library-app .mail-paper-brand {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 28px 24px 24px;
+  color: #62d7ff;
+  font-size: 21px;
+  line-height: 1.3;
+  font-weight: 700;
+}
+.library-app .mail-paper-wave {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+.library-app .mail-paper-wave i {
+  width: 3px;
+  height: 8px;
+  background: currentColor;
+}
+.library-app .mail-paper-wave i:nth-child(even) { height: 14px; }
+.library-app .mail-paper-wave i:nth-child(3) { height: 20px; }
+.library-app .mail-paper-content { padding: 0 24px 28px; }
+.library-app .mail-paper h3 {
+  margin: 0 0 18px;
+  color: #f4f7fc;
+  font: 700 24px/1.35 Arial, "PingFang SC", "Microsoft YaHei", sans-serif;
+  letter-spacing: normal;
+}
+.library-app #mail-preview-body {
+  margin: 0;
+  color: #dbe3ee;
+  font-size: 16px;
+  line-height: 1.75;
+  white-space: pre-wrap;
+}
+.library-app .mail-paper-code {
+  color: #62d7ff;
+  font: bold 20px/1.4 monospace;
+  letter-spacing: 2px;
+}
+.library-app .mail-paper-date { color: #a8ddff; }
+.library-app .mail-paper-footer {
+  padding: 18px 24px 20px;
+  border-top: 1px solid #283344;
+  border-bottom: 5px solid #152c4b;
+  color: #aab8ca;
+  font-size: 13px;
+  line-height: 1.6;
+  text-align: center;
+}
+.library-app .mail-paper-footer a { color: #7fc9ff; text-decoration: underline; }
+
+.library-app .mail-confirm .actions {
+  margin-block-start: .55rem;
+}
+
+.library-app .mail-subsection {
+  margin-block-start: .9rem;
+  padding-block-start: .9rem;
+  border-block-start: 1px solid var(--library-line);
+}
+
+.library-app .mail-addresses {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr));
+  gap: .55rem 1rem;
+  margin-block: .35rem .85rem;
+}
+
+.library-app .mail-addresses dt {
+  color: var(--library-muted);
+  font-size: .88rem;
+}
+
+.library-app .mail-addresses dd {
+  margin: .15rem 0 0;
+  font-weight: 580;
+}
+
+.library-app .mail-status:not(:empty) {
+  margin-block: .65rem;
+  padding: .35rem .65rem;
+  border-inline-start: 2px solid var(--field-line);
+}
+
+.library-app .mail-panel :is(.mail-status, .admin-message):empty {
+  position: absolute;
+  margin: 0;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .library-app .mail-panel button[type="button"] {
+    transition: transform 120ms var(--app-motion-ease);
+  }
+
+  .library-app .mail-panel button[type="button"]:active:not(:disabled, :focus-visible) {
+    transform: scale(.98);
+  }
+}
+
+@media (max-width: 32rem) {
+  .library-app .admin-shortcuts button {
+    flex: 1 1 8rem;
+  }
+
+  .library-app #admin-tools label:has(input[type="checkbox"]) {
+    min-block-size: 44px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .library-app :is(#admin-tools, .admin-shortcuts) :is(button, summary, summary::after) {
+    animation: none;
+    transition: none;
+  }
+}

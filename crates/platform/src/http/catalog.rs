@@ -1,0 +1,202 @@
+use axum::{
+    Json,
+    extract::{
+        Path, Query, State,
+        rejection::{PathRejection, QueryRejection},
+    },
+    http::HeaderMap,
+};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use super::{
+    Problem,
+    auth::{Api, uuid},
+};
+use crate::pg::identity::{self, Device, Library};
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct PageQuery {
+    #[serde(default = "default_limit")]
+    pub(super) limit: usize,
+    pub(super) cursor: Option<String>,
+}
+
+pub(super) fn default_limit() -> usize {
+    50
+}
+
+#[derive(Serialize)]
+pub(super) struct Page<T> {
+    pub(super) items: Vec<T>,
+    pub(super) next_cursor: Option<String>,
+}
+
+pub(super) async fn devices(
+    State(api): State<Api>,
+    headers: HeaderMap,
+    query: Result<Query<PageQuery>, QueryRejection>,
+) -> Result<Json<Page<Device>>, Problem> {
+    let PageQuery { limit, cursor } = page_query(query)?;
+    let after = cursor.as_deref().map(device_cursor).transpose()?;
+    let (mut conn, principal, _) = api.authenticate(&headers, false, false).await?;
+    let rows = api
+        .runtime
+        .pg()
+        .measure(
+            "devices",
+            identity::devices(&mut conn, principal.user_id, after, (limit + 1) as i64),
+        )
+        .await?;
+    Ok(Json(page(rows, limit, |device| {
+        format!(
+            "d2.{}.{}",
+            device.device_id,
+            device.created_at.timestamp_micros()
+        )
+    })))
+}
+
+pub(super) async fn libraries(
+    State(api): State<Api>,
+    headers: HeaderMap,
+    query: Result<Query<PageQuery>, QueryRejection>,
+) -> Result<Json<Page<Library>>, Problem> {
+    let PageQuery { limit, cursor } = page_query(query)?;
+    let after = cursor.as_deref().map(library_cursor).transpose()?;
+    let (mut conn, principal, _) = api.authenticate(&headers, false, false).await?;
+    let rows = api
+        .runtime
+        .pg()
+        .measure(
+            "libraries",
+            identity::libraries(&mut conn, principal.user_id, after, (limit + 1) as i64),
+        )
+        .await?;
+    Ok(Json(page(rows, limit, |library| {
+        format!("l2.{}.{}", library.library_id, library.name)
+    })))
+}
+
+pub(super) async fn library(
+    State(api): State<Api>,
+    headers: HeaderMap,
+    path: Result<Path<String>, PathRejection>,
+) -> Result<Json<Library>, Problem> {
+    let Path(id) = path.map_err(|_| Problem::Invalid)?;
+    let id = uuid(&id)?;
+    let (mut conn, principal, _) = api.authenticate(&headers, false, false).await?;
+    let library = api
+        .runtime
+        .pg()
+        .measure(
+            "library",
+            identity::library(&mut conn, principal.user_id, id),
+        )
+        .await?;
+    Ok(Json(library))
+}
+
+pub(super) async fn revoke(
+    State(api): State<Api>,
+    headers: HeaderMap,
+    path: Result<Path<String>, PathRejection>,
+) -> Result<Json<Device>, Problem> {
+    let Path(id) = path.map_err(|_| Problem::Invalid)?;
+    let id = uuid(&id)?;
+    let (mut conn, principal, _) = api.authenticate(&headers, true, false).await?;
+    let device = api
+        .runtime
+        .pg()
+        .measure("revoke", identity::revoke(&mut conn, principal.user_id, id))
+        .await?;
+    Ok(Json(device))
+}
+
+pub(super) fn page_query(
+    query: Result<Query<PageQuery>, QueryRejection>,
+) -> Result<PageQuery, Problem> {
+    let Query(query) = query.map_err(|_| Problem::Invalid)?;
+    check_page(query.limit, query.cursor.as_deref())?;
+    Ok(query)
+}
+
+pub(super) fn check_page(limit: usize, cursor: Option<&str>) -> Result<(), Problem> {
+    if !(1..=100).contains(&limit)
+        || cursor.is_some_and(|cursor| !(1..=1024).contains(&cursor.chars().count()))
+    {
+        return Err(Problem::Invalid);
+    }
+    Ok(())
+}
+
+fn cursor_parts<'a>(cursor: &'a str, prefix: &str) -> Result<(Uuid, &'a str), Problem> {
+    let (id, value) = cursor
+        .strip_prefix(prefix)
+        .and_then(|rest| rest.split_once('.'))
+        .ok_or(Problem::Invalid)?;
+    Ok((uuid(id)?, value))
+}
+
+fn device_cursor(cursor: &str) -> Result<(DateTime<Utc>, Uuid), Problem> {
+    let (id, created) = cursor_parts(cursor, "d2.")?;
+    let timestamp = created.parse().map_err(|_| Problem::Invalid)?;
+    let created = DateTime::from_timestamp_micros(timestamp).ok_or(Problem::Invalid)?;
+    Ok((created, id))
+}
+
+pub(super) fn library_cursor(cursor: &str) -> Result<(&str, Uuid), Problem> {
+    let (id, name) = cursor_parts(cursor, "l2.")?;
+    if !(1..=256).contains(&name.chars().count()) || name.contains('\0') {
+        return Err(Problem::Invalid);
+    }
+    Ok((name, id))
+}
+
+pub(super) fn page<T>(mut rows: Vec<T>, limit: usize, cursor: impl Fn(&T) -> String) -> Page<T> {
+    let next_cursor = if rows.len() > limit {
+        rows.truncate(limit);
+        Some(cursor(&rows[limit - 1]))
+    } else {
+        None
+    };
+    Page {
+        items: rows,
+        next_cursor,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cursor_contains_the_last_returned_sort_key_and_is_scoped() {
+        let id = Uuid::from_u128(2);
+        let rows = ["alpha", "Café.📚", "zulu"];
+        let first = page(rows.to_vec(), 2, |name| format!("l2.{id}.{name}"));
+        assert_eq!(first.items, ["alpha", "Café.📚"]);
+        let next = first.next_cursor.unwrap();
+        assert_eq!(library_cursor(&next).unwrap(), ("Café.📚", id));
+        assert!(device_cursor(&next).is_err());
+        let next_device = format!("d2.{id}.1234567");
+        assert_eq!(
+            device_cursor(&next_device).unwrap().0.timestamp_micros(),
+            1_234_567
+        );
+        assert!(library_cursor(&next_device).is_err());
+    }
+
+    #[test]
+    fn cursor_can_carry_a_full_length_unicode_library_name() {
+        let id = Uuid::from_u128(2);
+        let name = "📚".repeat(256);
+        let cursor = format!("l2.{id}.{name}");
+        assert!(cursor.chars().count() <= 1024);
+        assert_eq!(library_cursor(&cursor).unwrap(), (name.as_str(), id));
+        assert!(library_cursor(&format!("{cursor}x")).is_err());
+        assert!(library_cursor(&format!("l2.{id}.\0")).is_err());
+    }
+}

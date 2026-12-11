@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="zh-CN" data-layout="b">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="light">
+  <meta name="description" content="浏览Audnext的公开样书，按书名、作者或分类查找。">
+  <title>Audnext</title>
+  <link rel="stylesheet" href="/ASSETS/fonts/chinese.css">
+  <link rel="stylesheet" href="/theme.css">
+  <link rel="stylesheet" href="/public.css">
+  <link rel="stylesheet" href="/ASSETS/dock.css">
+  <script type="module" src="/design.js"></script>
+  <script type="module" src="/ASSETS/dock.js"></script>
+</head>
+<body>
+  <a class="skip-link" href="#main-content">跳至主要内容</a>
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="/" data-route data-focus="brand">
+        <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>
+        <span>Audnext</span>
+      </a>
+      <div class="public-header-actions">
+        <a class="dock-search" href="/#catalog-search" data-route data-public-search data-focus="search">搜书</a>
+        <a class="button button-primary header-login" href="/app/" data-focus="login">登录</a>
+      </div>
+    </div>
+  </header>
+  <main class="container" id="main-content" tabindex="-1">
+    <noscript><p>浏览公开书目需要启用 JavaScript。</p></noscript>
+  </main>
+  <div id="announcement" class="visually-hidden" role="status" aria-atomic="true"></div>
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <span>Audnext</span>
+      <p>本站展示公开样书。收藏与书单保存在当前浏览器。</p>
+    </div>
+  </footer>
+  <nav class="library-dock" aria-label="主导航">
+    <a href="/" data-route data-nav="browse" data-focus="nav-browse" data-icon="books" aria-current="page">浏览书库</a>
+    <a href="/?view=favorites" data-route data-nav="favorites" data-focus="nav-favorites" data-icon="bookmark">收藏</a>
+    <a href="/?view=lists" data-route data-nav="lists" data-focus="nav-lists" data-icon="list">书单</a>
+    <a href="/?view=settings" data-route data-nav="settings" data-focus="nav-settings" data-icon="settings">个人设置</a>
+  </nav>
+</body>
+</html>

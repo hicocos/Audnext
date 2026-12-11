@@ -1,0 +1,20 @@
+{
+  "api": "http://127.0.0.1:8081",
+  "worker": "http://127.0.0.1:8082",
+  "ca": "/etc/audiobook/ca.pem",
+  "token_file": "/run/audiobook-secrets/monitor-token",
+  "pg_bin": "/usr/lib/postgresql/17/bin",
+  "derived_queue": true,
+  "media": "/srv/audiobook/data/media",
+  "disk": "nvme0n1",
+  "interface": "eth0",
+  "https_port": 443,
+  "logs": {
+    "api": "/var/log/audiobook-api.jsonl",
+    "worker": "/var/log/audiobook-worker.jsonl",
+    "edge": "/srv/audiobook/data/edge/nginx-access.jsonl"
+  },
+  "backup_status_file": "/srv/audiobook/data/backup-status.json",
+  "probe_result_file": "/run/audiobook-probe/latest.json",
+  "probe_max_age_s": 40
+}

@@ -1,0 +1,11 @@
+# Optional host-journal backend for sites applying a time limit to service output.
+x-journal: &journal
+  logging: !override
+    driver: journald
+
+services:
+  db: *journal
+  api: *journal
+  worker: *journal
+  migrate: *journal
+  edge: *journal

@@ -1,0 +1,294 @@
+@NGINX_USER@
+worker_processes 1;
+worker_shutdown_timeout 5s;
+pid @STATE@/nginx.pid;
+error_log @STATE@/nginx-error.log crit;
+
+events {
+    worker_connections @EDGE_CONNECTIONS@;
+}
+
+http {
+    server_tokens off;
+    types {
+        text/html html;
+        text/css css;
+        text/javascript js mjs;
+        application/manifest+json webmanifest;
+        application/json json;
+        image/svg+xml svg;
+        image/png png;
+        image/jpeg jpg jpeg;
+        image/webp webp;
+        image/avif avif;
+        image/gif gif;
+        image/x-icon ico;
+        font/woff woff;
+        font/woff2 woff2;
+        font/ttf ttf;
+        font/otf otf;
+    }
+    default_type application/octet-stream;
+
+    map $uri $web_cache {
+        default "no-cache";
+        "~^/assets/[a-f0-9]{32}/" "public, max-age=31536000, immutable";
+    }
+
+    map $request_id $edge_request_id {
+        "~^(?<id0>[0-9a-f]{8})(?<id1>[0-9a-f]{4})(?<id2>[0-9a-f]{4})(?<id3>[0-9a-f]{4})(?<id4>[0-9a-f]{12})$" $id0-$id1-$id2-$id3-$id4;
+    }
+    map $upstream_http_x_request_id $log_request_id {
+        "" $edge_request_id;
+        default $upstream_http_x_request_id;
+    }
+    map $request_method $log_method {
+        GET GET;
+        HEAD HEAD;
+        POST POST;
+        default OTHER;
+    }
+    map $status $log_result {
+        ~^2 success;
+        429 rejected;
+        ~^4 client_error;
+        default error;
+    }
+    log_format access_json escape=json
+        '{"time":"$time_iso8601","request_id":"$log_request_id","method":"$log_method",'
+        '"status":$status,"result":"$log_result","seconds":$request_time,"upstream_seconds":"$upstream_response_time",'
+        '"source_limit":"$limit_req_status","site_limit":"$limit_conn_status"}';
+    access_log @STATE@/nginx-access.jsonl access_json;
+    map "$request_method:$uri" $download_request {
+        default 0;
+        "~^GET:/api/v1/media/[^/]+/downloads/[^/]+$" 1;
+    }
+    map $request_completion $download_complete {
+        default false;
+        OK true;
+    }
+    log_format download_end '{"id":"$edge_request_id","status":"$status","complete":$download_complete,"bytes":$body_bytes_sent}';
+    limit_req_zone $binary_remote_addr zone=ab_login:1m rate=@LOGIN_RATE@r/s;
+    limit_conn_zone $server_name zone=ab_edge:1m;
+    limit_conn_zone $server_name zone=ab_media:1m;
+    limit_req_zone $binary_remote_addr zone=ab_abs_login:1m rate=@LOGIN_RATE@r/s;
+    limit_conn_zone $server_name zone=ab_plugins:1m;
+    limit_conn_zone $server_name zone=ab_plugin_media:1m;
+    map $arg_slice $authorized_range {
+        "~^[0-9]+-[0-9]+$" "bytes=$arg_slice";
+        default "";
+    }
+    map $arg_ranges $media_ranges {
+        none none;
+        default bytes;
+    }
+    map $arg_delivery $media_cache {
+        default "private, no-cache";
+        attachment "private, no-store";
+        playback "private, no-store";
+    }
+    map $arg_delivery $media_disposition {
+        default "";
+        attachment "attachment";
+    }
+    limit_req_status 429;
+    limit_conn_status 503;
+
+    upstream audiobook_api {
+        server @UPSTREAM@;
+        keepalive 8;
+    }
+
+    # The worker can connect to this socket through a private runtime directory.
+    # This hop supplies only the API-authorized Range to the static file handler.
+    server {
+        listen unix:@MEDIA_SOCKET@;
+        server_name media-internal;
+        access_log off;
+        keepalive_timeout 0;
+        etag off;
+        if_modified_since off;
+        sendfile on;
+        disable_symlinks on;
+        max_ranges 1;
+        add_header X-Request-ID $http_x_request_id always;
+        location /tracks/ { alias @MEDIA@/tracks/; error_page 404 = @media_gone; }
+        location /derived/ { alias @MEDIA@/derived/objects/; error_page 404 = @media_gone; }
+        location /covers/ { alias @MEDIA@/covers/; error_page 404 = @media_gone; }
+        location @media_gone {
+            default_type application/json;
+            add_header X-Request-ID $http_x_request_id always;
+            add_header X-Error-Code MEDIA_GONE always;
+            add_header Cache-Control no-store always;
+            return 410 '{"code":"MEDIA_GONE","message":"Selected media is unavailable","request_id":"$http_x_request_id"}';
+        }
+        location / { return 404; }
+    }
+
+@BEGIN_CLIENT_SERVER@
+    server {
+        listen @LISTEN@ ssl default_server;
+        server_name @SERVER_NAME@;
+        access_log @STATE@/nginx-access.jsonl access_json;
+        access_log @STATE@/download-completions.log download_end if=$download_request;
+        ssl_certificate @CERT@;
+        ssl_certificate_key @KEY@;
+        ssl_protocols TLSv1.2 TLSv1.3;
+@CLIENT_TLS@@PROXY_SETTINGS@        root @WEB@;
+        index index.html;
+
+        client_max_body_size @BODY_BYTES@;
+        client_body_buffer_size 16k;
+        client_body_temp_path @STATE@/client-body;
+        proxy_temp_path @STATE@/proxy;
+        client_header_timeout 5s;
+        client_body_timeout 5s;
+        send_timeout 10s;
+        keepalive_timeout 15s;
+        large_client_header_buffers 4 8k;
+
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host @SERVER_NAME@;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Audiobook-Edge-Request $edge_request_id;
+        proxy_set_header X-Audiobook-Edge-Worker $pid;
+        proxy_set_header X-Forwarded-For "";
+        proxy_set_header X-Forwarded-Host "";
+        proxy_set_header Forwarded "";
+        proxy_connect_timeout 1s;
+        proxy_send_timeout @PROXY_TIMEOUT@ms;
+        proxy_read_timeout @PROXY_TIMEOUT@ms;
+        proxy_next_upstream off;
+
+        error_page 413 = @edge_body;
+        error_page 429 = @edge_limited;
+        error_page 502 503 504 =503 @edge_unavailable;
+
+        if ($host != "@SERVER_NAME@") { return 421; }
+
+        location = /abs { return 404; }
+        location = /extensions { return 404; }
+
+        location = /abs/login {
+            limit_req zone=ab_abs_login burst=@LOGIN_BURST@ nodelay;
+            limit_conn ab_plugins @HTTP_CONNECTIONS@;
+            proxy_pass http://@API_UPSTREAM@;
+        }
+
+        location ~ ^/abs/api/session/[^/]+/track/ {
+            limit_conn ab_plugin_media @MEDIA_CONNECTIONS@;
+            proxy_pass http://@API_UPSTREAM@;
+        }
+
+        location /abs/ {
+            limit_conn ab_plugins @HTTP_CONNECTIONS@;
+            proxy_pass http://@API_UPSTREAM@;
+        }
+
+        location ^~ /extensions/ {
+            limit_conn ab_plugins @HTTP_CONNECTIONS@;
+            proxy_pass http://@API_UPSTREAM@;
+        }
+
+        location ~ ^/api/v1/auth/(login|join|recover|membership-points|renew-membership|enroll)$ {
+            limit_req zone=ab_login burst=@LOGIN_BURST@ nodelay;
+            limit_conn ab_edge @HTTP_CONNECTIONS@;
+            proxy_pass http://@API_UPSTREAM@;
+        }
+
+        location ^~ /api/v1/media/ {
+            # Evaluate the map on the original normalized route, before an
+            # internal media redirect can replace $uri.
+            set $original_download_request $download_request;
+            limit_conn ab_media @MEDIA_CONNECTIONS@;
+            proxy_pass http://@API_UPSTREAM@;
+        }
+
+        location = /api/v1/admin/smtp/test {
+            limit_conn ab_edge @HTTP_CONNECTIONS@;
+            proxy_read_timeout 18s;
+            proxy_pass http://@API_UPSTREAM@;
+        }
+
+        location /api/ {
+            limit_conn ab_edge @HTTP_CONNECTIONS@;
+            proxy_pass http://@API_UPSTREAM@;
+        }
+
+        location = /metrics {
+            allow 127.0.0.1;
+            allow ::1;
+            deny all;
+            limit_conn ab_edge @HTTP_CONNECTIONS@;
+            proxy_pass http://@API_UPSTREAM@;
+        }
+
+        location = /healthz {
+            allow 127.0.0.1;
+            allow ::1;
+            deny all;
+            proxy_pass http://@API_UPSTREAM@;
+        }
+
+        location = /readyz {
+            allow 127.0.0.1;
+            allow ::1;
+            deny all;
+            proxy_pass http://@API_UPSTREAM@;
+        }
+
+        location ~ "^/_internal_media/(?<object_path>tracks/[0-9a-f]{64}-[0-9]+|covers/[0-9a-f]{64}\.(?:jpg|png)|derived/[0-9a-f-]{36})$" {
+            internal;
+            max_ranges 0;
+            proxy_pass http://unix:@MEDIA_SOCKET@:/$object_path;
+            proxy_pass_request_headers off;
+            proxy_set_header Host media-internal;
+            proxy_set_header X-Request-ID $arg_rid;
+            proxy_set_header Range $authorized_range;
+            proxy_hide_header Last-Modified;
+            proxy_hide_header Content-Type;
+            proxy_hide_header Accept-Ranges;
+            proxy_buffering off;
+            proxy_read_timeout 10s;
+            add_header Content-Type $arg_mime;
+            add_header Content-Encoding identity;
+            add_header ETag '"$arg_digest"';
+            add_header Accept-Ranges $media_ranges;
+            add_header Cache-Control $media_cache;
+            add_header Content-Disposition $media_disposition;
+            add_header X-Content-Type-Options nosniff always;
+        }
+
+        location /_internal_media/ { internal; return 404; }
+        location ^~ /_offline/media/ { return 404; }
+
+@WEB_LOCATION@
+        location @edge_body {
+            default_type application/json;
+            add_header X-Request-ID $edge_request_id always;
+            add_header X-Error-Code BODY_TOO_LARGE always;
+            add_header Cache-Control no-store always;
+            return 413 '{"code":"BODY_TOO_LARGE","message":"Request body exceeds the edge limit","request_id":"$edge_request_id"}';
+        }
+
+        location @edge_limited {
+            default_type application/json;
+            add_header X-Request-ID $edge_request_id always;
+            add_header X-Error-Code RATE_LIMITED always;
+            add_header Cache-Control no-store always;
+            add_header Retry-After @RETRY_AFTER@ always;
+            return 429 '{"code":"RATE_LIMITED","message":"Edge request limit exceeded","request_id":"$edge_request_id","details":{"retry_after_seconds":@RETRY_AFTER@}}';
+        }
+
+        location @edge_unavailable {
+            default_type application/json;
+            add_header X-Request-ID $edge_request_id always;
+            add_header X-Error-Code TEMPORARY_UNAVAILABLE always;
+            add_header Cache-Control no-store always;
+            add_header Retry-After @RETRY_AFTER@ always;
+            return 503 '{"code":"TEMPORARY_UNAVAILABLE","message":"Service temporarily unavailable","request_id":"$edge_request_id","details":{"retry_after_seconds":@RETRY_AFTER@}}';
+        }
+    }
+@END_CLIENT_SERVER@
+}

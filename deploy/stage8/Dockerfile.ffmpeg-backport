@@ -1,0 +1,15 @@
+FROM verified-base
+ARG MEDIA_SHA256
+COPY audiobook-ffmpeg.deb /tmp/audiobook-ffmpeg.deb
+RUN printf '%s  %s\n' "$MEDIA_SHA256" /tmp/audiobook-ffmpeg.deb | sha256sum --check && \
+    apt-get -o Dir::Etc::sourcelist=/dev/null -o Dir::Etc::sourceparts=- \
+      -o Dir::Log::History=/dev/null -o Dir::Log::Terminal=/dev/null -o DPkg::Options::=--log=/dev/null --yes purge \
+      ffmpeg libavcodec61 libavdevice61 libavfilter10 libavformat61 libavutil59 libpostproc58 libswresample5 libswscale8 && \
+    dpkg --log=/dev/null -i /tmp/audiobook-ffmpeg.deb && \
+    rm /tmp/audiobook-ffmpeg.deb && \
+    rm -f /var/cache/ldconfig/aux-cache && \
+    ln -s /opt/audiobook-ffmpeg/bin/ffmpeg /usr/bin/ffmpeg && \
+    ln -s /opt/audiobook-ffmpeg/bin/ffprobe /usr/bin/ffprobe && \
+    ffmpeg -version && ffprobe -version
+ENV AB_TRANSCODE_TOOLCHAIN_REVISION=$MEDIA_SHA256
+LABEL org.audiobook.media-package-sha256=$MEDIA_SHA256

@@ -1,0 +1,16 @@
+# Optional encryption key for authenticated mail delivery.
+x-smtp-key: &smtp-key
+  type: bind
+  source: ${AB_SECRET_ROOT:?secret directory}/smtp-key
+  target: /run/audiobook-secrets/smtp-key
+  read_only: true
+  bind: {create_host_path: false}
+services:
+  api:
+    environment:
+      AB_SMTP_KEY_FILE: /run/audiobook-secrets/smtp-key
+    volumes: [*smtp-key]
+  worker:
+    environment:
+      AB_SMTP_KEY_FILE: /run/audiobook-secrets/smtp-key
+    volumes: [*smtp-key]

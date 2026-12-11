@@ -1,0 +1,1648 @@
+pub mod abs_import;
+mod batch;
+pub(crate) mod cover;
+pub(crate) mod execution;
+pub(crate) mod files;
+mod inventory;
+pub(crate) mod media;
+mod object_claims;
+pub(crate) mod objects;
+pub(crate) mod process;
+pub(crate) mod store;
+pub(crate) mod track_health;
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    env,
+    fs::File,
+    io,
+    os::unix::fs::MetadataExt,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+use anyhow::{Context, Result, ensure};
+use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
+use serde::{Deserialize, Serialize};
+use sqlx::Connection;
+use tokio::{
+    sync::{mpsc, watch},
+    time::{Instant, sleep},
+};
+use uuid::Uuid;
+
+use crate::{
+    config::{millis, number},
+    http::{Runtime, next_backoff},
+    pg::{
+        self, Error, Pg,
+        catalog::{self, Fields, MAX_SAFE, Metadata},
+        jobs,
+    },
+};
+
+use execution::{Execution, Policy};
+use files::{Inventory, Root, Stamp};
+use inventory::Checkpoint;
+use media::{Chapter, Probe, ProbeFailure};
+use store::{Counts, FileDiagnostic, FileDiagnostics, Prepared, Publication, RootCoverage, Track};
+
+pub(crate) struct Settings {
+    ffprobe: PathBuf,
+    media_dir: PathBuf,
+    scan_entries: usize,
+    enumeration_slice: usize,
+    max_tracks: usize,
+    max_chapters: usize,
+    max_cover_bytes: usize,
+    max_cover_side: u32,
+    max_file_bytes: u64,
+    track_budget: objects::Budget,
+    cover_budget: objects::Budget,
+    probe_bytes: usize,
+    probe_timeout: Duration,
+    probe_grace: Duration,
+    policy: Policy,
+    stability: Duration,
+    reconcile_seconds: u32,
+    watch_dirs: usize,
+    max_queue: u32,
+}
+
+pub(crate) fn media_dir() -> PathBuf {
+    env::var_os("AB_MEDIA_DIR")
+        .map_or_else(|| PathBuf::from("/var/lib/audiobook/media"), PathBuf::from)
+}
+
+pub(crate) async fn track_store_ready(write: bool) -> bool {
+    let dir = media_dir().join("tracks");
+    if !tokio::fs::symlink_metadata(&dir)
+        .await
+        .is_ok_and(|entry| entry.is_dir())
+    {
+        return false;
+    }
+    let Ok(path) = std::ffi::CString::new(std::os::unix::ffi::OsStrExt::as_bytes(dir.as_os_str()))
+    else {
+        return false;
+    };
+    let permissions = libc::R_OK | libc::X_OK | if write { libc::W_OK } else { 0 };
+    // These are effective service credentials, including the configured worker UID.
+    unsafe { libc::faccessat(libc::AT_FDCWD, path.as_ptr(), permissions, libc::AT_EACCESS) == 0 }
+}
+
+pub(crate) fn max_queue() -> Result<u32> {
+    number("AB_SCAN_QUEUE", jobs::MAX_QUEUE_DEFAULT, 1, 1000)
+}
+
+impl Settings {
+    pub(crate) fn from_env() -> Result<Self> {
+        Ok(Self {
+            ffprobe: PathBuf::from(env::var_os("AB_FFPROBE").unwrap_or_else(|| "ffprobe".into())),
+            media_dir: media_dir(),
+            scan_entries: number("AB_SCAN_MAX_ENTRIES", 40_000, 1, 200_000)? as usize,
+            enumeration_slice: number("AB_SCAN_ENUMERATION_SLICE", 512, 16, 4096)? as usize,
+            max_tracks: number("AB_SCAN_MAX_TRACKS", 256, 1, 1024)? as usize,
+            max_chapters: number("AB_SCAN_MAX_CHAPTERS", 512, 1, 4096)? as usize,
+            max_cover_bytes: number("AB_SCAN_COVER_BYTES", 2_097_152, 1024, 8_388_608)? as usize,
+            max_cover_side: number("AB_SCAN_COVER_SIDE", 2500, 64, 4096)?,
+            max_file_bytes: u64::from(number("AB_SCAN_FILE_MIB", 8192, 1, 65_536)?) * 1024 * 1024,
+            track_budget: objects::Budget {
+                bytes: u64::from(number("AB_TRACK_STORE_MIB", 65_536, 1, 16_777_216)?)
+                    * 1024
+                    * 1024,
+                objects: number("AB_TRACK_STORE_OBJECTS", 100_000, 1, 1_000_000)? as usize,
+            },
+            cover_budget: objects::Budget {
+                bytes: u64::from(number("AB_COVER_STORE_MIB", 1024, 1, 65_536)?) * 1024 * 1024,
+                objects: number("AB_COVER_STORE_OBJECTS", 100_000, 1, 1_000_000)? as usize,
+            },
+            probe_bytes: number("AB_SCAN_PROBE_BYTES", 1_048_576, 4096, 8_388_608)? as usize,
+            probe_timeout: millis("AB_SCAN_PROBE_MS", 15_000, 100, 120_000)?,
+            probe_grace: millis("AB_SCAN_PROBE_TERM_MS", 200, 20, 2_000)?,
+            policy: Policy {
+                lease: millis("AB_SCAN_LEASE_MS", 12_000, 1_000, 120_000)?,
+                retry_base: millis("AB_SCAN_RETRY_BASE_MS", 500, 100, 30_000)?,
+            },
+            stability: millis("AB_SCAN_STABLE_MS", 100, 0, 60_000)?,
+            reconcile_seconds: number("AB_SCAN_RECONCILE_SECONDS", 900, 0, 86_400)?,
+            watch_dirs: number("AB_SCAN_WATCH_DIRS", 2048, 1, 8192)? as usize,
+            max_queue: max_queue()?,
+        })
+    }
+}
+
+/// Register an existing, intentionally labelled root using the migration role.
+pub async fn register(library: Uuid, path: &Path, trust_local_moves: bool) -> Result<()> {
+    ensure!(path.is_absolute(), "scan root must be absolute");
+    let handle = files::absolute(path).context("open scan root")?;
+    let path = path.canonicalize()?;
+    ensure!(path.parent().is_some(), "the system root cannot be scanned");
+    let marker = files::root_marker(&handle)?;
+    let meta = handle.metadata()?;
+    let mut conn = pg::migration_connection().await?;
+    let mut tx = conn.begin().await?;
+    sqlx::query("LOCK TABLE library_roots IN SHARE ROW EXCLUSIVE MODE")
+        .execute(&mut *tx)
+        .await?;
+    let seen: Vec<(Uuid, String, String, String, Uuid, bool)> = sqlx::query_as(
+        "SELECT library_id,absolute_path,device,inode,marker,trust_local_moves FROM library_roots",
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+    let device = meta.dev().to_string();
+    let inode = meta.ino().to_string();
+    let path_text = path.to_str().context("scan root must be UTF-8")?;
+    for (owner, other, dev, ino, token, trusted) in seen {
+        if other == path_text {
+            ensure!(
+                (owner, dev, ino, token, trusted)
+                    == (library, device, inode, marker, trust_local_moves),
+                "existing root registration differs"
+            );
+            return Ok(());
+        }
+        let other = Path::new(&other);
+        ensure!(
+            !path.starts_with(other)
+                && !other.starts_with(&path)
+                && (dev != device || ino != inode)
+                && token != marker,
+            "scan root overlaps an existing root"
+        );
+    }
+    sqlx::query(
+        "INSERT INTO library_roots(library_id,absolute_path,device,inode,marker,trust_local_moves)
+                 VALUES($1,$2,$3,$4,$5,$6)",
+    )
+    .bind(library)
+    .bind(path_text)
+    .bind(device)
+    .bind(inode)
+    .bind(marker)
+    .bind(trust_local_moves)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "UPDATE libraries SET availability=CASE
+        WHEN EXISTS(SELECT 1 FROM library_roots WHERE library_id=$1 AND availability<>'unknown')
+        THEN 'degraded' ELSE 'unknown' END WHERE library_id=$1",
+    )
+    .bind(library)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+pub fn probe_supervisor_cli() -> Option<i32> {
+    process::supervisor_cli()
+}
+
+pub fn validate_settings() -> Result<()> {
+    Settings::from_env().map(|_| ())
+}
+
+pub async fn run(runtime: Runtime, mut stop: watch::Receiver<bool>) -> Result<()> {
+    const CLEANUP_INTERVAL: Duration = Duration::from_secs(2);
+
+    let settings = Settings::from_env()?;
+    let pg = runtime.pg();
+    let interval = runtime.config().probe_interval;
+    let ttl = (interval.as_secs() * 4 + 3).max(3) as i64;
+    let mut delay = interval;
+    let mut last_ready = false;
+    let worker = Uuid::new_v4();
+    let mut changes = Changes::new();
+    let mut storage_id = None;
+    let mut storage_prepared = false;
+    let mut cleanup_after = Instant::now();
+    loop {
+        if runtime.is_draining() {
+            break;
+        }
+        let started = Instant::now();
+        let result = async {
+            pg.ready().await?;
+            if !track_store_ready(true).await {
+                return Err(Error::MediaStore);
+            }
+            let id = match storage_id {
+                Some(id) => id,
+                None => {
+                    let id = process::prepare(&settings.media_dir).map_err(|error| {
+                        tracing::warn!(event="scan_store_prepare_failed", error_kind=?error.kind());
+                        Error::MediaStore
+                    })?;
+                    storage_id = Some(id);
+                    id
+                }
+            };
+            execution::bind_storage(pg, id).await?;
+            if !storage_prepared {
+                storage_prepared = reap_objects(pg, &settings.media_dir).await;
+                cleanup_after = Instant::now() + CLEANUP_INTERVAL;
+            }
+            store::heartbeat(pg, worker, true, ttl).await
+        }
+        .await;
+        let ready = result.is_ok();
+        runtime.set_worker_ready(ready);
+        delay = next_backoff(interval, runtime.config().probe_backoff_max, !ready, delay);
+        if let Err(error) = result {
+            if last_ready {
+                let _ = store::heartbeat(pg, worker, false, ttl).await;
+            }
+            tracing::warn!(
+                event = "worker_probe_failed",
+                cause = error.category(),
+                elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
+                next_probe_ms = delay.as_millis() as u64
+            );
+        } else if !last_ready {
+            tracing::info!(event = "worker_ready");
+        }
+        last_ready = ready;
+        if ready && !runtime.is_draining() {
+            if settings.reconcile_seconds > 0 {
+                changes
+                    .refresh(pg, settings.watch_dirs, settings.scan_entries)
+                    .await;
+                changes.collect();
+                let hints: Vec<Uuid> = changes.dirty.iter().copied().collect();
+                match store::schedule(
+                    pg,
+                    &hints,
+                    settings.reconcile_seconds.into(),
+                    settings.max_queue,
+                )
+                .await
+                {
+                    Ok(scheduled) => changes.dirty.retain(|id| !scheduled.contains(id)),
+                    Err(error) => {
+                        tracing::warn!(event = "scan_schedule_failed", cause = error.category())
+                    }
+                }
+            }
+            match execution::recover(pg, &settings.media_dir, settings.policy).await {
+                Ok(recovered) if recovered > 0 => {
+                    runtime.metrics().scan_event("expired", recovered);
+                    cleanup_after = Instant::now();
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    tracing::warn!(event = "scan_recovery_failed", cause = error.category())
+                }
+            }
+            if *stop.borrow() {
+                break;
+            }
+            // Settlement can outlive the worker that was about to clear its objects.
+            if Instant::now() >= cleanup_after {
+                reap_objects(pg, &settings.media_dir).await;
+                cleanup_after = Instant::now() + CLEANUP_INTERVAL;
+            }
+            let started = Instant::now();
+            let deadline = process::clock_ms() + settings.policy.lease.as_millis() as u64;
+            match execution::claim(&runtime, worker, settings.policy).await {
+                Ok(Some(claim)) => {
+                    let job = claim.execution;
+                    runtime.metrics().scan_claimed(claim.wait_seconds);
+                    let (cancel, interrupted) = watch::channel(false);
+                    let (renewed, lease) = watch::channel(deadline);
+                    let (done, finished) = tokio::sync::oneshot::channel();
+                    let (outcome, _) = tokio::join!(
+                        async {
+                            let outcome =
+                                scan(pg, &settings, job, interrupted, &lease, &claim.kind).await;
+                            let _ = done.send(());
+                            outcome
+                        },
+                        async {
+                            tokio::select! {
+                                biased;
+                                _ = async { let _ = stop.wait_for(|value| *value).await; } => {
+                                    cancel.send_replace(true);
+                                    let _ = store::heartbeat(pg, worker, false, ttl).await;
+                                },
+                                _ = finished => {},
+                                _ = monitor(&runtime, job, settings.policy, &cancel, &renewed, ttl) => {},
+                            }
+                        }
+                    );
+                    let ScanOutcome {
+                        code,
+                        stopped,
+                        counts,
+                    } = outcome;
+                    let code = if stopped {
+                        Some(if runtime.is_draining() {
+                            "WORKER_DRAINED"
+                        } else {
+                            "SCAN_LEASE_UNCONFIRMED"
+                        })
+                    } else {
+                        code
+                    };
+                    let result = execution::finish(
+                        pg,
+                        &settings.media_dir,
+                        job,
+                        settings.policy,
+                        code,
+                        &counts,
+                    )
+                    .await;
+                    tracing::info!(event="scan_finished", job_id=%job.job_id, generation=job.generation,
+                        elapsed_ms=started.elapsed().as_millis() as u64, enumerated=counts.enumerated,
+                        cache_hits=counts.cache_hits, probe_calls=counts.probe_calls,
+                        catalog_writes=counts.catalog_writes, error_code=code);
+                    runtime.metrics().scan_work([
+                        ("enumerated", counts.enumerated),
+                        ("processed", counts.processed),
+                        ("cache_hits", counts.cache_hits),
+                        ("probe_calls", counts.probe_calls),
+                        ("catalog_writes", counts.catalog_writes),
+                    ]);
+                    match result {
+                        Ok(state) => {
+                            runtime.metrics().scan_finished(&state, started.elapsed());
+                            reap_objects(pg, &settings.media_dir).await;
+                            cleanup_after = Instant::now() + CLEANUP_INTERVAL;
+                        }
+                        Err(error) => {
+                            runtime.metrics().scan_event("finish_failed", 1);
+                            tracing::warn!(event="scan_finish_failed", job_id=%job.job_id,
+                                generation=job.generation, cause=error.category());
+                        }
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => tracing::warn!(event = "scan_claim_failed", cause = error.category()),
+            }
+        }
+        tokio::select! {
+            _ = stop.wait_for(|x| *x) => break,
+            _ = sleep(delay) => {},
+        }
+    }
+    let _ = store::heartbeat(pg, worker, false, ttl).await;
+    runtime.set_worker_ready(false);
+    tracing::info!(event = "worker_probe_stopped");
+    Ok(())
+}
+
+async fn reap_objects(pg: &Pg, media_dir: &Path) -> bool {
+    if let Err(error) = inventory::reap(pg).await {
+        tracing::warn!(
+            event = "scan_inventory_cleanup_failed",
+            cause = error.category()
+        );
+    }
+    match objects::reap(pg, media_dir).await {
+        Ok(()) => true,
+        Err(error) => {
+            tracing::warn!(event="scan_object_cleanup_failed", error_kind=?error.kind());
+            false
+        }
+    }
+}
+
+async fn monitor(
+    runtime: &Runtime,
+    job: Execution,
+    policy: Policy,
+    cancel: &watch::Sender<bool>,
+    lease: &watch::Sender<u64>,
+    ttl: i64,
+) {
+    let pg = runtime.pg();
+    let mut last_beat = Instant::now();
+    loop {
+        sleep(media::POLL_CANCEL.min(policy.lease / 6)).await;
+        let old_deadline = *lease.borrow();
+        let now = process::clock_ms();
+        let remaining = Duration::from_millis(old_deadline.saturating_sub(now));
+        let renewing = remaining <= policy.lease * 2 / 3;
+        let result = tokio::time::timeout(remaining, async {
+            if renewing {
+                execution::renew(pg, job, policy).await.map(|()| true)
+            } else {
+                execution::check(pg, job).await
+            }
+        })
+        .await;
+        match result {
+            Ok(Ok(true)) => {
+                if renewing {
+                    lease.send_replace(now + policy.lease.as_millis() as u64);
+                    runtime.metrics().scan_event("renewed", 1);
+                }
+            }
+            Ok(Ok(false) | Err(Error::Conflict)) => break,
+            Ok(Err(error)) => {
+                runtime.metrics().scan_event("monitor_error", 1);
+                tracing::warn!(event="scan_monitor_unavailable", job_id=%job.job_id,
+                    generation=job.generation, cause=error.category());
+            }
+            Err(_) => break,
+        }
+        if last_beat.elapsed() >= runtime.config().probe_interval {
+            // Keep liveness distinct from the execution lease and within its remaining budget.
+            let budget = Duration::from_millis(lease.borrow().saturating_sub(process::clock_ms()));
+            let _ =
+                tokio::time::timeout(budget, store::heartbeat(pg, job.worker_id, true, ttl)).await;
+            last_beat = Instant::now();
+        }
+    }
+    cancel.send_replace(true);
+    runtime.metrics().scan_event("monitor_stopped", 1);
+}
+
+struct Changes {
+    watcher: Option<RecommendedWatcher>,
+    events: mpsc::Receiver<Event>,
+    watched: BTreeMap<PathBuf, Uuid>,
+    dirty: BTreeSet<Uuid>,
+    refreshed: Option<Instant>,
+}
+
+impl Changes {
+    fn new() -> Self {
+        let (sender, events) = mpsc::channel(256);
+        let watcher = notify::recommended_watcher(move |result: notify::Result<Event>| {
+            if let Ok(event) = result
+                && matches!(
+                    event.kind,
+                    EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_)
+                )
+            {
+                let _ = sender.try_send(event);
+            }
+        })
+        .ok();
+        Self {
+            watcher,
+            events,
+            watched: BTreeMap::new(),
+            dirty: BTreeSet::new(),
+            refreshed: None,
+        }
+    }
+
+    async fn refresh(&mut self, pg: &Pg, watch_limit: usize, mut scan_limit: usize) {
+        if self
+            .refreshed
+            .is_some_and(|last| last.elapsed() < Duration::from_secs(5))
+        {
+            return;
+        }
+        self.refreshed = Some(Instant::now());
+        let Some(mut watcher) = self.watcher.take() else {
+            return;
+        };
+        let Ok(roots) = store::root_list(pg).await else {
+            self.watcher = Some(watcher);
+            return;
+        };
+        let watched = std::mem::take(&mut self.watched);
+        if let Ok((returned, registered)) = tokio::task::spawn_blocking(move || {
+            let mut desired = BTreeMap::new();
+            for root in roots.into_iter().take(1024) {
+                if desired.len() >= watch_limit {
+                    break;
+                }
+                let base = PathBuf::from(&root.absolute_path);
+                if let Ok(pin) = root.open() {
+                    for directory in
+                        files::watch_paths(&pin, watch_limit - desired.len(), &mut scan_limit)
+                    {
+                        desired.insert(base.join(directory), root.root_id);
+                    }
+                }
+            }
+            for path in watched.keys().filter(|path| !desired.contains_key(*path)) {
+                let _ = watcher.unwatch(path);
+            }
+            desired.retain(|path, _| {
+                watched.contains_key(path)
+                    || watcher.watch(path, RecursiveMode::NonRecursive).is_ok()
+            });
+            (watcher, desired)
+        })
+        .await
+        {
+            self.watcher = Some(returned);
+            self.watched = registered;
+            self.dirty
+                .retain(|id| self.watched.values().any(|known| known == id));
+        }
+    }
+
+    fn collect(&mut self) {
+        for _ in 0..256 {
+            let Ok(event) = self.events.try_recv() else {
+                break;
+            };
+            for path in event.paths {
+                if let Some(id) = path.ancestors().find_map(|dir| self.watched.get(dir)) {
+                    self.dirty.insert(*id);
+                }
+            }
+        }
+    }
+}
+
+struct ScanOutcome {
+    code: Option<&'static str>,
+    stopped: bool,
+    counts: Counts,
+}
+
+async fn scan(
+    pg: &Pg,
+    settings: &Settings,
+    job: Execution,
+    mut stop: watch::Receiver<bool>,
+    lease: &watch::Receiver<u64>,
+    kind: &str,
+) -> ScanOutcome {
+    tracing::info!(event = "scan_started", job_id = %job.job_id, generation=job.generation, library_id = %job.library_id);
+    let mut counts = Counts::default();
+    let result = if kind == "catalog_batch" {
+        batch::apply(pg, job, &stop, &mut counts).await
+    } else {
+        scan_library(pg, settings, job, lease, &mut stop, &mut counts).await
+    };
+    let code = match result {
+        Ok(code) => code,
+        Err(Error::Conflict) => Some("SCAN_FENCE_CHANGED"),
+        Err(Error::Probe) => Some("FFPROBE_UNAVAILABLE"),
+        Err(Error::Scan(code)) => Some(code),
+        Err(error) => {
+            tracing::warn!(event = "scan_failed", job_id = %job.job_id, generation=job.generation, cause = error.category());
+            Some("SCAN_DATABASE_ERROR")
+        }
+    };
+    let stopped = *stop.borrow();
+    ScanOutcome {
+        code: if stopped { None } else { code },
+        stopped,
+        counts,
+    }
+}
+
+async fn scan_library(
+    pg: &Pg,
+    settings: &Settings,
+    job: Execution,
+    lease: &watch::Receiver<u64>,
+    stop: &mut watch::Receiver<bool>,
+    counts: &mut Counts,
+) -> Result<Option<&'static str>, Error> {
+    let target = store::target_for_job(pg, job).await?;
+    let roots = store::roots_for_job(pg, job, target).await?;
+    if roots.is_empty() {
+        return Ok(Some(if target.is_some() {
+            "SCAN_TARGET_MOVED"
+        } else {
+            "NO_SCAN_ROOT"
+        }));
+    }
+    let mut issue = None;
+    for root in roots {
+        if *stop.borrow() {
+            return Ok(None);
+        }
+        let op = root.clone();
+        let pin = tokio::task::spawn_blocking(move || op.open()).await;
+        let checkpoint = Checkpoint {
+            pg,
+            job,
+            root: &root,
+        };
+        let scan_error = match pin {
+            Ok(Ok(pin)) => {
+                let input = ScanInput {
+                    settings,
+                    job,
+                    lease,
+                    root: &root,
+                    directory: &pin,
+                    verify_snapshots: target.is_some(),
+                };
+                if let Some(target) = target {
+                    let path = store::target_path(pg, root.root_id, target).await?;
+                    let Some(path) = path else {
+                        store::finish_target(
+                            pg,
+                            job,
+                            &root,
+                            "interrupted",
+                            &FileDiagnostics::new(),
+                        )
+                        .await?;
+                        issue = Some("SCAN_TARGET_MOVED");
+                        continue;
+                    };
+                    let handle = pin.try_clone().map_err(|_| Error::Scan("ROOT_OFFLINE"))?;
+                    let cap = settings.scan_entries;
+                    let scan_stop = stop.clone();
+                    match tokio::task::spawn_blocking(move || {
+                        Inventory::target(handle, &path, cap, &scan_stop)
+                    })
+                    .await
+                    {
+                        Ok(Ok(target)) => scan_target(pg, input, &target, stop, counts).await?,
+                        _ if *stop.borrow() => return Ok(None),
+                        _ => {
+                            store::finish_target(
+                                pg,
+                                job,
+                                &root,
+                                "interrupted",
+                                &FileDiagnostics::new(),
+                            )
+                            .await?;
+                            Some("COVERAGE_INTERRUPTED")
+                        }
+                    }
+                } else if checkpoint
+                    .walk(
+                        &pin,
+                        settings.scan_entries,
+                        settings.enumeration_slice,
+                        stop,
+                    )
+                    .await?
+                {
+                    scan_inventory(pg, input, checkpoint, stop, counts).await?
+                } else if *stop.borrow() {
+                    return Ok(None);
+                } else {
+                    finish_inventory(pg, input, false, false, None, counts).await?
+                }
+            }
+            _ if *stop.borrow() => return Ok(None),
+            _ => {
+                if target.is_some() {
+                    store::finish_target(pg, job, &root, "offline", &FileDiagnostics::new())
+                        .await?;
+                } else {
+                    let (coverage, _) =
+                        store::finish_root(pg, job, &root, RootCoverage::Offline, false).await?;
+                    issue = coverage.error().or(issue);
+                    continue;
+                }
+                Some("ROOT_OFFLINE")
+            }
+        };
+        if let Some(error) = scan_error {
+            issue = Some(error);
+        }
+    }
+    store::progress(pg, job, counts, true).await?;
+    Ok(issue.or(counts.storage_issue))
+}
+
+async fn scan_target(
+    pg: &Pg,
+    input: ScanInput<'_>,
+    inventory: &Inventory,
+    stop: &mut watch::Receiver<bool>,
+    counts: &mut Counts,
+) -> Result<Option<&'static str>, Error> {
+    let mut diagnostics = FileDiagnostics::new();
+    let Some((path, paths)) = inventory.paths.first_key_value() else {
+        store::finish_target(pg, input.job, input.root, "interrupted", &diagnostics).await?;
+        return Ok(Some("SCAN_TARGET_MOVED"));
+    };
+    counts.enumerated += paths.len() as i64;
+    let prepared = prepare(pg, input, path, paths, stop, counts, &mut diagnostics).await?;
+    if *stop.borrow() {
+        return Ok(None);
+    }
+    let issue = match prepared {
+        None => Some("SIDECAR_UNREADABLE"),
+        Some(mut data) => {
+            if input.root.trust_local_moves
+                && stage_group(pg, input.root, path, &mut data)
+                    .await?
+                    .is_some()
+            {
+                store::finish_target(pg, input.job, input.root, "interrupted", &diagnostics)
+                    .await?;
+                return Ok(Some("SCAN_TARGET_NEEDS_FULL_RECONCILIATION"));
+            }
+            let code = data.diagnostic;
+            if publish_observed(pg, input, path, paths, data, counts, |pin| {
+                inventory.group_current(pin, path, paths)
+            })
+            .await?
+            {
+                code
+            } else {
+                Some("SOURCE_SET_CHANGED")
+            }
+        }
+    };
+    counts.processed += paths.len() as i64;
+    store::finish_target(
+        pg,
+        input.job,
+        input.root,
+        if issue.is_some() {
+            "interrupted"
+        } else {
+            "complete"
+        },
+        &diagnostics,
+    )
+    .await?;
+    Ok(issue)
+}
+
+#[derive(Deserialize, Serialize)]
+struct MoveEvidence {
+    origin: store::Location,
+    stamps: Vec<Stamp>,
+    sidecar: Option<(PathBuf, Option<Stamp>)>,
+}
+
+struct StagedGroup {
+    identity: Option<Vec<u8>>,
+    movement: Option<MoveEvidence>,
+}
+
+async fn scan_inventory(
+    pg: &Pg,
+    input: ScanInput<'_>,
+    checkpoint: Checkpoint<'_>,
+    stop: &mut watch::Receiver<bool>,
+    counts: &mut Counts,
+) -> Result<Option<&'static str>, Error> {
+    let ScanInput {
+        root,
+        job,
+        directory,
+        settings,
+        ..
+    } = input;
+    counts.enumerated += checkpoint.make_groups().await?;
+    store::progress(pg, job, counts, false).await?;
+    let mut issue = None;
+    let mut coverage_changed = false;
+    let mut unresolved = false;
+    let mut has_staged = false;
+    let mut progress = (counts.processed, Instant::now());
+    let mut after = 0;
+    while !*stop.borrow() {
+        let groups = checkpoint.groups(after, false).await?;
+        if groups.is_empty() {
+            break;
+        }
+        for group in groups {
+            after = group.group_id;
+            let paths = checkpoint.tracks(&group, settings.max_tracks + 1).await?;
+            let mut diagnostics = FileDiagnostics::new();
+            let prepared = prepare(
+                pg,
+                input,
+                &group.group_path,
+                &paths,
+                stop,
+                counts,
+                &mut diagnostics,
+            )
+            .await?;
+            if *stop.borrow() {
+                return Ok(None);
+            }
+            if root.open().is_err() {
+                return finish_inventory(pg, input, false, false, issue, counts).await;
+            }
+            if let Some(mut prepared) = prepared {
+                unresolved |= prepared.state == "pending";
+                if let Some(staged) =
+                    stage_group(pg, root, &group.group_path, &mut prepared).await?
+                {
+                    checkpoint.stage(&group, &staged, &paths).await?;
+                    has_staged = true;
+                } else {
+                    coverage_changed |= !publish_observed(
+                        pg,
+                        input,
+                        &group.group_path,
+                        &paths,
+                        prepared,
+                        counts,
+                        |pin| files::directory_matches(pin, &group.directory, &group.stamp),
+                    )
+                    .await?;
+                }
+            } else {
+                unresolved = true;
+                issue.get_or_insert("SIDECAR_UNREADABLE");
+                counts.catalog_writes +=
+                    store::record_recheck(pg, job, root, &group.group_path, "SIDECAR_UNREADABLE")
+                        .await?;
+            }
+            checkpoint.diagnostics(&diagnostics).await?;
+            counts.processed += checkpoint
+                .track_count(&group, paths.len(), settings.max_tracks)
+                .await?;
+            if counts.processed - progress.0 >= 16 || progress.1.elapsed() >= Duration::from_secs(1)
+            {
+                store::progress(pg, job, counts, false).await?;
+                progress = (counts.processed, Instant::now());
+            }
+        }
+    }
+    if *stop.borrow() {
+        return Ok(None);
+    }
+    let complete = !coverage_changed && checkpoint.current(directory, stop).await?;
+    if has_staged {
+        if !complete {
+            counts.catalog_writes += checkpoint.mark_staged_for_recheck().await?;
+        } else {
+            let moved = checkpoint.relocate(stop).await?;
+            if let Some(written) = moved {
+                counts.catalog_writes += written;
+            } else {
+                unresolved = true;
+            }
+            let mut after = 0;
+            while !*stop.borrow() {
+                let groups = checkpoint.groups(after, true).await?;
+                if groups.is_empty() {
+                    break;
+                }
+                for group in groups {
+                    after = group.group_id;
+                    let paths = checkpoint.tracks(&group, settings.max_tracks + 1).await?;
+                    let mut diagnostics = FileDiagnostics::new();
+                    if moved.is_none() && group.has_origin {
+                        for path in paths {
+                            diagnostics.insert(
+                                path,
+                                FileDiagnostic {
+                                    state: "pending",
+                                    code: "SOURCE_SET_CHANGED",
+                                },
+                            );
+                        }
+                    } else {
+                        let prepared = prepare(
+                            pg,
+                            input,
+                            &group.group_path,
+                            &paths,
+                            stop,
+                            counts,
+                            &mut diagnostics,
+                        )
+                        .await?;
+                        if *stop.borrow() {
+                            return Ok(None);
+                        }
+                        if let Some(prepared) = prepared {
+                            if prepared.state == "pending"
+                                || prepared.move_identity != group.identity
+                            {
+                                unresolved = true;
+                            } else if !unresolved
+                                || group.has_origin
+                                || store::continues_claim(
+                                    pg,
+                                    root.root_id,
+                                    &group.group_path,
+                                    &prepared,
+                                )
+                                .await?
+                            {
+                                coverage_changed |= !publish_observed(
+                                    pg,
+                                    input,
+                                    &group.group_path,
+                                    &paths,
+                                    prepared,
+                                    counts,
+                                    |pin| {
+                                        files::directory_matches(
+                                            pin,
+                                            &group.directory,
+                                            &group.stamp,
+                                        )
+                                    },
+                                )
+                                .await?;
+                            }
+                        } else {
+                            unresolved = true;
+                            issue.get_or_insert("SIDECAR_UNREADABLE");
+                        }
+                    }
+                    checkpoint.diagnostics(&diagnostics).await?;
+                }
+            }
+        }
+    }
+    if *stop.borrow() {
+        return Ok(None);
+    }
+    let complete = complete
+        && !coverage_changed
+        && (!has_staged || checkpoint.current(directory, stop).await?);
+    if *stop.borrow() {
+        return Ok(None);
+    }
+    finish_inventory(
+        pg,
+        input,
+        complete,
+        !root.trust_local_moves || !unresolved,
+        issue,
+        counts,
+    )
+    .await
+}
+
+async fn finish_inventory(
+    pg: &Pg,
+    input: ScanInput<'_>,
+    complete: bool,
+    settle_missing: bool,
+    issue: Option<&'static str>,
+    counts: &mut Counts,
+) -> Result<Option<&'static str>, Error> {
+    let proposed = if complete {
+        RootCoverage::Complete
+    } else {
+        RootCoverage::Interrupted
+    };
+    let (coverage, written) =
+        store::finish_root(pg, input.job, input.root, proposed, settle_missing).await?;
+    counts.catalog_writes += written;
+    Ok(coverage.error().or(issue))
+}
+
+async fn stage_group(
+    pg: &Pg,
+    root: &Root,
+    path: &str,
+    prepared: &mut Prepared,
+) -> Result<Option<StagedGroup>, Error> {
+    if !root.trust_local_moves || prepared.state == "pending" {
+        return Ok(None);
+    }
+    let previous = store::claimed_source(pg, root.root_id, path).await?;
+    if previous.as_ref().is_some_and(|old| old.matches(prepared)) {
+        return Ok(None);
+    }
+    let candidates = if let Some(identity) = &prepared.move_identity {
+        store::moves(pg, root.root_id, identity).await?
+    } else {
+        Vec::new()
+    };
+    if previous.is_none() && candidates.is_empty() {
+        // This path is unclaimed. A claim without identity evidence stays
+        // staged so unresolved sources elsewhere in this root can be considered.
+        return Ok(None);
+    }
+
+    // Keep the previous claims intact until every possible destination has been
+    // observed. A replacement at the old name may belong to another moving item.
+    let movement = if candidates.len() == 1 {
+        Some(MoveEvidence {
+            origin: candidates.into_iter().next().unwrap(),
+            stamps: std::mem::take(&mut prepared.source_stamps),
+            sidecar: prepared.sidecar.take(),
+        })
+    } else {
+        None
+    };
+    Ok(Some(StagedGroup {
+        identity: prepared.move_identity.take(),
+        movement,
+    }))
+}
+
+fn previous_names_released(pin: &File, movement: &MoveEvidence) -> io::Result<bool> {
+    if !movement.origin.path_claimed {
+        return Ok(true);
+    }
+    let moved_keys: BTreeSet<_> = movement.stamps.iter().filter_map(Stamp::move_key).collect();
+    for path in movement.origin.files.iter() {
+        match files::relative(pin, Path::new(path), false) {
+            Ok(file) => {
+                let key = Stamp::from(file.metadata()?)
+                    .move_key()
+                    .ok_or(io::ErrorKind::Unsupported)?;
+                if moved_keys.contains(&key) {
+                    return Ok(false);
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(true)
+}
+
+fn sources_match(
+    pin: &File,
+    paths: &[String],
+    stamps: &[Stamp],
+    sidecar: Option<&(PathBuf, Option<Stamp>)>,
+) -> bool {
+    stamps
+        .iter()
+        .zip(paths)
+        .all(|(expected, path)| files::path_matches(pin, Path::new(path), false, Some(expected)))
+        && sidecar
+            .is_none_or(|(path, expected)| files::path_matches(pin, path, false, expected.as_ref()))
+}
+
+async fn publish_observed(
+    pg: &Pg,
+    input: ScanInput<'_>,
+    path: &str,
+    paths: &[String],
+    prepared: Prepared,
+    counts: &mut Counts,
+    directory_current: impl FnOnce(&File) -> bool,
+) -> Result<bool, Error> {
+    let publication = store::publish(pg, input.job, input.root, path, prepared, |data| {
+        input.root.open().is_ok_and(|pin| {
+            sources_match(&pin, paths, &data.source_stamps, data.sidecar.as_ref())
+                && data
+                    .cover_source
+                    .as_ref()
+                    .is_none_or(|(path, stamp)| files::path_matches(&pin, path, false, Some(stamp)))
+                && directory_current(&pin)
+        })
+    })
+    .await?;
+    match publication {
+        Publication::Written(written) => counts.catalog_writes += written,
+        Publication::Deferred => {}
+        Publication::Changed => {
+            counts.catalog_writes +=
+                store::record_recheck(pg, input.job, input.root, path, "SOURCE_SET_CHANGED")
+                    .await?;
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Sidecar {
+    #[serde(default)]
+    metadata: Fields,
+    chapters: Option<Vec<Chapter>>,
+}
+
+struct Verified {
+    stamp: Stamp,
+    snapshot: objects::Verification,
+    hash: Vec<u8>,
+    size: i64,
+    probe: Probe,
+}
+
+#[derive(Clone, Copy)]
+struct ScanInput<'a> {
+    settings: &'a Settings,
+    job: Execution,
+    lease: &'a watch::Receiver<u64>,
+    root: &'a Root,
+    directory: &'a File,
+    verify_snapshots: bool,
+}
+
+enum VerifyError {
+    Pending(&'static str),
+    Abort(Error),
+}
+
+impl From<Error> for VerifyError {
+    fn from(error: Error) -> Self {
+        Self::Abort(error)
+    }
+}
+
+async fn verify(
+    pg: &Pg,
+    input: ScanInput<'_>,
+    path: &str,
+    stop: &mut watch::Receiver<bool>,
+    counts: &mut Counts,
+) -> Result<Verified, VerifyError> {
+    let settings = input.settings;
+    let open = || files::relative(input.directory, Path::new(path), false);
+    let Ok(file) = open() else {
+        return Err(VerifyError::Pending("SOURCE_PENDING"));
+    };
+    let Ok(meta) = file.metadata() else {
+        return Err(VerifyError::Pending("SOURCE_PENDING"));
+    };
+    let stamp = Stamp::from(meta);
+    if !stamp.old_enough(settings.stability) {
+        return Err(VerifyError::Pending("SOURCE_PENDING"));
+    }
+    let key = stamp.key();
+    let fingerprint = format!(
+        "{key}:probe-v3:{}:{}",
+        settings.max_chapters, settings.probe_bytes
+    );
+    let legacy = format!(
+        "{key}:probe-v2:{}:{}",
+        settings.max_chapters, settings.probe_bytes
+    );
+    let (hash, size, mut probe) = if let Some((hash, size, cached)) =
+        store::cached(pg, input.root.root_id, &fingerprint, &legacy).await?
+    {
+        counts.cache_hits += 1;
+        (hash, size, cached.0)
+    } else {
+        if stamp.size() > settings.max_file_bytes {
+            return Ok(Verified {
+                stamp,
+                snapshot: objects::Verification::Unchecked,
+                hash: Vec::new(),
+                size: 0,
+                probe: Probe::Invalid("FILE_SIZE_LIMIT".into()),
+            });
+        }
+        let Ok(clone) = file.try_clone() else {
+            return Err(VerifyError::Pending("SOURCE_PENDING"));
+        };
+        let Ok(Ok((hash, size))) = tokio::time::timeout(
+            settings.probe_timeout,
+            media::hash(clone, settings.max_file_bytes, stop),
+        )
+        .await
+        else {
+            return Err(VerifyError::Pending("SOURCE_PENDING"));
+        };
+        if !matches_stamp(&file, &stamp) || size as u64 != stamp.size() {
+            return Err(VerifyError::Pending("SOURCE_PENDING"));
+        }
+        let probe = match media::probe(
+            pg,
+            &file,
+            settings,
+            input.job,
+            &mut counts.probe_calls,
+            stop,
+            input.lease,
+        )
+        .await
+        {
+            Ok(probe) => probe,
+            Err(ProbeFailure::Retry("PROBE_TIMEOUT")) => {
+                return Err(Error::Scan("PROBE_TIMEOUT").into());
+            }
+            Err(ProbeFailure::Retry(code)) => {
+                return Err(VerifyError::Pending(code));
+            }
+            Err(ProbeFailure::Tool(error)) if error.kind() == io::ErrorKind::Interrupted => {
+                return Err(VerifyError::Pending("SOURCE_PENDING"));
+            }
+            Err(ProbeFailure::Tool(error)) => {
+                tracing::warn!(event="scan_probe_error", job_id=%input.job.job_id, generation=input.job.generation, error_kind=?error.kind());
+                return Err(Error::Probe.into());
+            }
+        };
+        if !matches_stamp(&file, &stamp) || !open().is_ok_and(|new| matches_stamp(&new, &stamp)) {
+            return Err(VerifyError::Pending("SOURCE_PENDING"));
+        }
+        store::cache(pg, input.job, input.root, &fingerprint, &hash, size, &probe).await?;
+        (hash, size, probe)
+    };
+    if let Probe::Valid(audio) = &mut probe
+        && audio
+            .format
+            .as_ref()
+            .is_some_and(|format| format.container == "aac")
+    {
+        let source = open().map_err(|_| VerifyError::Pending("SOURCE_PENDING"))?;
+        match tokio::time::timeout(
+            settings.probe_timeout,
+            media::adts_duration(source, size as u64, stop),
+        )
+        .await
+        {
+            Ok(Ok(duration)) => {
+                // The verified frame count is authoritative for the current
+                // timeline. A changed duration yields a new immutable version.
+                audio.duration_ms = duration;
+            }
+            Ok(Err(error))
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof
+                ) =>
+            {
+                probe = Probe::Invalid("NO_VERIFIED_TIMELINE".into());
+            }
+            _ => return Err(VerifyError::Pending("SOURCE_PENDING")),
+        }
+    }
+    let snapshot = if matches!(&probe, Probe::Valid(audio) if audio.format.is_some()) {
+        let result = async {
+            let source = open()?;
+            if !matches_stamp(&source, &stamp) {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            let attempt = format!("{}-{}", input.job.job_id, input.job.generation);
+            objects::publish(
+                objects::Snapshot {
+                    destination: objects::path(&settings.media_dir, &hash, size),
+                    hash: &hash,
+                    size,
+                    attempt: &attempt,
+                    budget: settings.track_budget,
+                    timeout: settings.probe_timeout,
+                    verify_existing: input.verify_snapshots,
+                },
+                tokio::fs::File::from_std(source),
+                stop.clone(),
+                async || object_claims::pin(pg, input.job, "track", &hash, size).await,
+                async |observation| {
+                    track_health::record_worker_observation(pg, input.job, &hash, size, observation)
+                        .await
+                        .map_err(|error| io::Error::other(error.category()))
+                },
+                async |dir| object_claims::reap_locked(pg, dir, true).await,
+            )
+            .await
+        };
+        match result.await {
+            Ok(Some(stamp)) => objects::Verification::Verified(stamp),
+            Ok(None) => objects::Verification::Unchecked,
+            Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+                return Err(VerifyError::Pending("SOURCE_PENDING"));
+            }
+            Err(error) => {
+                tracing::warn!(event="track_snapshot_unavailable", job_id=%input.job.job_id,
+                    generation=input.job.generation, error_kind=?error.kind(), errno=error.raw_os_error());
+                let issue = match error.raw_os_error() {
+                    Some(libc::ENOSPC) => "TRACK_WRITE_ENOSPC",
+                    _ if error.kind() == io::ErrorKind::StorageFull => "TRACK_SPACE_EXHAUSTED",
+                    _ => "TRACK_STORE_IO",
+                };
+                counts.storage_issue.get_or_insert(issue);
+                objects::Verification::WriteFailed
+            }
+        }
+    } else {
+        objects::Verification::Unchecked
+    };
+    Ok(Verified {
+        stamp,
+        snapshot,
+        hash,
+        size,
+        probe,
+    })
+}
+
+fn matches_stamp(file: &File, stamp: &Stamp) -> bool {
+    file.metadata()
+        .is_ok_and(|metadata| Stamp::from(metadata) == *stamp)
+}
+
+async fn prepare(
+    pg: &Pg,
+    input: ScanInput<'_>,
+    group: &str,
+    paths: &[String],
+    stop: &mut watch::Receiver<bool>,
+    counts: &mut Counts,
+    diagnostics: &mut FileDiagnostics,
+) -> Result<Option<Prepared>, Error> {
+    let ScanInput {
+        settings,
+        root,
+        directory,
+        ..
+    } = input;
+    let group_path = Path::new(group);
+    let single = paths.len() == 1 && paths[0] == group;
+    let fallback = if single {
+        group_path.file_stem()
+    } else {
+        group_path.file_name()
+    };
+    let title = fallback
+        .and_then(|s| s.to_str())
+        .map(|s| media::clean(s, 512))
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "未命名书目".into());
+    let mut metadata = Metadata::default();
+    metadata.overlay(
+        Fields {
+            title: Some(title),
+            ..Fields::default()
+        },
+        "directory",
+    );
+    let mut prepared = Prepared {
+        files: paths.to_vec(),
+        source_stamps: Vec::new(),
+        sidecar: None,
+        cover_source: None,
+        tracks: Vec::new(),
+        duration: None,
+        chapters: Vec::new(),
+        move_identity: None,
+        metadata,
+        cover: None,
+        state: "pending",
+        diagnostic: Some("SOURCE_PENDING"),
+    };
+    if paths.len() > settings.max_tracks {
+        prepared.state = "invalid";
+        prepared.diagnostic = Some("TRACK_LIMIT");
+        return Ok(Some(prepared));
+    }
+    let mut known = Vec::new();
+    let mut pending = None;
+    for path in paths {
+        match verify(pg, input, path, stop, counts).await {
+            Ok(file) => {
+                if let Probe::Invalid(code) = &file.probe {
+                    diagnostics.insert(
+                        path.clone(),
+                        FileDiagnostic {
+                            state: "invalid",
+                            code: invalid_diagnostic(code),
+                        },
+                    );
+                }
+                known.push(file);
+            }
+            Err(VerifyError::Pending(code)) => {
+                let state = if code == "SOURCE_PENDING" {
+                    "pending"
+                } else {
+                    "retryable"
+                };
+                diagnostics.insert(path.clone(), FileDiagnostic { state, code });
+                pending.get_or_insert(code);
+            }
+            Err(VerifyError::Abort(error)) => return Err(error),
+        }
+        if *stop.borrow() {
+            return Ok(Some(prepared));
+        }
+    }
+    if let Some(code) = pending {
+        prepared.diagnostic = Some(code);
+        return Ok(Some(prepared));
+    }
+    let auxiliary = |name: &str| {
+        if single {
+            group_path.with_extension(name.trim_start_matches("cover."))
+        } else {
+            group_path.join(name)
+        }
+    };
+    // Top-level audio uses <stem>.book.json and <stem>.jpg/png. Folder books use book.json and cover.jpg/png.
+    let side_path = auxiliary("book.json");
+    let side = match files::read_small(directory, &side_path, 65_536) {
+        Ok(side) => side,
+        Err(_) => return Ok(None),
+    };
+    let (side, stamp) = match side {
+        Some(file) => (
+            Some(serde_json::from_slice::<Sidecar>(&file.bytes)),
+            Some(file.stamp),
+        ),
+        None => (None, None),
+    };
+    let mut diagnostic = None;
+    let mut audio_tags = Metadata::default();
+    for file in known.iter().rev() {
+        if let Probe::Valid(audio) = &file.probe
+            && audio.tags.valid()
+        {
+            audio_tags.overlay(audio.tags.clone(), "audio_tag");
+        }
+    }
+    let mut duration = 0i64;
+    let mut invalid = false;
+    for file in &known {
+        match &file.probe {
+            Probe::Invalid(code) => {
+                diagnostic = Some(invalid_diagnostic(code));
+                invalid = true;
+            }
+            Probe::Valid(audio) => {
+                let next = duration
+                    .checked_add(audio.duration_ms)
+                    .filter(|ms| *ms <= MAX_SAFE);
+                let Some(next) = next else {
+                    diagnostic = Some("DURATION_LIMIT");
+                    invalid = true;
+                    break;
+                };
+                prepared.tracks.push(Track {
+                    sha: file.hash.clone(),
+                    size: file.size,
+                    snapshot: file.snapshot.clone(),
+                    stream: audio.stream,
+                    offset_ms: duration,
+                    duration_ms: audio.duration_ms,
+                    label: audio.label.clone(),
+                });
+                prepared
+                    .chapters
+                    .extend(audio.chapters.iter().map(|chapter| Chapter {
+                        title: chapter.title.clone(),
+                        start_ms: chapter.start_ms + duration,
+                        end_ms: chapter.end_ms + duration,
+                    }));
+                duration = next;
+            }
+        }
+    }
+    let mut metadata = prepared.metadata.clone();
+    metadata.overlay(audio_tags.fields, "audio_tag");
+    if let Some(side) = side {
+        match side {
+            Ok(side) if side.metadata.valid() => {
+                metadata.overlay(side.metadata, "sidecar");
+                if let Some(chapters) = side.chapters {
+                    if chapters.len() <= settings.max_chapters
+                        && chapters.iter().all(|chapter| {
+                            catalog::valid_text(&chapter.title, 256)
+                                && chapter.start_ms >= 0
+                                && chapter.start_ms < chapter.end_ms
+                                && chapter.end_ms <= duration
+                        })
+                    {
+                        prepared.chapters = chapters;
+                    } else {
+                        diagnostic.get_or_insert("INVALID_SIDECAR_CHAPTERS");
+                    }
+                }
+            }
+            _ => {
+                diagnostic.get_or_insert("INVALID_SIDECAR");
+            }
+        }
+    }
+    if prepared.chapters.len() > settings.max_chapters {
+        diagnostic = Some("CHAPTER_LIMIT");
+        invalid = true;
+    }
+    if !invalid {
+        let keys = [("cover.jpg", "jpg"), ("cover.png", "png")];
+        let media_dir = settings.media_dir.clone();
+        let max_side = settings.max_cover_side;
+        let max_bytes = settings.max_cover_bytes;
+        let candidates = keys.map(|(name, ext)| (auxiliary(name), ext));
+        if let Ok(directory) = directory.try_clone() {
+            match tokio::task::spawn_blocking(move || {
+                for (path, extension) in candidates {
+                    match files::read_small(&directory, &path, max_bytes) {
+                        Ok(Some(file)) => {
+                            let cover =
+                                cover::validate(&media_dir, &file.bytes, extension, max_side)?;
+                            return Ok(Some((cover, file, path)));
+                        }
+                        Ok(None) => {}
+                        Err(error)
+                            if error
+                                .downcast_ref::<io::Error>()
+                                .and_then(io::Error::raw_os_error)
+                                == Some(libc::ELOOP) => {}
+                        Err(error) => return Err(error),
+                    }
+                }
+                Ok::<_, anyhow::Error>(None)
+            })
+            .await
+            {
+                Ok(Ok(Some((cover, file, path)))) => {
+                    let attempt = format!("{}-{}", input.job.job_id, input.job.generation);
+                    let dest = cover::path(&settings.media_dir, &cover);
+                    let result = async {
+                        objects::publish(
+                            objects::Snapshot {
+                                destination: dest.clone(),
+                                hash: &cover.hash,
+                                size: i64::from(cover.size),
+                                budget: settings.cover_budget,
+                                timeout: settings.probe_timeout,
+                                attempt: &attempt,
+                                verify_existing: false,
+                            },
+                            io::Cursor::new(&file.bytes),
+                            stop.clone(),
+                            async || {
+                                object_claims::pin(
+                                    pg,
+                                    input.job,
+                                    cover.extension,
+                                    &cover.hash,
+                                    i64::from(cover.size),
+                                )
+                                .await
+                            },
+                            async |_| Ok(()),
+                            async |dir| object_claims::reap_locked(pg, dir, false).await,
+                        )
+                        .await?;
+                        if tokio::fs::read(dest).await? != file.bytes {
+                            return Err(io::ErrorKind::InvalidData.into());
+                        }
+                        Ok::<_, io::Error>(())
+                    };
+                    let issue = match result.await {
+                        Ok(())
+                            if files::path_matches(
+                                input.directory,
+                                &path,
+                                false,
+                                Some(&file.stamp),
+                            ) =>
+                        {
+                            prepared.cover = Some(cover);
+                            prepared.cover_source = Some((path, file.stamp));
+                            None
+                        }
+                        Ok(()) => Some("SOURCE_PENDING"),
+                        Err(error) if error.raw_os_error() == Some(libc::ENOSPC) => {
+                            Some("COVER_WRITE_ENOSPC")
+                        }
+                        Err(error) if error.kind() == io::ErrorKind::StorageFull => {
+                            Some("COVER_SPACE_EXHAUSTED")
+                        }
+                        _ => Some("COVER_STORE_IO"),
+                    };
+                    if let Some(issue) = issue {
+                        prepared.diagnostic = Some(issue);
+                        if issue != "SOURCE_PENDING" {
+                            counts.storage_issue.get_or_insert(issue);
+                        }
+                        // Preserve the last verified projection until the requested cover is available.
+                        return Ok(Some(prepared));
+                    }
+                }
+                Ok(Ok(None)) => {}
+                _ => {
+                    diagnostic.get_or_insert("INVALID_COVER");
+                }
+            }
+        }
+    }
+    let mut source_changed = false;
+    for (path, file) in paths.iter().zip(&known) {
+        if !files::path_matches(directory, Path::new(path), false, Some(&file.stamp)) {
+            diagnostics.insert(
+                path.clone(),
+                FileDiagnostic {
+                    state: "pending",
+                    code: "SOURCE_PENDING",
+                },
+            );
+            source_changed = true;
+        }
+    }
+    if source_changed {
+        return Ok(Some(Prepared {
+            tracks: Vec::new(),
+            chapters: Vec::new(),
+            cover: None,
+            ..prepared
+        }));
+    }
+    prepared.metadata = metadata;
+    prepared.diagnostic = diagnostic;
+    prepared.state = if invalid { "invalid" } else { "available" };
+    prepared.duration = (!invalid).then_some(duration);
+    prepared
+        .chapters
+        .sort_by(|a, b| (a.start_ms, a.end_ms, &a.title).cmp(&(b.start_ms, b.end_ms, &b.title)));
+    prepared.source_stamps = known.into_iter().map(|file| file.stamp).collect();
+    if root.trust_local_moves && !invalid {
+        prepared.move_identity = prepared.ordered_move_identity();
+    }
+    prepared.sidecar = Some((side_path, stamp));
+    Ok(Some(prepared))
+}
+
+fn invalid_diagnostic(code: &str) -> &'static str {
+    match code {
+        "FILE_SIZE_LIMIT" => "FILE_SIZE_LIMIT",
+        "PROBE_OUTPUT_LIMIT" => "PROBE_OUTPUT_LIMIT",
+        "NO_VERIFIED_TIMELINE" => "NO_VERIFIED_TIMELINE",
+        _ => "PROBE_REJECTED",
+    }
+}

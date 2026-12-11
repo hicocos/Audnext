@@ -1,0 +1,2 @@
+# Preserve upstream unified diffs byte for byte, including blank context lines.
+*.diff -whitespace

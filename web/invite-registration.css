@@ -1,0 +1,31 @@
+.library-app #registration-entry {
+  margin-block-start: 1.15rem;
+  padding-block-start: 1rem;
+  border-block-start: 1px solid var(--library-line);
+}
+
+.library-app #registration-entry p {
+  margin-block-end: 0;
+}
+
+.library-app #registration-entry button,
+.library-app #return-to-login {
+  inline-size: 100%;
+}
+
+.library-app #registration-panel :is(#registration-password-help, #registration-email-help) {
+  margin: .25rem 0 0;
+  font-size: .875rem;
+}
+
+.library-app #join-form > button {
+  margin-block-start: 1.15rem;
+}
+
+.library-app #registration-status {
+  margin-block: 1.15rem 0;
+}
+
+.library-app #return-to-login {
+  margin-block-start: .65rem;
+}

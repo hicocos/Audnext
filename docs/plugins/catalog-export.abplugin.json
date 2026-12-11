@@ -1,0 +1,38 @@
+{
+  "schema_version": 1,
+  "id": "catalog-export",
+  "name": "书库 JSON 导出",
+  "version": "1.0.0",
+  "description": "导出当前读者有权访问的书目，也可按时长查看匹配科幻的书目。",
+  "author": "Audnext",
+  "permissions": ["catalog.read"],
+  "endpoints": [
+    {
+      "name": "books",
+      "limit": 50,
+      "sort": "title_asc",
+      "fields": [
+        { "name": "id", "source": "item_id" },
+        { "name": "library", "source": "library_id" },
+        { "name": "book_title", "source": "title" },
+        { "name": "author_names", "source": "authors" },
+        { "name": "labels", "source": "tags" }
+      ]
+    },
+    {
+      "name": "science-fiction",
+      "limit": 25,
+      "sort": "duration_desc",
+      "match": [
+        { "field": "catalog", "operator": "contains", "value": "科幻" }
+      ],
+      "fields": [
+        { "name": "id", "source": "item_id" },
+        { "name": "title", "source": "title" },
+        { "name": "summary", "source": "description" },
+        { "name": "length_ms", "source": "duration_ms" },
+        { "name": "availability", "source": "availability" }
+      ]
+    }
+  ]
+}

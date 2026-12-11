@@ -1,0 +1,89 @@
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "${AB_CONTAINER_LOG_SIZE:-10m}"
+    max-file: "${AB_CONTAINER_LOG_FILES:-3}"
+
+x-app: &app
+  image: ${AB_IMAGE:?release image tag}
+  pull_policy: never
+  network_mode: host
+  init: true
+  stop_grace_period: 15s
+  env_file: ${AB_APP_ENV:?service environment file}
+  security_opt: [no-new-privileges:true]
+  logging: *logging
+  ulimits:
+    nofile: 4096
+services:
+  db:
+    image: ${POSTGRES_IMAGE:?source images.env}
+    logging: *logging
+    pull_policy: never
+    network_mode: host
+    command: [postgres, -c, 'config_file=/etc/audiobook-postgresql.conf', -c, 'port=${AB_PG_PORT:?database port}']
+    environment:
+      POSTGRES_PASSWORD_FILE: /run/audiobook-secrets/pg-admin
+      POSTGRES_INITDB_ARGS: --data-checksums --locale=C.UTF-8 --auth-host=scram-sha-256
+    volumes:
+      - ${AB_DATA_ROOT:?data directory}/pg:/var/lib/postgresql/data
+      - ${AB_CONFIG_ROOT:?configuration directory}/postgresql.conf:/etc/audiobook-postgresql.conf:ro
+      - ${AB_SECRET_ROOT:?secret directory}/pg-admin:/run/audiobook-secrets/pg-admin:ro
+    cpus: ${AB_PG_CPUS:?database CPU quota}
+    mem_limit: ${AB_PG_MEMORY:?database memory limit}
+    pids_limit: 100
+    stop_grace_period: 30s
+  api:
+    <<: *app
+    user: '18001:18001'
+    command: [/opt/audiobook/bin/audiobook-api]
+    environment:
+      AB_NGINX_DOWNLOAD_LOG: /run/audiobook-edge/download-completions.log
+    volumes:
+      - ${AB_DATA_ROOT}/edge:/run/audiobook-edge:ro
+      - ${AB_DATA_ROOT}/media:/srv/audiobook/media:ro
+      - ${AB_SECRET_ROOT}/api-dsn:/run/audiobook-secrets/api-dsn:ro
+    cpus: ${AB_API_CPUS:?API CPU quota}
+    mem_limit: ${AB_API_MEMORY:?API memory limit}
+    pids_limit: 100
+  worker:
+    <<: *app
+    user: '18002:18001'
+    command: [/opt/audiobook/bin/audiobook-worker]
+    volumes:
+      - ${AB_DATA_ROOT}/media:/srv/audiobook/media
+      - ${AB_DATA_ROOT}/library:/srv/audiobook/library:ro
+      - ${AB_SECRET_ROOT}/worker-dsn:/run/audiobook-secrets/worker-dsn:ro
+    cpus: ${AB_WORKER_CPUS:?worker CPU quota}
+    mem_limit: ${AB_WORKER_MEMORY:?worker memory limit}
+    pids_limit: 160
+  migrate:
+    <<: *app
+    profiles: [maintenance]
+    command: [/opt/audiobook/bin/audiobook-api, migrate]
+    user: '18003:18001'
+    volumes:
+      - ${AB_DATA_ROOT}/library:/srv/audiobook/library:ro
+      - ${AB_SECRET_ROOT}/migration-dsn:/run/audiobook-secrets/migration-dsn:ro
+  edge:
+    <<: *app
+    pid: service:api
+    command: [/opt/audiobook/deploy/stage8/edge.sh]
+    stop_signal: SIGQUIT
+    environment:
+      EDGE_LISTEN: ${EDGE_LISTEN:?HTTPS bind address}
+      EDGE_NAME: ${EDGE_NAME:?TLS host name}
+      EDGE_HTTP_CONNECTIONS: ${EDGE_HTTP_CONNECTIONS:?HTTP connections}
+      EDGE_MEDIA_CONNECTIONS: ${EDGE_MEDIA_CONNECTIONS:?media connections}
+      EDGE_WORKER_CONNECTIONS: ${EDGE_WORKER_CONNECTIONS:?edge descriptors}
+      EDGE_PROXY_TIMEOUT_MS: ${EDGE_PROXY_TIMEOUT_MS:?edge upstream timeout}
+      EDGE_LOGIN_RATE: ${EDGE_LOGIN_RATE:?login rate}
+      EDGE_LOGIN_BURST: ${EDGE_LOGIN_BURST:?login burst}
+    volumes:
+      - ${AB_DATA_ROOT}/media:/srv/audiobook/media:ro
+      - ${AB_DATA_ROOT}/edge:/run/audiobook-edge
+      - ${AB_CONFIG_ROOT}/tls-cert.pem:/run/audiobook-tls/cert.pem:ro
+      - ${AB_SECRET_ROOT}/tls-key.pem:/run/audiobook-tls/key.pem:ro
+    cpus: ${AB_EDGE_CPUS:?edge CPU quota}
+    mem_limit: ${AB_EDGE_MEMORY:?edge memory limit}
+    pids_limit: 40

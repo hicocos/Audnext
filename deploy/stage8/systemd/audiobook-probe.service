@@ -1,0 +1,30 @@
+[Unit]
+Description=Audiobook independent HTTPS reader probe
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=audiobook-probe
+Group=audiobook-probe
+EnvironmentFile=/etc/audiobook/observe.env
+ExecStart=/usr/bin/python3 -B ${AB_OBSERVE_PROGRAM} probe ${AB_PROBE_CONFIG}
+RuntimeDirectory=audiobook-probe
+RuntimeDirectoryMode=0750
+UMask=0077
+Restart=on-failure
+RestartSec=30s
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+CPUQuota=10%
+MemoryMax=64M
+TasksMax=8
+LimitNOFILE=64
+LimitCORE=0
+LogNamespace=audiobook
+LogRateLimitIntervalSec=30s
+LogRateLimitBurst=20
+
+[Install]
+WantedBy=multi-user.target

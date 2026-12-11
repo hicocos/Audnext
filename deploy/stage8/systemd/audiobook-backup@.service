@@ -1,0 +1,15 @@
+[Unit]
+Description=Audiobook logical backup lifecycle (%i)
+After=network.target
+
+[Service]
+Type=oneshot
+UMask=0077
+EnvironmentFile=/etc/audiobook/backup-cycle.env
+ExecStart=/usr/bin/python3 -B ${AB_BACKUP_PROGRAM} %i ${AB_BACKUP_CONFIG}
+TimeoutStartSec=2h
+TimeoutStopSec=45s
+Nice=10
+IOSchedulingClass=idle
+StandardOutput=journal
+StandardError=journal

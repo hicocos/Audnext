@@ -1,0 +1,571 @@
+use std::{
+    collections::{BTreeMap, VecDeque},
+    ffi::{CStr, CString, OsStr},
+    fs::{self, File, Metadata},
+    io::{self, Read},
+    os::{
+        fd::{AsRawFd, FromRawFd, RawFd},
+        unix::{ffi::OsStrExt, fs::MetadataExt},
+    },
+    path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+const NO_XDEV: u64 = 0x01;
+const NO_SYMLINKS: u64 = 0x04;
+const BENEATH: u64 = 0x08;
+pub const MARKER: &str = ".audiobook-root";
+
+#[repr(C)]
+struct OpenHow {
+    flags: u64,
+    mode: u64,
+    resolve: u64,
+}
+
+fn open_at(fd: RawFd, path: &OsStr, directory: bool, resolve: u64) -> io::Result<File> {
+    let path = CString::new(path.as_bytes())?;
+    let flags = libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NONBLOCK;
+    let flags = if directory {
+        flags | libc::O_DIRECTORY
+    } else {
+        flags
+    };
+    let how = OpenHow {
+        flags: flags as u64,
+        mode: 0,
+        resolve,
+    };
+    // openat2 atomically enforces confinement while resolving all path components.
+    let result = unsafe {
+        libc::syscall(
+            libc::SYS_openat2,
+            fd,
+            path.as_ptr(),
+            &how,
+            size_of::<OpenHow>(),
+        )
+    };
+    if result < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { File::from_raw_fd(result as RawFd) })
+}
+
+pub fn absolute(path: &Path) -> io::Result<File> {
+    open_at(libc::AT_FDCWD, path.as_os_str(), true, NO_SYMLINKS)
+}
+
+pub fn relative(root: &File, path: &Path, directory: bool) -> io::Result<File> {
+    let fd = open_relative(root, path, directory)?;
+    if !directory && !fd.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "not a regular file",
+        ));
+    }
+    Ok(fd)
+}
+
+fn open_relative(root: &File, path: &Path, directory: bool) -> io::Result<File> {
+    let name = if path.as_os_str().is_empty() {
+        OsStr::new(".")
+    } else {
+        path.as_os_str()
+    };
+    open_at(
+        root.as_raw_fd(),
+        name,
+        directory,
+        BENEATH | NO_SYMLINKS | NO_XDEV,
+    )
+}
+
+pub type FileKey = (u64, u64, u128);
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Stamp {
+    dev: u64,
+    inode: u64,
+    size: u64,
+    mtime: (i64, i64),
+    ctime: (i64, i64),
+    birth: Option<u128>,
+    links: u64,
+}
+
+impl Stamp {
+    pub fn from(meta: Metadata) -> Self {
+        Self {
+            dev: meta.dev(),
+            inode: meta.ino(),
+            size: meta.size(),
+            mtime: (meta.mtime(), meta.mtime_nsec()),
+            ctime: (meta.ctime(), meta.ctime_nsec()),
+            birth: meta
+                .created()
+                .ok()
+                .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+                .map(|duration| duration.as_nanos()),
+            links: meta.nlink(),
+        }
+    }
+
+    pub fn key(&self) -> String {
+        format!(
+            "stat-v1:{}:{}:{}:{:?}:{:?}:{:?}",
+            self.dev, self.inode, self.size, self.mtime, self.ctime, self.birth
+        )
+    }
+
+    pub fn file_key(&self) -> Option<FileKey> {
+        self.birth.map(|birth| (self.dev, self.inode, birth))
+    }
+
+    pub fn move_key(&self) -> Option<FileKey> {
+        self.file_key().filter(|_| self.links == 1)
+    }
+
+    pub fn size(&self) -> u64 {
+        self.size
+    }
+
+    pub fn old_enough(&self, minimum: std::time::Duration) -> bool {
+        let age_since = |seconds: i64, nanos: i64| {
+            let time = UNIX_EPOCH + std::time::Duration::new(seconds.max(0) as u64, nanos as u32);
+            SystemTime::now()
+                .duration_since(time)
+                .is_ok_and(|age| age >= minimum)
+        };
+        age_since(self.mtime.0, self.mtime.1) && age_since(self.ctime.0, self.ctime.1)
+    }
+}
+
+#[derive(Clone, sqlx::FromRow)]
+pub struct Root {
+    pub root_id: Uuid,
+    pub library_id: Uuid,
+    pub absolute_path: String,
+    pub device: String,
+    pub inode: String,
+    pub marker: Uuid,
+    pub trust_local_moves: bool,
+    pub generation: i64,
+}
+
+pub fn root_marker(root: &File) -> Result<Uuid> {
+    let text = read_small(root, Path::new(MARKER), 40)?.context("missing root marker")?;
+    Uuid::parse_str(std::str::from_utf8(&text.bytes)?.trim()).context("invalid root marker")
+}
+
+impl Root {
+    pub fn open(&self) -> Result<File> {
+        let root = absolute(Path::new(&self.absolute_path))?;
+        let meta = root.metadata()?;
+        ensure!(
+            meta.dev().to_string() == self.device
+                && meta.ino().to_string() == self.inode
+                && root_marker(&root)? == self.marker,
+            "scan root identity does not match"
+        );
+        Ok(root)
+    }
+}
+
+pub struct Inventory {
+    pub root: File,
+    pub paths: BTreeMap<String, Vec<String>>,
+    directories: BTreeMap<PathBuf, Stamp>,
+    pub files: usize,
+}
+
+impl Inventory {
+    pub fn group_current(&self, pin: &File, group: &str, paths: &[String]) -> bool {
+        let path = Path::new(group);
+        let directory = if paths.len() == 1 && paths[0] == group {
+            path.parent()
+                .expect("top-level audio has a relative parent")
+        } else {
+            path
+        };
+        self.directories
+            .get(directory)
+            .is_some_and(|stamp| path_matches(pin, directory, true, Some(stamp)))
+    }
+
+    pub fn target(
+        root: File,
+        group: &str,
+        cap: usize,
+        stop: &tokio::sync::watch::Receiver<bool>,
+    ) -> Result<Self> {
+        let path = Path::new(group);
+        ensure!(
+            !path.as_os_str().is_empty()
+                && path
+                    .components()
+                    .all(|part| matches!(part, std::path::Component::Normal(_))),
+            "invalid target group"
+        );
+        let mut inventory = Self::new(root);
+        match inventory.read_directory(path) {
+            Ok(entries) => {
+                for (index, entry) in entries.enumerate() {
+                    ensure!(!*stop.borrow(), "enumeration cancelled");
+                    ensure!(index < cap, "target enumeration budget exceeded");
+                    let entry = entry?;
+                    if entry.file_type()?.is_file() {
+                        inventory.add_track(path.join(entry.file_name()), Some(path))?;
+                    }
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error)
+                if error.kind() == io::ErrorKind::NotADirectory
+                    && path.components().count() == 1
+                    && audio(path) =>
+            {
+                if let Err(error) = relative(&inventory.root, path, false) {
+                    if error.kind() == io::ErrorKind::NotFound {
+                        return Ok(inventory);
+                    }
+                    return Err(error.into());
+                }
+                let parent = Path::new("");
+                inventory
+                    .directories
+                    .insert(parent.to_owned(), Stamp::from(inventory.root.metadata()?));
+                inventory.add_track(path.to_owned(), None)?;
+            }
+            Err(error) => return Err(error.into()),
+        }
+        Ok(inventory.sorted())
+    }
+
+    fn new(root: File) -> Self {
+        Self {
+            root,
+            paths: BTreeMap::new(),
+            directories: BTreeMap::new(),
+            files: 0,
+        }
+    }
+
+    fn read_directory(&mut self, dir: &Path) -> io::Result<fs::ReadDir> {
+        let handle = relative(&self.root, dir, true)?;
+        self.directories
+            .insert(dir.to_owned(), Stamp::from(handle.metadata()?));
+        fs::read_dir(format!("/proc/self/fd/{}", handle.as_raw_fd()))
+    }
+
+    fn add_track(&mut self, path: PathBuf, album: Option<&Path>) -> Result<()> {
+        if audio(&path) {
+            let key = album
+                .unwrap_or(&path)
+                .to_str()
+                .context("non-UTF-8 group")?
+                .to_owned();
+            let track = path
+                .into_os_string()
+                .into_string()
+                .map_err(|_| anyhow::anyhow!("non-UTF-8 track"))?;
+            self.paths.entry(key).or_default().push(track);
+            self.files += 1;
+        }
+        Ok(())
+    }
+
+    fn sorted(mut self) -> Self {
+        for tracks in self.paths.values_mut() {
+            sort_tracks(tracks);
+        }
+        self
+    }
+}
+
+// A Linux directory stream has one bounded kernel-read buffer. Store the
+// cookie after the last consumed record, including when a page ends mid-buffer.
+pub struct DirectoryReader {
+    handle: File,
+    buffer: Box<[u8; 32 * 1024]>,
+    offset: usize,
+    end: usize,
+    pub stamp: String,
+    pub cookie: i64,
+    pub restartable: bool,
+}
+
+pub enum Entry {
+    Directory(String),
+    Track(String),
+    Other,
+}
+
+impl DirectoryReader {
+    pub fn open(root: &File, path: &Path) -> io::Result<Self> {
+        let handle = relative(root, path, true)?;
+        let stamp = Stamp::from(handle.metadata()?).key();
+        let mut filesystem = std::mem::MaybeUninit::<libc::statfs>::uninit();
+        // fstatfs initializes the output on success.
+        let restartable = unsafe {
+            libc::fstatfs(handle.as_raw_fd(), filesystem.as_mut_ptr()) == 0
+                && filesystem.assume_init().f_type == libc::EXT4_SUPER_MAGIC
+        };
+        Ok(Self {
+            handle,
+            buffer: Box::new([0; 32 * 1024]),
+            offset: 0,
+            end: 0,
+            stamp,
+            cookie: 0,
+            restartable,
+        })
+    }
+
+    pub fn resume(&mut self, cookie: i64) -> io::Result<()> {
+        // Only restore offsets for an unchanged directory on the supported
+        // Linux ext family. Other filesystems restart a partial directory.
+        let result = unsafe { libc::lseek(self.handle.as_raw_fd(), cookie, libc::SEEK_SET) };
+        if result == -1 {
+            return Err(io::Error::last_os_error());
+        }
+        if result != cookie {
+            return Err(io::Error::other("directory cookie changed"));
+        }
+        self.cookie = cookie;
+        Ok(())
+    }
+
+    pub fn page(
+        &mut self,
+        limit: usize,
+        stop: &tokio::sync::watch::Receiver<bool>,
+    ) -> Result<(Vec<Entry>, bool)> {
+        let mut entries = Vec::new();
+        while entries.len() < limit {
+            ensure!(!*stop.borrow(), "enumeration cancelled");
+            match self.next()? {
+                Some(entry) => entries.push(entry),
+                None => return Ok((entries, true)),
+            }
+        }
+        Ok((entries, false))
+    }
+
+    fn next(&mut self) -> Result<Option<Entry>> {
+        loop {
+            if self.offset == self.end {
+                // Linux getdents64 writes at most the advertised buffer length.
+                let got = unsafe {
+                    libc::syscall(
+                        libc::SYS_getdents64,
+                        self.handle.as_raw_fd(),
+                        self.buffer.as_mut_ptr(),
+                        self.buffer.len(),
+                    )
+                };
+                if got < 0 {
+                    let error = io::Error::last_os_error();
+                    if error.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(error.into());
+                }
+                if got == 0 {
+                    return Ok(None);
+                }
+                self.offset = 0;
+                self.end = got as usize;
+            }
+            // linux_dirent64: inode, offset, record length, type, NUL-terminated name.
+            let record = &self.buffer[self.offset..self.end];
+            ensure!(record.len() >= 20, "short directory record");
+            let size = usize::from(u16::from_ne_bytes(record[16..18].try_into()?));
+            ensure!(
+                (20..=record.len()).contains(&size),
+                "invalid directory record length"
+            );
+            self.offset += size;
+            self.cookie = i64::from_ne_bytes(record[8..16].try_into()?);
+            let name = CStr::from_bytes_until_nul(&record[19..size])?;
+            if matches!(name.to_bytes(), b"." | b"..") {
+                continue;
+            }
+            let text = name.to_str().context("non-UTF-8 path")?;
+            let ty = match record[18] {
+                libc::DT_UNKNOWN => self.entry_type(name)?,
+                kind => kind,
+            };
+            return Ok(Some(match ty {
+                libc::DT_DIR => Entry::Directory(text.to_owned()),
+                libc::DT_REG if audio(Path::new(text)) => Entry::Track(text.to_owned()),
+                _ => Entry::Other,
+            }));
+        }
+    }
+
+    fn entry_type(&self, name: &CStr) -> io::Result<u8> {
+        let mut status = std::mem::MaybeUninit::<libc::stat>::uninit();
+        // Directory handles stay pinned, and symlinks are not followed.
+        if unsafe {
+            libc::fstatat(
+                self.handle.as_raw_fd(),
+                name.as_ptr(),
+                status.as_mut_ptr(),
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        } != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(
+            match unsafe { status.assume_init().st_mode } & libc::S_IFMT {
+                libc::S_IFDIR => libc::DT_DIR,
+                libc::S_IFREG => libc::DT_REG,
+                _ => libc::DT_UNKNOWN,
+            },
+        )
+    }
+}
+
+pub fn directory_matches(root: &File, path: &str, stamp: &str) -> bool {
+    relative(root, Path::new(path), true)
+        .and_then(|dir| dir.metadata())
+        .is_ok_and(|meta| Stamp::from(meta).key() == stamp)
+}
+
+pub fn sort_tracks(tracks: &mut Vec<String>) {
+    let mut keys: Vec<_> = tracks
+        .drain(..)
+        .map(|path| (crate::pg::catalog::normalized(&path), path))
+        .collect();
+    keys.sort_unstable_by(|(ka, pa), (kb, pb)| natural(ka, kb).then_with(|| pa.cmp(pb)));
+    tracks.extend(keys.into_iter().map(|(_, path)| path));
+}
+
+fn audio(path: &Path) -> bool {
+    path.extension().and_then(OsStr::to_str).is_some_and(|ext| {
+        matches!(
+            ext.to_ascii_lowercase().as_str(),
+            "mp3" | "m4a" | "m4b" | "mp4" | "aac" | "flac" | "wav" | "ogg" | "opus" | "mka" | "wma"
+        )
+    })
+}
+
+pub struct SmallFile {
+    pub bytes: Vec<u8>,
+    pub stamp: Stamp,
+}
+
+pub fn path_matches(root: &File, path: &Path, directory: bool, expected: Option<&Stamp>) -> bool {
+    match (expected, relative(root, path, directory)) {
+        (Some(expected), Ok(file)) => file
+            .metadata()
+            .is_ok_and(|meta| Stamp::from(meta) == *expected),
+        (None, Err(error)) => error.kind() == io::ErrorKind::NotFound,
+        _ => false,
+    }
+}
+
+pub fn read_small(root: &File, path: &Path, max: usize) -> Result<Option<SmallFile>> {
+    let file = match relative(root, path, false) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let stamp = Stamp::from(file.metadata()?);
+    ensure!(
+        stamp.size() <= max as u64,
+        "auxiliary file exceeds byte limit"
+    );
+    let mut bytes = Vec::new();
+    (&file).take(max as u64 + 1).read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() <= max && stamp == Stamp::from(file.metadata()?),
+        "auxiliary file changed while reading"
+    );
+    Ok(Some(SmallFile { bytes, stamp }))
+}
+
+fn natural(left: &str, right: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering::Equal;
+    let (mut left, mut right) = (left.as_bytes(), right.as_bytes());
+    while let (Some(a), Some(b)) = (left.first(), right.first()) {
+        if a.is_ascii_digit() && b.is_ascii_digit() {
+            let al = left.iter().take_while(|c| c.is_ascii_digit()).count();
+            let bl = right.iter().take_while(|c| c.is_ascii_digit()).count();
+            let significant = |digits: &[u8]| {
+                digits
+                    .iter()
+                    .position(|&c| c != b'0')
+                    .unwrap_or(digits.len())
+            };
+            let (an, bn) = (
+                &left[significant(&left[..al])..al],
+                &right[significant(&right[..bl])..bl],
+            );
+            let order = an.len().cmp(&bn.len()).then_with(|| an.cmp(bn));
+            if order != Equal {
+                return order;
+            }
+            left = &left[al..];
+            right = &right[bl..];
+        } else {
+            let order = a.cmp(b);
+            if order != Equal {
+                return order;
+            }
+            left = &left[1..];
+            right = &right[1..];
+        }
+    }
+    left.len().cmp(&right.len())
+}
+
+pub fn missing(root: &File, path: &str) -> bool {
+    // No directory flag is set for the leaf. ENOTDIR means an ancestor
+    // of the old track is now a non-directory, so the track cannot exist.
+    match open_relative(root, Path::new(path), false) {
+        // A confined, readable directory cannot be the old regular track.
+        // Other leaf types and resolution failures are inconclusive.
+        Ok(file) => file.metadata().is_ok_and(|meta| meta.is_dir()),
+        Err(e) => matches!(
+            e.kind(),
+            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+        ),
+    }
+}
+
+/// Discover a bounded set of notification paths. Scan coverage never relies on this set.
+pub fn watch_paths(root: &File, slots: usize, entries: &mut usize) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    let mut pending = VecDeque::from([PathBuf::new()]);
+    while let Some(path) = pending.pop_front() {
+        let Ok(handle) = relative(root, &path, true) else {
+            continue;
+        };
+        paths.push(path.clone());
+        if paths.len() >= slots {
+            break;
+        }
+        let Ok(children) = fs::read_dir(format!("/proc/self/fd/{}", handle.as_raw_fd())) else {
+            continue;
+        };
+        for entry in children {
+            if *entries == 0 || paths.len() + pending.len() >= slots {
+                break;
+            }
+            *entries -= 1;
+            if let Ok(entry) = entry
+                && entry.file_type().is_ok_and(|kind| kind.is_dir())
+            {
+                pending.push_back(path.join(entry.file_name()));
+            }
+        }
+    }
+    paths
+}

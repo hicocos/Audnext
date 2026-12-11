@@ -1,0 +1,382 @@
+//! Linux probe supervision. The supervisor owns the slot until its process tree is empty.
+use std::{
+    ffi::{OsStr, OsString},
+    fs::{self, File, OpenOptions},
+    io::{self, Read, Write},
+    os::{
+        fd::{AsRawFd, FromRawFd},
+        unix::{
+            fs::{FileExt, OpenOptionsExt},
+            net::UnixStream,
+            process::CommandExt,
+        },
+    },
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    sync::atomic::{AtomicBool, Ordering},
+    thread,
+    time::Duration,
+};
+
+use uuid::Uuid;
+
+const JOB_SLOT_COUNT: i16 = 96;
+const SCAN_SLOT_COUNT: i16 = 32;
+pub(super) const IMPORT_SLOT: i16 = 2 * JOB_SLOT_COUNT - SCAN_SLOT_COUNT + 1;
+const SLOT_COUNT: i16 = IMPORT_SLOT;
+
+pub(crate) fn validation_slot(slot: i16) -> i16 {
+    debug_assert!((SCAN_SLOT_COUNT + 1..=JOB_SLOT_COUNT).contains(&slot));
+    slot + JOB_SLOT_COUNT - SCAN_SLOT_COUNT
+}
+pub(crate) const OUTPUT_LIMIT: &str = "AB_SUPERVISOR_OUTPUT_LIMIT";
+const HANDSHAKE_MS: u64 = 2_000;
+const MEDIA_ADDRESS_SPACE: libc::rlim_t = 1024 * 1024 * 1024;
+pub(crate) const TIMED_OUT: i32 = 124;
+pub(crate) const STOPPED: i32 = 125;
+const SUPERVISOR_ERROR: i32 = 126;
+static SIGNALLED: AtomicBool = AtomicBool::new(false);
+
+fn directory(media: &Path) -> PathBuf {
+    media.join("tracks/.probe-slots")
+}
+
+fn slot_file(media: &Path, slot: i16) -> io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(directory(media).join(slot.to_string()))
+}
+
+pub fn prepare(media: &Path) -> io::Result<Uuid> {
+    let dir = directory(media);
+    fs::create_dir_all(&dir)?;
+    let id_file = dir.join("id");
+    if !id_file.exists() {
+        let id = Uuid::new_v4().to_string();
+        let temp = dir.join(&id);
+        fs::write(&temp, &id)?;
+        let result = fs::hard_link(&temp, &id_file);
+        fs::remove_file(temp)?;
+        match result {
+            Ok(()) => File::open(&dir)?.sync_all()?,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    }
+    for slot in 1..=SLOT_COUNT {
+        let path = dir.join(slot.to_string());
+        if !path.exists() {
+            let temp = dir.join(Uuid::new_v4().to_string());
+            fs::write(&temp, b"0")?;
+            let result = fs::hard_link(&temp, path);
+            fs::remove_file(temp)?;
+            match result {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    File::open(&dir)?.sync_all()?;
+    fs::read_to_string(id_file)?
+        .parse()
+        .map_err(io::Error::other)
+}
+
+pub fn try_slot(media: &Path, slot: i16) -> io::Result<Option<File>> {
+    let file = slot_file(media, slot)?;
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        let err = io::Error::last_os_error();
+        return if err.kind() == io::ErrorKind::WouldBlock {
+            Ok(None)
+        } else {
+            Err(err)
+        };
+    }
+    let mut dirty = [0];
+    file.read_exact_at(&mut dirty, 0)?;
+    // A force-killed supervisor leaves this byte set. Its lock closing is
+    // insufficient proof, so fail closed until the operator verifies cleanup.
+    Ok((dirty == *b"0").then_some(file))
+}
+
+// A derived attempt can encode and validate concurrently. Keep both
+// locks until the attempt is settled so recovery cannot inherit live tools.
+pub(crate) fn try_job_slots(media: &Path, slot: i16) -> io::Result<Option<(File, Option<File>)>> {
+    let Some(encoder) = try_slot(media, slot)? else {
+        return Ok(None);
+    };
+    if slot <= SCAN_SLOT_COUNT {
+        return Ok(Some((encoder, None)));
+    }
+    Ok(try_slot(media, validation_slot(slot))?.map(|decoder| (encoder, Some(decoder))))
+}
+
+pub fn clock_ms() -> u64 {
+    let mut now = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    assert_eq!(
+        unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut now) },
+        0
+    );
+    now.tv_sec as u64 * 1000 + now.tv_nsec as u64 / 1_000_000
+}
+
+pub(crate) fn command(
+    file: &File,
+    media: &Path,
+    slot: i16,
+    program: &Path,
+    arguments: &[&str],
+    timeout: Duration,
+    grace: Duration,
+) -> io::Result<(tokio::process::Command, tokio::net::UnixStream)> {
+    let (parent, child) = UnixStream::pair()?;
+    parent.set_nonblocking(true)?;
+    let socket = tokio::net::UnixStream::from_std(parent)?;
+    let fd = file.as_raw_fd();
+    let mut command = Command::new("/proc/self/exe");
+    command
+        .env_remove(OUTPUT_LIMIT)
+        .arg("--probe-supervisor")
+        .arg(media)
+        .arg(slot.to_string())
+        .arg(timeout.as_millis().to_string())
+        .arg(grace.as_millis().to_string())
+        .arg(program)
+        .args(arguments)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0);
+    unsafe {
+        command.pre_exec(move || {
+            let control = libc::fcntl(child.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 10);
+            if control < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let result = if libc::dup2(fd, 3) < 0
+                || libc::fcntl(3, libc::F_SETFD, 0) < 0
+                || libc::dup2(control, 4) < 0
+            {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(())
+            };
+            libc::close(control);
+            result
+        });
+    }
+    Ok((command.into(), socket))
+}
+
+extern "C" fn stop_signal(_: libc::c_int) {
+    SIGNALLED.store(true, Ordering::Relaxed);
+}
+
+// EOF also covers abrupt worker death. There is only one writer, and every
+// frame is a single absolute CLOCK_BOOTTIME deadline, including zero to stop.
+fn update_deadline(socket: &mut UnixStream, deadline: &mut u64) -> io::Result<()> {
+    let mut frame = [0; 8];
+    let read = unsafe {
+        libc::recv(
+            socket.as_raw_fd(),
+            frame.as_mut_ptr().cast(),
+            frame.len(),
+            libc::MSG_PEEK,
+        )
+    };
+    match read {
+        0 => *deadline = 0,
+        8 => {
+            socket.read_exact(&mut frame)?;
+            *deadline = u64::from_ne_bytes(frame);
+        }
+        n if n < 0 => {
+            let e = io::Error::last_os_error();
+            if !matches!(
+                e.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+            ) {
+                return Err(e);
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+pub fn supervisor_cli() -> Option<i32> {
+    let mut args = std::env::args_os().skip(1);
+    if args.next().as_deref() != Some(OsStr::new("--probe-supervisor")) {
+        return None;
+    }
+    let result = supervise(args.collect());
+    Some(match result {
+        Ok(status) => status,
+        Err(e) => {
+            eprintln!("probe supervisor: {e}");
+            SUPERVISOR_ERROR
+        }
+    })
+}
+
+fn supervise(args: Vec<OsString>) -> io::Result<i32> {
+    let [media, slot, timeout, grace, executable, arguments @ ..] = args.as_slice() else {
+        return Err(io::ErrorKind::InvalidInput.into());
+    };
+    let number = |arg: &OsStr| -> io::Result<u64> {
+        arg.to_string_lossy().parse().map_err(io::Error::other)
+    };
+    let slot = i16::try_from(number(slot)?).map_err(io::Error::other)?;
+    let timeout = number(timeout)?;
+    let grace = number(grace)?;
+    if !(1..=SLOT_COUNT).contains(&slot)
+        || !(100..=120_000).contains(&timeout)
+        || !(20..=2_000).contains(&grace)
+    {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    if unsafe { libc::fcntl(4, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut socket = unsafe { UnixStream::from_raw_fd(4) };
+    // The slot must be held before the worker validates its execution.
+    // Send the authorization handshake only once the lock has been obtained.
+    let Some(lock) = try_slot(Path::new(media), slot)? else {
+        return Ok(STOPPED);
+    };
+    if unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    unsafe {
+        libc::signal(
+            libc::SIGTERM,
+            stop_signal as *const () as libc::sighandler_t,
+        );
+        libc::signal(libc::SIGINT, stop_signal as *const () as libc::sighandler_t);
+    }
+    socket.write_all(b"L")?;
+    socket.set_nonblocking(true)?;
+    let handshake = clock_ms() + HANDSHAKE_MS;
+    let mut deadline = u64::MAX;
+    while deadline == u64::MAX && clock_ms() < handshake && !SIGNALLED.load(Ordering::Relaxed) {
+        update_deadline(&mut socket, &mut deadline)?;
+        if deadline == u64::MAX {
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+    if deadline == u64::MAX || deadline <= clock_ms() || SIGNALLED.load(Ordering::Relaxed) {
+        return Ok(STOPPED);
+    }
+
+    lock.write_all_at(b"1", 0)?;
+    let mut command = Command::new(executable);
+    command
+        .args(arguments)
+        .process_group(0)
+        .env_clear()
+        .env("LC_ALL", "C")
+        .envs(std::env::vars_os().filter(|(key, _)| {
+            matches!(key.to_str(), Some("PATH" | "LD_LIBRARY_PATH" | "LD_PRELOAD"))
+                // Local gates and fault adapters used by the Debian suites.
+                || key.as_encoded_bytes().starts_with(b"AB_TEST_")
+        }));
+    let supervisor = unsafe { libc::getpid() };
+    let output_limit = std::env::var(OUTPUT_LIMIT)
+        .ok()
+        .map(|value| value.parse::<libc::rlim_t>().map_err(io::Error::other))
+        .transpose()?;
+    unsafe {
+        command.pre_exec(move || {
+            let mut address_space = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            if libc::getrlimit(libc::RLIMIT_AS, &mut address_space) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            address_space.rlim_cur = address_space.rlim_cur.min(MEDIA_ADDRESS_SPACE);
+            address_space.rlim_max = address_space.rlim_max.min(MEDIA_ADDRESS_SPACE);
+            if libc::setrlimit(libc::RLIMIT_AS, &address_space) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if let Some(maximum) = output_limit {
+                let limit = libc::rlimit {
+                    rlim_cur: maximum,
+                    rlim_max: maximum,
+                };
+                if libc::setrlimit(libc::RLIMIT_FSIZE, &limit) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if libc::getppid() != supervisor {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            Ok(())
+        });
+    }
+    let result = (|| {
+        let mut child = command.spawn()?;
+        let limit = clock_ms() + timeout;
+        loop {
+            update_deadline(&mut socket, &mut deadline)?;
+            let now = clock_ms();
+            if now >= deadline || SIGNALLED.load(Ordering::Relaxed) {
+                break Ok(STOPPED);
+            }
+            if now >= limit {
+                break Ok(TIMED_OUT);
+            }
+            if let Some(status) = child.try_wait()? {
+                break Ok(status.code().unwrap_or(SUPERVISOR_ERROR));
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    })();
+    reap_tree(grace)?;
+    lock.write_all_at(b"0", 0)?;
+    result
+}
+
+fn reap_tree(grace: u64) -> io::Result<()> {
+    let force_at = clock_ms() + grace;
+    loop {
+        let result = unsafe { libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG) };
+        if result > 0 {
+            continue;
+        }
+        if result < 0 {
+            let error = io::Error::last_os_error();
+            match error.raw_os_error() {
+                Some(libc::ECHILD) => return Ok(()),
+                Some(libc::EINTR) => continue,
+                _ => return Err(error),
+            }
+        }
+        // As each parent dies its children are adopted by this subreaper,
+        // including descendants which created a new process group or session.
+        let signal = if clock_ms() >= force_at {
+            libc::SIGKILL
+        } else {
+            libc::SIGTERM
+        };
+        for pid in fs::read_to_string("/proc/thread-self/children")?.split_whitespace() {
+            let pid = pid.parse::<libc::pid_t>().map_err(io::Error::other)?;
+            if unsafe { libc::kill(pid, signal) } != 0 {
+                let error = io::Error::last_os_error();
+                if error.raw_os_error() != Some(libc::ESRCH) {
+                    return Err(error);
+                }
+            }
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}

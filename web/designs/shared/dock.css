@@ -1,0 +1,238 @@
+:root {
+  --dock-lift: max(.875rem, calc(env(safe-area-inset-bottom, 0px) + .5rem));
+  --dock-clearance: calc(4.875rem + var(--dock-lift));
+  scroll-padding-block-end: var(--dock-clearance);
+}
+
+body { padding-block-end: var(--dock-clearance); }
+
+.public-header-actions {
+  display: flex;
+  align-items: center;
+  justify-self: end;
+  gap: clamp(.5rem, 2vw, 1.25rem);
+  margin-inline-start: auto;
+}
+
+.public-header-actions .header-login { margin-inline-start: 0; }
+
+.dock-search,
+.library-app button.dock-search {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: .35rem;
+  min-block-size: 44px;
+  padding: .25rem .4rem;
+  border: 0;
+  border-radius: .5rem;
+  background: transparent;
+  color: var(--library-accent, #16483b);
+  font: inherit;
+  font-size: .875rem;
+  font-weight: 650;
+  white-space: nowrap;
+}
+
+.dock-search:hover,
+.library-app button.dock-search:hover { background: var(--library-wash, #edf3ed); }
+
+.dock-search .dock-icon { inline-size: 1.1rem; block-size: 1.1rem; }
+
+.library-dock {
+  --dock-glass: rgb(231 243 234 / .63);
+  --dock-opaque: #eef5ef;
+  --dock-edge: rgb(35 66 49 / .2);
+  --dock-light: rgb(255 255 255 / .9);
+  --dock-bounce-light: rgb(252 255 253 / .7);
+  --dock-shadow: rgb(19 47 35 / .25);
+  --dock-ink: #192e25;
+  --dock-current: #093e2a;
+  --dock-lens-light: rgb(255 255 255 / .87);
+  --dock-lens-tint: rgb(185 224 202 / .58);
+  --dock-lens-edge: rgb(29 86 55 / .23);
+  --dock-pad: .3125rem;
+  position: fixed;
+  z-index: 20;
+  inset-inline: max(.75rem, env(safe-area-inset-left, 0px)) max(.75rem, env(safe-area-inset-right, 0px));
+  inset-block-end: var(--dock-lift);
+  max-inline-size: 26rem;
+  margin-inline: auto;
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0, 1fr);
+  padding: var(--dock-pad);
+  border-radius: 999px;
+  font-family: var(--library-sans, system-ui, sans-serif);
+}
+
+.library-dock[hidden] { display: none; }
+#account-dock { max-inline-size: 31rem; }
+.guest-dock { max-inline-size: 18rem; }
+
+@supports (color: light-dark(white, black)) {
+  .library-dock {
+    --dock-glass: light-dark(rgb(231 243 234 / .63), rgb(25 43 34 / .76));
+    --dock-opaque: light-dark(#eef5ef, #25382e);
+    --dock-edge: light-dark(rgb(35 66 49 / .2), rgb(191 229 204 / .25));
+    --dock-light: light-dark(rgb(255 255 255 / .9), rgb(221 255 232 / .48));
+    --dock-bounce-light: light-dark(rgb(252 255 253 / .7), rgb(186 228 198 / .22));
+    --dock-shadow: light-dark(rgb(19 47 35 / .25), rgb(0 0 0 / .55));
+    --dock-ink: light-dark(#192e25, #e1eee6);
+    --dock-current: light-dark(#093e2a, #e8fff0);
+    --dock-lens-light: light-dark(rgb(255 255 255 / .87), rgb(166 228 188 / .29));
+    --dock-lens-tint: light-dark(rgb(185 224 202 / .58), rgb(54 111 80 / .48));
+    --dock-lens-edge: light-dark(rgb(29 86 55 / .23), rgb(182 232 202 / .34));
+  }
+}
+
+.library-dock::before,
+.dock-lens {
+  position: absolute;
+  pointer-events: none;
+  border-radius: inherit;
+}
+
+.library-dock::before {
+  content: "";
+  inset: 0;
+  background:
+    radial-gradient(ellipse at 30% 0%, var(--dock-bounce-light), transparent 49%),
+    var(--dock-opaque);
+  box-shadow:
+    inset 0 0 0 1px var(--dock-edge),
+    inset 0 2px 2px -1px var(--dock-light),
+    inset 0 -2px 3px -1px var(--dock-bounce-light),
+    0 1px 3px -1px var(--dock-shadow),
+    0 10px 24px -8px var(--dock-shadow);
+}
+
+.dock-lens {
+  inset: var(--dock-pad) auto var(--dock-pad) 0;
+  inline-size: var(--lens-width, 0px);
+  transform: translateX(var(--lens-x, 0px)) scale(var(--lens-stretch, 1), var(--lens-height, 1));
+  opacity: 0;
+  background:
+    radial-gradient(ellipse farthest-side at 25% 0%, var(--dock-lens-light), transparent),
+    linear-gradient(168deg, var(--dock-lens-light), transparent 57%, var(--dock-bounce-light)),
+    var(--dock-lens-tint);
+  box-shadow:
+    inset 0 0 0 1px var(--dock-lens-edge),
+    inset 0 2px 2px -1px var(--dock-light),
+    inset 0 -3px 4px -2px var(--dock-bounce-light),
+    0 3px 7px -3px var(--dock-shadow);
+}
+
+@supports ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+  .library-dock::before {
+    background:
+      radial-gradient(ellipse at 30% 0%, var(--dock-bounce-light), transparent 49%),
+      var(--dock-glass);
+    -webkit-backdrop-filter: blur(14px) saturate(1.55);
+    backdrop-filter: blur(14px) saturate(1.55);
+  }
+
+  .dock-lens {
+    -webkit-backdrop-filter: saturate(1.32);
+    backdrop-filter: saturate(1.32);
+  }
+}
+
+.library-dock[data-lens-ready] .dock-lens { opacity: 1; }
+
+.library-dock > :is(a, button) {
+  position: relative;
+  display: grid;
+  place-items: center;
+  min-inline-size: 0;
+  min-block-size: max(48px, 3.125rem);
+  margin: 0;
+  padding: .3125rem .125rem;
+  border: 0;
+  border-radius: inherit;
+  color: var(--dock-ink);
+  background: transparent;
+  text-align: center;
+  text-decoration: none;
+  font: 650 .75rem/1.15 var(--library-sans, system-ui, sans-serif);
+  touch-action: manipulation;
+}
+
+.library-dock button:hover:not(:disabled) { background: transparent; }
+.library-dock > :is(a, button)[aria-current] { color: var(--dock-current); font-weight: 760; }
+.library-dock:not([data-lens-ready]) > [aria-current] { background: var(--dock-lens-tint); }
+
+.library-dock > :is(a, button):focus-visible {
+  z-index: 1;
+  outline: 2px solid var(--library-focus, #2c6d58);
+  outline-offset: -2px;
+}
+
+.library-app :is(#sign-in, #account) h1[tabindex="-1"]:focus-visible {
+  outline: 2px solid var(--library-focus, #2c6d58);
+  outline-offset: 3px;
+}
+
+.dock-item-content {
+  display: grid;
+  justify-items: center;
+  gap: .1875rem;
+  transform-origin: var(--dock-press-x, 50%) var(--dock-press-y, 50%);
+}
+
+.dock-icon {
+  display: block;
+  inline-size: 1.375rem;
+  block-size: 1.375rem;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.65;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  flex: none;
+}
+
+.library-dock [aria-current] .dock-icon-fill { fill: currentColor; fill-opacity: .38; }
+
+@media (prefers-reduced-motion: no-preference) {
+  .library-dock > :is(a, button):not(:focus-visible) .dock-item-content {
+    transition: transform 160ms cubic-bezier(.22, 1, .36, 1);
+  }
+
+  .library-dock > :is(a, button):active:not(:focus-visible) .dock-item-content {
+    transform: scale(.94);
+    transition-duration: 75ms;
+  }
+}
+
+@media (hover: hover) {
+  .library-dock > :is(a, button):hover:not([aria-current]) {
+    box-shadow: inset 0 0 0 1px var(--dock-edge);
+  }
+}
+
+.library-dock > :is(a, button):active:focus-visible { box-shadow: inset 0 0 0 2px var(--dock-edge); }
+
+@media (max-width: 45rem) {
+  .library-dock { inset-inline: max(.625rem, env(safe-area-inset-left, 0px)) max(.625rem, env(safe-area-inset-right, 0px)); }
+  .header-inner:has(.public-header-actions) { padding-block: .4rem; }
+}
+
+:root[data-dock-keyboard] .library-dock { visibility: hidden; }
+
+@media (prefers-reduced-motion: reduce) {
+  .library-dock > :is(a, button):active { box-shadow: inset 0 0 0 2px var(--dock-edge); }
+}
+
+@media (forced-colors: active) {
+  .library-dock::before {
+    background: Canvas;
+    border: 1px solid CanvasText;
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+
+  .dock-lens { display: none; }
+  .library-dock > :is(a, button)[aria-current] { border: 2px solid Highlight; color: Highlight; }
+  .library-dock > :is(a, button):focus-visible { outline-color: CanvasText; outline-offset: 0; }
+}

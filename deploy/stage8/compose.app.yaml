@@ -1,0 +1,24 @@
+# Optional App ingress. The public listener rejects playback with or without this overlay.
+services:
+  api:
+    environment:
+      AB_APP_SOCKET_DIR: /run/audiobook-app
+    volumes:
+      - type: bind
+        source: ${AB_APP_SOCKET_DIR_HOST:?private App socket directory}
+        target: /run/audiobook-app
+        bind: {create_host_path: false}
+  edge:
+    environment:
+      EDGE_APP_LISTEN: ${EDGE_APP_LISTEN:?App HTTPS listen address}
+    volumes:
+      - type: bind
+        source: ${AB_APP_SOCKET_DIR_HOST:?private App socket directory}
+        target: /run/audiobook-app
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${AB_APP_TRUST_DIR_HOST:?App client CA and CRL directory}
+        target: /run/audiobook-app-trust
+        read_only: true
+        bind: {create_host_path: false}

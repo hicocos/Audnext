@@ -1,0 +1,20 @@
+{
+  "origin": "https://audiobook.example:8444",
+  "ca": "/etc/audiobook/ca.pem",
+  "app_cert": "/etc/audiobook/probe-app.crt",
+  "app_key": "/run/audiobook-secrets/probe-app.key",
+  "credentials_file": "/run/audiobook-secrets/probe-reader.json",
+  "result_file": "/run/audiobook-probe/latest.json",
+  "device_id": "10000000-0000-4000-8000-000000000001",
+  "library_id": "20000000-0000-4000-8000-000000000001",
+  "item_id": "30000000-0000-4000-8000-000000000001",
+  "version_id": "40000000-0000-4000-8000-000000000001",
+  "track_id": "50000000-0000-4000-8000-000000000001",
+  "catalog_query": "Synthetic Reader Sample",
+  "track_bytes": 64044,
+  "range_bytes": 4096,
+  "range_sha256": "REPLACE_WITH_SHA256_OF_FIRST_RANGE_BYTES",
+  "interval_s": 15,
+  "timeout_s": 5,
+  "login_interval_s": 3600
+}

@@ -1,0 +1,8 @@
+[Unit]
+Description=Audiobook ordinary Nginx log rotation (%i)
+
+[Service]
+Type=oneshot
+StateDirectory=audiobook-logrotate
+UMask=0077
+ExecStart=/usr/sbin/logrotate --state /var/lib/audiobook-logrotate/%i.status /etc/audiobook/logrotate/%i.conf

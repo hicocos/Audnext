@@ -1,0 +1,6 @@
+services:
+  api:
+    environment:
+      AB_MFA_KEY_FILE: /run/audiobook-secrets/administrator-mfa-key
+    volumes:
+      - ${AB_SECRET_ROOT:?secret directory}/administrator-mfa-key:/run/audiobook-secrets/administrator-mfa-key:ro

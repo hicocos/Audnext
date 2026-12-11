@@ -1,0 +1,32 @@
+[Unit]
+Description=Audiobook host telemetry and alert delivery
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=audiobook-observe
+Group=audiobook-observe
+SupplementaryGroups=audiobook-probe
+EnvironmentFile=/etc/audiobook/observe.env
+EnvironmentFile=-/etc/audiobook/observe-pg.env
+ExecStart=/usr/bin/python3 -B ${AB_OBSERVE_PROGRAM} sample ${AB_OBSERVE_CONFIG}
+UMask=0077
+Restart=on-failure
+RestartSec=10s
+TimeoutStopSec=15s
+KillMode=mixed
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+CPUQuota=25%
+MemoryMax=128M
+TasksMax=32
+LimitNOFILE=256
+LimitCORE=0
+LogNamespace=audiobook
+LogRateLimitIntervalSec=30s
+LogRateLimitBurst=100
+
+[Install]
+WantedBy=multi-user.target

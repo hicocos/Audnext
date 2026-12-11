@@ -1,0 +1,37 @@
+[package]
+name = "audiobook-platform"
+description = "Audnext self-hosted audiobook server and background worker"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+anyhow = "1"
+argon2 = { version = "0.5.3", features = ["std"] }
+axum = "0.8"
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+http-body-util = "0.1"
+httparse = "1"
+icu_casemap = "2.2"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+lettre = { version = "0.11.26", default-features = false, features = ["builder", "smtp-transport", "tokio1-rustls", "rustls-native-certs", "ring"] }
+libc = "0.2"
+notify = "8.2"
+prometheus = { version = "0.14", default-features = false }
+rand = "0.9"
+ring = "0.17"
+rustls = { version = "0.23", default-features = false }
+semver = { version = "1", features = ["serde"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+sha2 = "0.10"
+sqlx = { version = "0.8.6", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-native-roots", "postgres", "migrate", "macros", "chrono", "uuid", "json"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time", "process", "io-util", "fs"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["json"] }
+unicode-normalization = "0.1"
+url = "2"
+uuid = { version = "1", features = ["v4", "serde"] }
