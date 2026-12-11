@@ -3720,9 +3720,180 @@
       "get": {
         "operationId": "getMedia",
         "tags": ["媒体访问"],
-        "summary": "获取固定版本的受权媒体",
-        "security": [{"accessCookie": []}, {"appMutualTLS": [], "accessBearer": []}, {"accessBearer": []}],
-        "description": "鉴权要求随 kind 变化。tracks、artifacts、manifests、segments 需要播放权限。Web 在站点入口使用同源访问 Cookie，App 在独立 mTLS 入口发送 Bearer。源轨可凭播放权限读取。派生产物、HLS 清单和分段还要求当前设备持有引用该作业的活动播放会话。covers 只要求读权。downloads 要求读权和下载组成员资格，以附件交付。covers 和 downloads 均可在站点入口使用 Bearer。\n\n每次先鉴权并检查对象，再处理条件和字节范围。源轨快照已有故障记录或对象不可用时返回 410。经确认修复的源轨和原始下载可更新强 ETag。HLS 清单返回此作业当前发布的快照。\n\nIf-None-Match 匹配时优先返回 304。除 HLS 清单外，支持单个字节范围。If-Range 缺省或与当前强 ETag 精确匹配时才处理 Range。日期、弱 ETag 和其他不匹配的 If-Range 返回完整表示。无效或多范围的 Range 以及 HLS 清单上的 Range 会被忽略。合法范围无交集时返回 416。\n\n发送附件正文的 GET（200 或 206）申请或续用当前账号、设备及版本的下载租约，可因下载配额或站点维护被拒绝。续传时先比较 206 的强 ETag、Content-Range 和长度，完整文件再校验 SHA-256。",
+        "summary": "读取播放资源",
+        "security": [{"accessCookie": []}, {"appMutualTLS": [], "accessBearer": []}],
+        "description": "tracks、artifacts、manifests、segments 均要求书库播放权。网页在站点入口使用同源访问 Cookie，App 在独立 mTLS 入口使用设备 Bearer。源音轨可凭播放权读取。派生音频、HLS 清单和分段还要求本设备持有引用同一作业的活动会话。清单返回当前快照并忽略 Range，其余类别支持字节范围。源音轨快照或派生产物不可用时可返回 410。\n\nIf-None-Match 匹配时优先返回 304。支持范围的播放资源接受单个字节范围，范围越界返回 416。If-Range 须与当前强 ETag 匹配，否则返回完整表示。",
+        "parameters": [
+          {"$ref": "#/components/parameters/range"},
+          {"$ref": "#/components/parameters/if_range"},
+          {"$ref": "#/components/parameters/if_none_match"}
+        ],
+        "responses": {
+          "200": {
+            "description": "完整表示。If-Range 无效或验证器不匹配时也返回完整表示。",
+            "headers": {
+              "X-Request-ID": {"$ref": "#/components/headers/RequestId"},
+              "ETag": {"$ref": "#/components/headers/ETag"},
+              "Content-Length": {"$ref": "#/components/headers/Length"},
+              "Content-Encoding": {"$ref": "#/components/headers/MediaEncoding"},
+              "Accept-Ranges": {"$ref": "#/components/headers/AcceptRanges"},
+              "Cache-Control": {"required": true, "schema": {"type": "string", "const": "private, no-store"}}
+            },
+            "content": {
+              "audio/*": {"schema": {"type": "string", "format": "binary"}},
+              "application/vnd.apple.mpegurl": {"schema": {"type": "string"}}
+            }
+          },
+          "206": {
+            "description": "单一字节范围，Content-Length 为实际返回字节数。",
+            "headers": {
+              "X-Request-ID": {"$ref": "#/components/headers/RequestId"},
+              "ETag": {"$ref": "#/components/headers/ETag"},
+              "Content-Length": {"$ref": "#/components/headers/Length"},
+              "Content-Encoding": {"$ref": "#/components/headers/MediaEncoding"},
+              "Accept-Ranges": {"required": true, "schema": {"type": "string", "const": "bytes"}},
+              "Cache-Control": {"required": true, "schema": {"type": "string", "const": "private, no-store"}},
+              "Content-Range": {
+                "required": true,
+                "schema": {"type": "string", "pattern": "^bytes [0-9]+-[0-9]+/[0-9]+$"},
+                "example": "bytes 0-1023/1500000"
+              }
+            },
+            "content": {"audio/*": {"schema": {"type": "string", "format": "binary"}}}
+          },
+          "304": {"$ref": "#/components/responses/MediaNotModified"},
+          "416": {"$ref": "#/components/responses/MediaRangeUnsatisfiable"},
+          "400": {"$ref": "#/components/responses/Error400"},
+          "401": {"$ref": "#/components/responses/Error401"},
+          "403": {"$ref": "#/components/responses/PlaybackAccessForbidden"},
+          "404": {"$ref": "#/components/responses/Error404"},
+          "410": {"$ref": "#/components/responses/MediaGone"},
+          "503": {"$ref": "#/components/responses/Error503"}
+        }
+      },
+      "head": {
+        "operationId": "headMedia",
+        "tags": ["媒体访问"],
+        "summary": "查询播放资源的响应头",
+        "security": [{"accessCookie": []}, {"appMutualTLS": [], "accessBearer": []}],
+        "description": "使用与 GET 相同的凭据和资源权限，支持 If-None-Match。忽略 Range 和 If-Range，所有状态仅返回响应头。",
+        "parameters": [{"$ref": "#/components/parameters/if_none_match"}],
+        "responses": {
+          "200": {
+            "description": "与完整 GET 相同的 Content-Type、长度、强 ETag 和交付元数据，无正文。",
+            "headers": {
+              "X-Request-ID": {"$ref": "#/components/headers/RequestId"},
+              "ETag": {"$ref": "#/components/headers/ETag"},
+              "Content-Length": {"$ref": "#/components/headers/Length"},
+              "Content-Encoding": {"$ref": "#/components/headers/MediaEncoding"},
+              "Accept-Ranges": {"$ref": "#/components/headers/AcceptRanges"},
+              "Cache-Control": {"required": true, "schema": {"type": "string", "const": "private, no-store"}}
+            }
+          },
+          "304": {"$ref": "#/components/responses/MediaNotModified"},
+          "400": {"$ref": "#/components/responses/MediaHeadInvalid"},
+          "401": {"$ref": "#/components/responses/MediaHeadUnauthenticated"},
+          "403": {"$ref": "#/components/responses/MediaHeadForbidden"},
+          "404": {"$ref": "#/components/responses/MediaHeadMissing"},
+          "410": {"$ref": "#/components/responses/MediaHeadGone"},
+          "503": {"$ref": "#/components/responses/MediaHeadUnavailable"}
+        }
+      }
+    },
+    "/api/v1/media/{media_version_id}/covers/{resource_id}": {
+      "parameters": [{"$ref": "#/components/parameters/media_version_id"}, {"$ref": "#/components/parameters/resource_id"}],
+      "get": {
+        "operationId": "getOriginalCover",
+        "tags": ["媒体访问"],
+        "summary": "读取原始封面",
+        "security": [{"accessCookie": []}, {"accessBearer": []}],
+        "description": "需要对应书库的读权。资源地址来自书目响应。客户端可用强 ETag 缓存原图，封面尺寸档位使用单独的缩略图路径。\n\nIf-None-Match 匹配时优先返回 304。支持单个字节范围，范围越界返回 416。If-Range 须与当前强 ETag 匹配，否则返回完整表示。",
+        "parameters": [
+          {"$ref": "#/components/parameters/range"},
+          {"$ref": "#/components/parameters/if_range"},
+          {"$ref": "#/components/parameters/if_none_match"}
+        ],
+        "responses": {
+          "200": {
+            "description": "完整表示。If-Range 无效或验证器不匹配时也返回完整表示。",
+            "headers": {
+              "X-Request-ID": {"$ref": "#/components/headers/RequestId"},
+              "ETag": {"$ref": "#/components/headers/ETag"},
+              "Content-Length": {"$ref": "#/components/headers/Length"},
+              "Content-Encoding": {"$ref": "#/components/headers/MediaEncoding"},
+              "Accept-Ranges": {"required": true, "schema": {"type": "string", "const": "bytes"}},
+              "Cache-Control": {"required": true, "schema": {"type": "string", "const": "private, no-cache"}}
+            },
+            "content": {
+              "image/jpeg": {"schema": {"type": "string", "format": "binary"}},
+              "image/png": {"schema": {"type": "string", "format": "binary"}}
+            }
+          },
+          "206": {
+            "description": "单一字节范围，Content-Length 为实际返回字节数。",
+            "headers": {
+              "X-Request-ID": {"$ref": "#/components/headers/RequestId"},
+              "ETag": {"$ref": "#/components/headers/ETag"},
+              "Content-Length": {"$ref": "#/components/headers/Length"},
+              "Content-Encoding": {"$ref": "#/components/headers/MediaEncoding"},
+              "Accept-Ranges": {"required": true, "schema": {"type": "string", "const": "bytes"}},
+              "Cache-Control": {"required": true, "schema": {"type": "string", "const": "private, no-cache"}},
+              "Content-Range": {
+                "required": true,
+                "schema": {"type": "string", "pattern": "^bytes [0-9]+-[0-9]+/[0-9]+$"},
+                "example": "bytes 0-1023/1500000"
+              }
+            },
+            "content": {
+              "image/jpeg": {"schema": {"type": "string", "format": "binary"}},
+              "image/png": {"schema": {"type": "string", "format": "binary"}}
+            }
+          },
+          "304": {"$ref": "#/components/responses/MediaNotModified"},
+          "416": {"$ref": "#/components/responses/MediaRangeUnsatisfiable"},
+          "400": {"$ref": "#/components/responses/Error400"},
+          "401": {"$ref": "#/components/responses/Error401"},
+          "404": {"$ref": "#/components/responses/Error404"},
+          "410": {"$ref": "#/components/responses/MediaGone"},
+          "503": {"$ref": "#/components/responses/Error503"}
+        }
+      },
+      "head": {
+        "operationId": "headOriginalCover",
+        "tags": ["媒体访问"],
+        "summary": "查询原始封面的响应头",
+        "security": [{"accessCookie": []}, {"accessBearer": []}],
+        "description": "使用与 GET 相同的凭据和资源权限，支持 If-None-Match。忽略 Range 和 If-Range，所有状态仅返回响应头。",
+        "parameters": [{"$ref": "#/components/parameters/if_none_match"}],
+        "responses": {
+          "200": {
+            "description": "与完整 GET 相同的 Content-Type、长度、强 ETag 和交付元数据，无正文。",
+            "headers": {
+              "X-Request-ID": {"$ref": "#/components/headers/RequestId"},
+              "ETag": {"$ref": "#/components/headers/ETag"},
+              "Content-Length": {"$ref": "#/components/headers/Length"},
+              "Content-Encoding": {"$ref": "#/components/headers/MediaEncoding"},
+              "Accept-Ranges": {"required": true, "schema": {"type": "string", "const": "bytes"}},
+              "Cache-Control": {"required": true, "schema": {"type": "string", "const": "private, no-cache"}}
+            }
+          },
+          "304": {"$ref": "#/components/responses/MediaNotModified"},
+          "400": {"$ref": "#/components/responses/MediaHeadInvalid"},
+          "401": {"$ref": "#/components/responses/MediaHeadUnauthenticated"},
+          "404": {"$ref": "#/components/responses/MediaHeadMissing"},
+          "410": {"$ref": "#/components/responses/MediaHeadGone"},
+          "503": {"$ref": "#/components/responses/MediaHeadUnavailable"}
+        }
+      }
+    },
+    "/api/v1/media/{media_version_id}/downloads/{resource_id}": {
+      "parameters": [{"$ref": "#/components/parameters/media_version_id"}, {"$ref": "#/components/parameters/resource_id"}],
+      "get": {
+        "operationId": "getDownloadFile",
+        "tags": ["媒体访问"],
+        "summary": "读取下载文件",
+        "security": [{"accessCookie": []}, {"accessBearer": []}],
+        "description": "需要对应书库的读权和下载组授权。使用下载清单提供的 URL，成功传输正文会申请或续用当前账号、设备及媒体版本的下载租约。续传时核对 ETag 和 Content-Range，整份文件下载后核对清单中的 SHA-256。\n\nIf-None-Match 匹配时优先返回 304。支持单个字节范围，范围越界返回 416。If-Range 须与当前强 ETag 匹配，否则返回完整表示。",
         "parameters": [
           {"$ref": "#/components/parameters/range"},
           {"$ref": "#/components/parameters/if_range"},
@@ -3737,15 +3908,10 @@
               "Content-Length": {"$ref": "#/components/headers/Length"},
               "Content-Encoding": {"$ref": "#/components/headers/MediaEncoding"},
               "Content-Disposition": {"$ref": "#/components/headers/DownloadDisposition"},
-              "Accept-Ranges": {"$ref": "#/components/headers/AcceptRanges"},
-              "Cache-Control": {"$ref": "#/components/headers/MediaCacheControl"}
+              "Accept-Ranges": {"required": true, "schema": {"type": "string", "const": "bytes"}},
+              "Cache-Control": {"required": true, "schema": {"type": "string", "const": "private, no-store"}}
             },
-            "content": {
-              "audio/*": {"schema": {"type": "string", "format": "binary"}},
-              "image/jpeg": {"schema": {"type": "string", "format": "binary"}},
-              "image/png": {"schema": {"type": "string", "format": "binary"}},
-              "application/vnd.apple.mpegurl": {"schema": {"type": "string"}}
-            }
+            "content": {"audio/*": {"schema": {"type": "string", "format": "binary"}}}
           },
           "206": {
             "description": "单一字节范围，Content-Length 为实际返回字节数。",
@@ -3756,59 +3922,35 @@
               "Content-Encoding": {"$ref": "#/components/headers/MediaEncoding"},
               "Content-Disposition": {"$ref": "#/components/headers/DownloadDisposition"},
               "Accept-Ranges": {"required": true, "schema": {"type": "string", "const": "bytes"}},
-              "Cache-Control": {"$ref": "#/components/headers/MediaCacheControl"},
+              "Cache-Control": {"required": true, "schema": {"type": "string", "const": "private, no-store"}},
               "Content-Range": {
                 "required": true,
                 "schema": {"type": "string", "pattern": "^bytes [0-9]+-[0-9]+/[0-9]+$"},
                 "example": "bytes 0-1023/1500000"
               }
             },
-            "content": {
-              "audio/*": {"schema": {"type": "string", "format": "binary"}},
-              "image/jpeg": {"schema": {"type": "string", "format": "binary"}},
-              "image/png": {"schema": {"type": "string", "format": "binary"}}
-            }
+            "content": {"audio/*": {"schema": {"type": "string", "format": "binary"}}}
           },
           "304": {"$ref": "#/components/responses/MediaNotModified"},
-          "416": {
-            "description": "单一字节范围无法满足。返回完整表示的长度。",
-            "headers": {
-              "X-Request-ID": {"$ref": "#/components/headers/RequestId"},
-              "X-Error-Code": {"$ref": "#/components/headers/ErrorCode"},
-              "Content-Range": {
-                "required": true,
-                "schema": {"type": "string", "pattern": "^bytes \\*/[0-9]+$"},
-                "example": "bytes */1500000"
-              },
-              "Accept-Ranges": {"required": true, "schema": {"type": "string", "const": "bytes"}},
-              "Cache-Control": {"required": true, "schema": {"type": "string", "const": "no-store"}}
-            },
-            "content": {
-              "application/json": {
-                "schema": {
-                  "allOf": [
-                    {"$ref": "#/components/schemas/Error"},
-                    {"properties": {"code": {"const": "RANGE_NOT_SATISFIABLE"}}}
-                  ]
-                }
-              }
-            }
-          },
+          "416": {"$ref": "#/components/responses/MediaRangeUnsatisfiable"},
           "400": {"$ref": "#/components/responses/Error400"},
           "401": {"$ref": "#/components/responses/Error401"},
-          "403": {"$ref": "#/components/responses/PlaybackAccessForbidden"},
+          "403": {"$ref": "#/components/responses/NativeAccessForbidden"},
           "404": {"$ref": "#/components/responses/Error404"},
           "410": {"$ref": "#/components/responses/MediaGone"},
-          "429": {"$ref": "#/components/responses/NativeQuotaExceeded", "description": "附件下载名额已满，details.reason 为 active_downloads。"},
+          "429": {
+            "$ref": "#/components/responses/NativeQuotaExceeded",
+            "description": "附件下载名额已满，details.reason 为 active_downloads。"
+          },
           "503": {"$ref": "#/components/responses/PlaybackOrDownloadUnavailable"}
         }
       },
       "head": {
-        "operationId": "headMedia",
+        "operationId": "headDownloadFile",
         "tags": ["媒体访问"],
-        "summary": "读取受权媒体大小与强验证器",
-        "security": [{"accessCookie": []}, {"appMutualTLS": [], "accessBearer": []}, {"accessBearer": []}],
-        "description": "与 GET 按 kind 执行相同鉴权和对象检查，并处理 If-None-Match。忽略 Range 和 If-Range，下载 HEAD 不申请或续期下载租约。所有状态均无正文，错误码通过 X-Error-Code 返回。",
+        "summary": "查询下载文件的响应头",
+        "security": [{"accessCookie": []}, {"accessBearer": []}],
+        "description": "使用与 GET 相同的凭据和资源权限，支持 If-None-Match。忽略 Range 和 If-Range，所有状态仅返回响应头。查询文件信息不占用下载租约。",
         "parameters": [{"$ref": "#/components/parameters/if_none_match"}],
         "responses": {
           "200": {
@@ -3819,14 +3961,20 @@
               "Content-Length": {"$ref": "#/components/headers/Length"},
               "Content-Encoding": {"$ref": "#/components/headers/MediaEncoding"},
               "Content-Disposition": {"$ref": "#/components/headers/DownloadDisposition"},
-              "Accept-Ranges": {"$ref": "#/components/headers/AcceptRanges"},
-              "Cache-Control": {"$ref": "#/components/headers/MediaCacheControl"}
+              "Accept-Ranges": {"required": true, "schema": {"type": "string", "const": "bytes"}},
+              "Cache-Control": {"required": true, "schema": {"type": "string", "const": "private, no-store"}}
             }
           },
           "304": {"$ref": "#/components/responses/MediaNotModified"},
           "400": {"$ref": "#/components/responses/MediaHeadInvalid"},
           "401": {"$ref": "#/components/responses/MediaHeadUnauthenticated"},
-          "403": {"$ref": "#/components/responses/MediaHeadForbidden"},
+          "403": {
+            "description": "当前账号缺少该书库的下载组授权。",
+            "headers": {
+              "X-Request-ID": {"$ref": "#/components/headers/RequestId"},
+              "X-Error-Code": {"$ref": "#/components/headers/ErrorCode"}
+            }
+          },
           "404": {"$ref": "#/components/responses/MediaHeadMissing"},
           "410": {"$ref": "#/components/responses/MediaHeadGone"},
           "503": {"$ref": "#/components/responses/MediaHeadUnavailable"}
@@ -4241,8 +4389,8 @@
         "name": "kind",
         "in": "path",
         "required": true,
-        "description": "tracks、artifacts、manifests、segments 使用 Web Cookie 或 App mTLS 加 Bearer。covers 使用书库读权，downloads 另需下载组成员资格，两者均接受站点入口 Bearer。manifests 的 resource_id 为生成作业 ID。",
-        "schema": {"type": "string", "enum": ["tracks", "covers", "artifacts", "manifests", "segments", "downloads"]}
+        "description": "播放资源类别。manifests 的 resource_id 为生成清单的作业 ID，其余类别使用资源 ID。",
+        "schema": {"type": "string", "enum": ["tracks", "artifacts", "manifests", "segments"]}
       },
       "limit": {"name": "limit", "in": "query", "schema": {"type": "integer", "minimum": 1, "maximum": 100, "default": 50}},
       "cursor": {"name": "cursor", "in": "query", "schema": {"$ref": "#/components/schemas/Cursor"}},
@@ -4332,10 +4480,7 @@
         "schema": {"type": "string", "enum": ["private, no-cache", "private, no-store"]}
       },
       "MediaEncoding": {"required": true, "schema": {"type": "string", "const": "identity"}},
-      "DownloadDisposition": {
-        "description": "仅 downloads 的成功完整响应、范围响应和 HEAD 200 携带附件标记。",
-        "schema": {"type": "string", "const": "attachment"}
-      },
+      "DownloadDisposition": {"required": true, "description": "下载文件以附件交付。", "schema": {"type": "string", "const": "attachment"}},
       "SetCookie": {"description": "Web 模式单独发送两条 Set-Cookie。访问 cookie 路径为 /api/v1，刷新 cookie 路径为 /api/v1/auth/refresh。均带 Secure、HttpOnly、SameSite=Strict，退出时 Max-Age=0。", "schema": {"type": "string"}}
     },
     "responses": {
@@ -4445,6 +4590,23 @@
             }
           }
         }}}
+      },
+      "MediaRangeUnsatisfiable": {
+        "description": "单一字节范围无法满足。返回完整表示的长度。",
+        "headers": {
+          "X-Request-ID": {"$ref": "#/components/headers/RequestId"},
+          "X-Error-Code": {"$ref": "#/components/headers/ErrorCode"},
+          "Content-Range": {"required": true, "schema": {"type": "string", "pattern": "^bytes \\*/[0-9]+$"}, "example": "bytes */1500000"},
+          "Accept-Ranges": {"required": true, "schema": {"type": "string", "const": "bytes"}},
+          "Cache-Control": {"required": true, "schema": {"type": "string", "const": "no-store"}}
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "allOf": [{"$ref": "#/components/schemas/Error"}, {"properties": {"code": {"const": "RANGE_NOT_SATISFIABLE"}}}]
+            }
+          }
+        }
       },
       "MediaNotModified": {
         "description": "已授权且当前表示匹配 If-None-Match，无正文。",

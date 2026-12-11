@@ -50,9 +50,9 @@ if (library) {
 1. 从书目列表取得 `item_id`。向 `POST /api/v1/playback/sessions` 提交当前设备 ID、播放偏好及支持的格式，并附上 `Idempotency-Key`。网络中断后重试同一次创建时，复用原键和请求内容。
 2. 读取 `201` 响应中的 `session.session_id`、`target_id` 和 `state`。如果是 `preparing`，按 `retry_after_seconds` 等待，再请求 `GET /api/v1/playback/sessions/{session_id}/playback?target_id=…`。如果返回 `409 MEDIA_UNAVAILABLE`，当前媒体不可播放。
 3. 当 `state` 为 `ready`，使用响应中 `resources[].url` 提供的地址。音轨支持字节范围请求，例如 `Range: bytes=0-1023`。成功的部分响应为 `206`，范围越界为 `416`。原生播放位置用毫秒，ABS 的整书播放时间用秒。
-4. 通过 `POST /api/v1/sync/batches` 提交播放进度，结束播放时调用 `POST /api/v1/playback/sessions/{session_id}/close` 释放会话。要实现续播，客户端需要在关闭会话前保存进度。
+4. 通过 `POST /api/v1/sync/batches` 提交播放进度，结束播放时调用 `POST /api/v1/playback/sessions/{session_id}/close` 释放会话。关闭会话只释放播放名额和当前目标。原设备仍可在会话返回的 `sync_deadline_at` 之前补传已暂存的进度事件。服务端接受批次后，再从本地待同步队列移除。
 
-书库播放权和下载组授权分开管理。交付整本离线音频需按下载端点的认证和权限要求访问。[离线客户端说明](../clients/offline/README.md)
+网页使用同源 Cookie 读取音轨，App 使用设备 Bearer 并连接 mTLS 入口。原始封面与下载文件在站点入口均接受同源 Cookie 或设备 Bearer。封面要求书库读权，下载还要求该书库的下载组授权。交付整本离线音频需按下载端点的认证和权限要求访问。[离线客户端说明](../clients/offline/README.md)
 
 ## 注册、续期和通知
 
