@@ -204,10 +204,10 @@ pub(super) async fn serve(
         "tracks" | "artifacts" | "manifests" | "segments" => true,
         _ => return Err(Problem::Missing),
     };
-    if audio {
-        super::playback::check_app(channel.as_deref(), &headers)?;
+    if audio && !super::playback::playback_channel(channel.as_deref(), &headers) {
+        return Err(super::playback::APP_PLAYBACK_REQUIRED);
     }
-    let (mut conn, principal, _) = api.authenticate(&headers, false, audio).await?;
+    let (mut conn, principal, _) = api.authenticate(&headers, false, false).await?;
     let dir = media_dir();
     let mut source_object = None;
     let media = match kind.as_str() {

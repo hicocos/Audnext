@@ -274,7 +274,7 @@ async fn item(
     let id = path_id(path)?;
     let (mut conn, principal, _) = api.authenticate(&headers, false, false).await?;
     let mut item = catalog::get_item(&mut conn, principal.user_id, id, false).await?;
-    if !super::playback::app_access(channel.as_deref(), &headers) {
+    if !super::playback::playback_channel(channel.as_deref(), &headers) {
         item["permissions"]["play"] = json!(false);
     }
     Ok(Json(item))
@@ -519,7 +519,7 @@ async fn metadata(
 ) -> Result<Json<Value>, Problem> {
     let id = path_id(path)?;
     let headers = request.headers().clone();
-    let app = super::playback::app_access(request.extensions().get(), &headers);
+    let playback_allowed = super::playback::playback_channel(request.extensions().get(), &headers);
     let request_id = request.extensions().get::<RequestId>().map(|r| r.0);
     let (edit, digest) = input::<Edit>(request).await?;
     if !(0..=MAX_SAFE).contains(&edit.expected_revision) {
@@ -547,7 +547,7 @@ async fn metadata(
     if let Some(mut response) = receipt.lookup(&mut tx).await? {
         let current = catalog::get_item(&mut tx, principal.user_id, id, true).await?;
         response["permissions"] = current["permissions"].clone();
-        if !app {
+        if !playback_allowed {
             response["permissions"]["play"] = json!(false);
         }
         return Ok(Json(response));
@@ -714,7 +714,7 @@ async fn metadata(
     }
     receipt.save(&mut tx, &response).await?;
     tx.commit().await.map_err(pg::Error::from)?;
-    if !app {
+    if !playback_allowed {
         response["permissions"]["play"] = json!(false);
     }
     Ok(Json(response))

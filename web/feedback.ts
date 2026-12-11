@@ -3,7 +3,7 @@ import { describeError } from "./account.js";
 export type OperationRequest = <T>(path: string, method?: string, data?: object, key?: string) => Promise<T>;
 
 export const categories: Record<string, string> = {
-  playback: "App 播放问题", metadata: "章节或元数据错误", dispute: "内容争议", general: "一般反馈",
+  playback: "播放问题", metadata: "章节或元数据错误", dispute: "内容争议", general: "一般反馈",
 };
 export const feedbackStates: Record<string, string> = { open: "待处理", working: "处理中", resolved: "已处理" };
 
@@ -31,7 +31,7 @@ interface Notification {
 }
 
 type Context = {
-  source: "detail";
+  source: "detail" | "player";
   item_id: string;
   media_version_id?: string;
   error_code?: string;

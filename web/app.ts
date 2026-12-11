@@ -6,7 +6,10 @@ import { FeedbackView } from "./feedback.js";
 import { readerEmailActions } from "./mail.js";
 import { PluginCenter } from "./plugins.js";
 import { Operations } from "./operations.js";
-import { duration, showProgress, type Position, type Timeline } from "./progress.js";
+import { Player } from "./player.js";
+import { Sync } from "./sync.js";
+import type { Timeline } from "./session.js";
+import { duration, showProgress, type Position } from "./progress.js";
 import { attachmentFiles, downloadAttachment } from "./downloads.js";
 import { exportDrafts, legacyProgress, retireLegacyPlayback } from "./legacy.js";
 import { itemQuery, libraryViews, readRoute, routeHref, type EntityFilter, type LibraryRoute, type View } from "./library-route.js";
@@ -46,6 +49,40 @@ let deviceCursor: string | null = null;
 let deviceListEpoch = 0;
 
 let identity: Identity | undefined;
+let player: Player | undefined;
+let playbackSync: Sync | undefined;
+let sleepTimer: number | undefined;
+
+function clearSleepTimer(): void {
+  clearTimeout(sleepTimer);
+  sleepTimer = undefined;
+  player?.showSleep("", false);
+}
+
+function listen(book: BookDetail): void {
+  if (!identity || !book.permissions.play || !book.timeline?.tracks?.length) return;
+  if (player?.item !== book.item_id) {
+    player?.dispose();
+    clearSleepTimer();
+    playbackSync ??= new Sync(identity, (item, message) => {
+      if (item === player?.item) player.syncNotice(message);
+    });
+    player = new Player(element("player-host"), book.item_id, book.timeline, playbackSync, book.title, clearSleepTimer, {
+      start(minutes) {
+        clearSleepTimer();
+        player?.showSleep(`将在 ${minutes} 分钟后暂停`, true);
+        sleepTimer = window.setTimeout(() => {
+          clearSleepTimer();
+          player?.sleepExpired();
+        }, minutes * 60_000);
+      },
+      cancel: clearSleepTimer,
+    }, (item, version, error) => feedback.open({ source: "player", item_id: item, media_version_id: version, ...error }, book.title));
+  }
+  player.resumePlaying();
+  element("player-host").querySelector<HTMLButtonElement>('[data-player="toggle"]')?.focus();
+  element("player-host").scrollIntoView({block: "start"});
+}
 let accountLoad: AbortController | undefined;
 const pendingLogout = "audiobook:pending-logout";
 const authTransition = "audiobook-auth-transition";
@@ -82,6 +119,11 @@ function showAccount(visible: boolean, confirmedGuest = true): void {
       loginOptions.open = false;
       element("login-heading").focus();
     }
+    clearSleepTimer();
+    player?.dispose(false);
+    player = undefined;
+    playbackSync?.dispose();
+    playbackSync = undefined;
     accountLoad?.abort();
     accountLoad = undefined;
     clearLibraryViews();
@@ -390,6 +432,8 @@ logout.addEventListener("click", () => void perform(() => navigator.locks.reques
   if (!current || localStorage.getItem(identityKey) !== identityScope(current)) return;
   const scope = identityScope(current);
   if (identity !== current || localStorage.getItem(identityKey) !== scope) return;
+  await player?.flushBeforeLogout();
+  if (identity !== current || localStorage.getItem(identityKey) !== scope) return;
   localStorage.setItem(pendingLogout, scope);
   clearIdentity();
   history.replaceState(null, "", location.pathname);
@@ -426,7 +470,7 @@ interface BookDetail extends Book {
   timeline: Timeline | null;
   status_reason: string;
   favorite: boolean;
-  permissions: { download: boolean; edit: boolean; publish: boolean };
+  permissions: { play: boolean; download: boolean; edit: boolean; publish: boolean };
   authors: Entity[];
   narrators: Entity[];
   series: Entity[];
@@ -978,7 +1022,6 @@ async function renderHome(next: LibraryRoute, signal: AbortSignal): Promise<void
   element<HTMLButtonElement>("home-browse").disabled = !authorized;
   element<HTMLButtonElement>("home-search").disabled = !authorized;
   element("continue-panel").hidden = !authorized;
-  element("continue-policy").hidden = true;
   element("home-library").hidden = !authorized;
   element("home-series").hidden = true;
   element("home-progress").hidden = true;
@@ -1040,7 +1083,6 @@ async function loadContinue(next: LibraryRoute, scope: string, signal: AbortSign
       row.append(control, progress);
       homeList.append(row);
     }
-    element("continue-policy").hidden = !items.length;
   } catch (error) {
     if (!signal.aborted) append(homeList, [], describeError(error), true);
   }
@@ -1281,6 +1323,13 @@ async function showBook(book: BookDetail, next: LibraryRoute, focus = true): Pro
   }
   const actions = document.createElement("div");
   actions.className = "actions book-actions";
+  if (book.permissions.play && book.availability === "available" && book.timeline?.tracks?.length) {
+    actions.append(button("网页播放", () => listen(book)));
+  } else if (player?.item === book.item_id) {
+    player.dispose();
+    player = undefined;
+    clearSleepTimer();
+  }
   let favorite = book.favorite;
   actions.append(button(favorite ? "取消收藏" : "收藏", control => void perform(async () => {
     control.disabled = true;

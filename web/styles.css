@@ -601,3 +601,14 @@
     transition: none;
   }
 }
+
+#player-host:empty { display: none; }
+#player-host { scroll-margin-block-start: 1rem; }
+.player { margin-block: 1rem; padding: 1rem; display: grid; gap: .75rem; min-width: 0; }
+.player h2, .player p { margin: 0; }
+.player h2 { overflow-wrap: anywhere; }
+.player label { min-width: 0; }
+.player input[type="range"] { width: 100%; padding: 0; }
+.player output { display: block; font-variant-numeric: tabular-nums; }
+.player select { max-width: 100%; }
+.player p:empty, .player div:empty { display: none; }

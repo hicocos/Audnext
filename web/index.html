@@ -3,7 +3,7 @@
 <head>
   <meta name="app-release" content="WEB_RELEASE">
   <!-- REVIEW_PREVIEW -->
-  <meta http-equiv="Content-Security-Policy" content="media-src 'none'; object-src 'none'">
+  <meta http-equiv="Content-Security-Policy" content="media-src 'self' blob:; object-src 'none'">
   <meta charset="utf-8">
   <meta name="referrer" content="no-referrer">
   <script src="/ASSETS/invite-link.js"></script>
@@ -52,7 +52,7 @@
   <main id="main-content" tabindex="-1">
     <p id="session-loading" role="status">正在检查登录状态…</p>
     <p id="site-announcement" class="site-banner" hidden></p>
-    <p id="site-maintenance" class="site-banner" hidden>维护中，暂停接受新的加入、App 播放和下载。</p>
+    <p id="site-maintenance" class="site-banner" hidden>维护中，暂停接受新的加入、播放和下载。</p>
     <div id="sign-in" class="sign-in-layout" hidden>
       <section id="login-panel" class="sign-in-panel" aria-labelledby="login-heading">
         <h1 id="login-heading" tabindex="-1">登录书库</h1>
@@ -149,6 +149,7 @@
       <div id="account-status"></div>
       <p id="account-data-status" role="status" aria-live="polite"></p>
       <nav id="library-tabs" aria-label="书库视图" hidden></nav>
+      <div id="player-host"></div>
       <section id="listening-home" aria-labelledby="home-heading">
         <h1 id="home-heading" class="visually-hidden" tabindex="-1">书库首页</h1>
         <button id="home-search" class="dock-search" type="button">搜索书名、作者或演播者</button>
@@ -159,7 +160,6 @@
             <button id="reload-home" type="button">刷新</button>
           </div>
           <ul id="continue-list" aria-labelledby="continue-heading"></ul>
-          <p id="continue-policy" class="secondary-text" hidden>收听请使用 App</p>
         </section>
         <section id="home-library" class="home-shelf" aria-labelledby="home-library-heading">
           <div class="section-heading">
@@ -449,7 +449,7 @@
               <label>账号 <select name="user_id" required></select></label>
               <label>书库 <select name="library_id" required></select></label>
               <label><input type="checkbox" name="read"> 浏览</label>
-              <label><input type="checkbox" name="play"> App 播放</label>
+              <label><input type="checkbox" name="play"> 播放</label>
               <label><input type="checkbox" name="edit"> 编辑</label>
               <label><input type="checkbox" name="manage"> 管理书库</label>
               <label><input type="checkbox" name="publish"> 发布与隐藏</label>
@@ -491,7 +491,7 @@
                 <summary>使用限额与后台队列</summary>
                 <div class="form-grid">
                   <label>每人设备 <input name="device_limit" type="number" min="1" max="100" required></label>
-                  <label>每人同时在 App 播放 <input name="playback_limit" type="number" min="1" max="100" required></label>
+                  <label>每人同时播放 <input name="playback_limit" type="number" min="1" max="100" required></label>
                   <label>每人同时下载 <input name="download_limit" type="number" min="1" max="20" required></label>
                   <label>下载租期（秒） <input name="download_seconds" type="number" min="10" max="1800" required></label>
                   <label>扫描排队 <input name="scan_queue" type="number" min="1" max="1000" required></label>
@@ -644,7 +644,7 @@
         <details class="disclosure" name="personal-tool">
           <summary>反馈与通知</summary>
           <form id="feedback-form" class="form-grid">
-            <label>反馈类型 <select name="category"><option value="general">一般反馈</option><option value="playback">App 播放问题</option><option value="metadata">章节或元数据错误</option><option value="dispute">内容争议</option></select></label>
+            <label>反馈类型 <select name="category"><option value="general">一般反馈</option><option value="playback">播放问题</option><option value="metadata">章节或元数据错误</option><option value="dispute">内容争议</option></select></label>
             <label class="form-wide">反馈 <textarea required name="message" maxlength="2000"></textarea></label>
             <button>提交反馈</button>
           </form>
@@ -687,7 +687,7 @@
       <h2 id="feedback-heading">提交反馈</h2>
       <p id="feedback-context"></p>
       <form id="context-feedback-form">
-        <label>反馈类型 <select name="category"><option value="general">一般反馈</option><option value="playback">App 播放问题</option><option value="metadata">章节或元数据错误</option><option value="dispute">内容争议</option></select></label>
+        <label>反馈类型 <select name="category"><option value="general">一般反馈</option><option value="playback">播放问题</option><option value="metadata">章节或元数据错误</option><option value="dispute">内容争议</option></select></label>
         <label>反馈 <textarea required name="message" maxlength="2000"></textarea></label>
         <button>提交反馈</button>
         <button id="close-feedback-dialog" type="button">关闭</button>
@@ -734,5 +734,34 @@
     <button id="open-search" type="button" data-icon="search" aria-controls="catalog-view">搜索</button>
     <button id="open-collection" type="button" data-icon="bookmark" aria-controls="collection-view" aria-label="我的收藏与书单">我的</button>
   </nav>
+    <template id="player-template">
+      <section class="player app-panel" aria-label="有声书播放器">
+        <h2 data-player="title"></h2>
+        <div data-player="media"></div>
+        <div class="actions">
+          <button type="button" data-player="toggle">播放</button>
+          <button type="button" data-player="feedback">报告播放问题</button>
+          <button type="button" data-player="end" disabled>结束播放</button>
+          <button type="button" data-player="from-start">从头播放</button>
+          <button type="button" data-player="back">后退 15 秒</button>
+          <button type="button" data-player="forward">前进 30 秒</button>
+        </div>
+        <label>倍速 <select data-player="rate"><option value="0.75">0.75×</option><option value="1" selected>1×</option><option value="1.25">1.25×</option><option value="1.5">1.5×</option><option value="2">2×</option></select></label>
+        <form data-player="sleep" class="actions">
+          <label>睡眠定时（分钟） <input name="minutes" type="number" min="1" max="180" required value="30"></label>
+          <button>设置定时</button>
+          <button type="button" data-player="sleep-cancel" disabled>取消定时</button>
+        </form>
+        <p data-player="sleep-status" role="status"></p>
+        <label>播放位置
+          <input type="range" min="0" max="0" step="1" value="0" data-player="slider">
+          <output data-player="time"></output>
+        </label>
+        <label>章节 <select data-player="chapters"></select></label>
+        <p data-player="status" role="status" aria-live="polite"></p>
+        <p data-player="sync" role="status" aria-live="polite"></p>
+        <div data-player="conflicts"></div>
+      </section>
+    </template>
 </body>
 </html>

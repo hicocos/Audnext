@@ -65,18 +65,37 @@ pub(super) fn routes() -> Router<Api> {
         )
         .route("/api/v1/playback/sessions/{session_id}/renew", post(renew))
         .route("/api/v1/playback/sessions/{session_id}/close", post(close))
-        .route_layer(axum::middleware::from_fn(require_app))
+        .route_layer(axum::middleware::from_fn(require_playback_channel))
 }
 
-const APP_PLAYBACK_REQUIRED: Problem = Problem::Domain(
+pub(super) const APP_PLAYBACK_REQUIRED: Problem = Problem::Domain(
     StatusCode::FORBIDDEN,
     "APP_PLAYBACK_REQUIRED",
-    "播放仅在已登记的 App 中可用",
+    "使用 App 令牌播放需要已登记的 App 连接",
 );
 
 pub(super) fn app_access(channel: Option<&super::AppChannel>, headers: &HeaderMap) -> bool {
     // The listener supplies AppChannel. The handler validates the Bearer token.
     channel.is_some() && headers.contains_key(axum::http::header::AUTHORIZATION)
+}
+
+// Cookie requests are authenticated by the native handlers, including the
+// existing same-origin requirement on writes. Device tokens use the App listener.
+pub(super) fn playback_channel(channel: Option<&super::AppChannel>, headers: &HeaderMap) -> bool {
+    match channel {
+        Some(_) => app_access(channel, headers),
+        None => !headers.contains_key(axum::http::header::AUTHORIZATION),
+    }
+}
+
+async fn require_playback_channel(
+    request: Request,
+    next: axum::middleware::Next,
+) -> Result<axum::response::Response, Problem> {
+    if !playback_channel(request.extensions().get(), request.headers()) {
+        return Err(APP_PLAYBACK_REQUIRED);
+    }
+    Ok(next.run(request).await)
 }
 
 pub(super) fn check_app(

@@ -25,10 +25,11 @@ export async function retireLegacyPlayback(): Promise<void> {
 
 export function legacyProgress(identity: Identity): object[] {
   const prefix = `audiobook:${identityScope(identity)}:`;
+  const onlinePrefix = `audnext:playback:${identityScope(identity)}:branch:`;
   const records = [];
   for (const key of Object.keys(localStorage)) {
-    if (!key.startsWith(prefix)) continue;
-    const suffix = key.slice(prefix.length);
+    if (!key.startsWith(prefix) && !key.startsWith(onlinePrefix)) continue;
+    const suffix = key.startsWith(onlinePrefix) ? "branch:" : key.slice(prefix.length);
     if (!suffix.startsWith("branch:") && !suffix.startsWith("offline-position:")) continue;
     try {
       const saved = JSON.parse(localStorage.getItem(key) ?? "null");

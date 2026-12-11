@@ -15,7 +15,7 @@ PUBLIC_WEB = """        location / {
             add_header Cache-Control $web_cache;
             add_header X-Request-ID $edge_request_id always;
             add_header X-Content-Type-Options nosniff always;
-            add_header Content-Security-Policy "default-src 'self'; media-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'" always;
+            add_header Content-Security-Policy "default-src 'self'; media-src 'self' blob:; base-uri 'none'; form-action 'self'; frame-ancestors 'none'" always;
             try_files $uri $uri/ =404;
         }
 """

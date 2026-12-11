@@ -62,7 +62,7 @@ impl Rules {
     pub fn public(&self) -> Value {
         json!({"version": self.version, "name": self.name, "announcement": self.announcement,
             "help": self.help, "contact": self.contact, "registration": self.registration,
-            "maintenance": self.maintenance, "web_playback": false})
+            "maintenance": self.maintenance, "web_playback": true})
     }
 }
 

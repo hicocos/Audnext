@@ -83,7 +83,7 @@ interface Site {
   contact: string;
   registration: "open" | "invite" | "closed";
   maintenance: boolean;
-  web_playback: false;
+  web_playback: boolean;
 }
 
 type RegistrationMode = Site["registration"] | "maintenance" | "unavailable";
@@ -151,7 +151,7 @@ export async function showSite(signal?: AbortSignal): Promise<RegistrationMode> 
   signal?.throwIfAborted();
   const brand = element("site-name").textContent;
   document.title = site.name && site.name !== brand ? `${site.name} · ${brand}` : brand;
-  document.documentElement.dataset.webPlayback = site.web_playback === false ? "disabled" : "unconfirmed";
+  document.documentElement.dataset.webPlayback = site.web_playback ? "enabled" : "disabled";
   for (const key of ["announcement", "help", "contact"] as const) {
     const node = element(`site-${key}`);
     const value = site[key];
@@ -759,7 +759,7 @@ function adminActions(authenticated: AccountRequest, siteChanged: (mode: Registr
 
   function showInviteScope(): void {
     const name = libraries.get(inviteLibrary.value);
-    const scope = name ? `授予「${name}」的浏览及 App 播放权限。` : "请选择书库，也可签发不带书库权限的邀请。";
+    const scope = name ? `授予「${name}」的浏览及 播放权限。` : "请选择书库，也可签发不带书库权限的邀请。";
     element("invite-scope").textContent = inviteLibrary.value === noLibrary
       ? "受邀账号将不获得任何书库权限。"
       : scope + " 下载由管理员通过书库下载组另行授权。";

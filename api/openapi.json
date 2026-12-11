@@ -1512,7 +1512,7 @@
     "/api/v1/playback/sessions": {
       "post": {
         "operationId": "createPlaybackSession",
-        "security": [{"appMutualTLS": [], "accessBearer": []}],
+        "security": [{"accessCookie": []}, {"appMutualTLS": [], "accessBearer": []}],
         "tags": ["播放会话"],
         "summary": "创建固定媒体版本的播放会话",
         "description": "device_id 必须与当前凭据绑定。默认现行版本，显式旧版本要求有可服务的表示。缺少明确起播点时尝试映射原续播位置。会话新建时获得 progress 分支，从实时进度捕获初始基础修订。history_only 分支之后的新播放意图使用新会话和新分支。direct_only 不支持时返回 DIRECT_UNSUPPORTED。auto 依次评估直放、重封装和转码。响应丢失以原键和内容重传。用户撤回创建时用原键和内容取消，取消后重传返回 SESSION_CLOSED。收到 preparing 后用返回的 target_id 调用 getPlaybackDescription。",
@@ -1741,7 +1741,7 @@
     "/api/v1/playback/sessions/cancel-creation": {
       "post": {
         "operationId": "cancelPlaybackSessionCreation",
-        "security": [{"appMutualTLS": [], "accessBearer": []}],
+        "security": [{"accessCookie": []}, {"appMutualTLS": [], "accessBearer": []}],
         "tags": ["播放会话"],
         "summary": "撤回播放会话创建",
         "description": "使用创建时的 Idempotency-Key 和相同 CreateSession 内容。与创建在相同用户及设备的幂等键上排序。创建已提交时关闭对应会话及释放目标，尚未提交时持久禁止该键创建会话。重复撤回返回 204，内容不匹配返回 IDEMPOTENCY_KEY_REUSED。独立播放意图使用新的创建键。",
@@ -1772,7 +1772,7 @@
       "parameters": [{"$ref": "#/components/parameters/session_id"}],
       "get": {
         "operationId": "getPlaybackSession",
-        "security": [{"appMutualTLS": [], "accessBearer": []}],
+        "security": [{"accessCookie": []}, {"appMutualTLS": [], "accessBearer": []}],
         "tags": ["播放会话"],
         "summary": "读取会话状态",
         "description": "仅会话绑定的用户设备可访问。",
@@ -1821,7 +1821,7 @@
       "parameters": [{"$ref": "#/components/parameters/session_id"}],
       "post": {
         "operationId": "renewPlaybackSession",
-        "security": [{"appMutualTLS": [], "accessBearer": []}],
+        "security": [{"accessCookie": []}, {"appMutualTLS": [], "accessBearer": []}],
         "tags": ["播放会话"],
         "summary": "续期或恢复控制会话",
         "description": "仅绑定设备。挂起且同步窗口未到期的会话可恢复，响应后用新键重新选择播放目标。设备凭据过期须先刷新。到期或关闭的控制会话需新建。",
@@ -1846,7 +1846,7 @@
       "parameters": [{"$ref": "#/components/parameters/session_id"}],
       "post": {
         "operationId": "targetPlaybackPosition",
-        "security": [{"appMutualTLS": [], "accessBearer": []}],
+        "security": [{"accessCookie": []}, {"appMutualTLS": [], "accessBearer": []}],
         "tags": ["播放会话"],
         "summary": "选择目标位置并返回初始播放描述",
         "description": "仅绑定设备的活动会话。提交目标与单一会话引用，创建或复用受配额的等价任务。相同键和原内容重放初次成功描述，即使产物已经就绪。收到 preparing 后按 retry_after_seconds 使用 GET 和 target_id 读取最新描述。新目标或明确重试终止的准备命令使用新键。相同活动目标若仍有效则复用其 ID、任务及引用。控制操作无续播或收听历史写入。",
@@ -2213,7 +2213,7 @@
       },
       "get": {
         "operationId": "getPlaybackDescription",
-        "security": [{"appMutualTLS": [], "accessBearer": []}],
+        "security": [{"accessCookie": []}, {"appMutualTLS": [], "accessBearer": []}],
         "tags": ["播放会话"],
         "summary": "读取当前目标的最新播放描述",
         "description": "使用收到的 target_id。仅绑定设备的活动会话，逐次核验书目和媒体权限，响应 no-store。本操作不使用 Idempotency-Key。读取选中目标、既有任务、会话引用与当前发布指针，不创建任务或增加引用。目标所需已验证媒体可立即获取时返回 ready，即使任务仍为 running。就绪描述保留原目标关联的 job_id，无关联任务时为 null。若目标已被替换或清除，返回 PLAYBACK_TARGET_CHANGED，给出当前 target_id（可为 null）。若准备最终失败且目标资源尚未发布，返回 PLAYBACK_PREPARATION_FAILED。后续明确重试由新 POST 发起。",
@@ -2457,7 +2457,7 @@
       "parameters": [{"$ref": "#/components/parameters/session_id"}],
       "post": {
         "operationId": "closePlaybackSession",
-        "security": [{"appMutualTLS": [], "accessBearer": []}],
+        "security": [{"accessCookie": []}, {"appMutualTLS": [], "accessBearer": []}],
         "tags": ["播放会话"],
         "summary": "关闭控制会话",
         "description": "客户端将结束位置作为同步事件上报。截止前仍可补传，关闭动作释放会话引用而不写进度。",
@@ -3839,7 +3839,7 @@
         "operationId": "getMedia",
         "tags": ["媒体访问"],
         "summary": "获取受权的版本化媒体字节",
-        "description": "每次先核验有效用户和设备、目标资源 ID/版本及当前书库权限，tracks、artifacts、manifests 和 segments 要求 App mTLS 入口和 Bearer；通过公开入口访问返回 403 APP_PLAYBACK_REQUIRED。downloads 要求书库读权和下载组成员资格，并以 Content-Disposition: attachment 发送。tracks、covers、artifacts、segments 和 downloads 使用不可变 URL。manifests 返回当前 HLS 快照。内部位置不公开。授权、条件判断和 Nginx 发送使用同一表示。旧对象不可取时返回 410，绝不重定向到新版本。原轨或原始下载快照已有故障记录时，在条件与范围判断前返回 410，不发放 ETag。修复验收后更新强验证器，媒体版本及内容摘要保持原身份。 If-None-Match 优先于 Range。不可变对象支持单字节范围，合法但无交集时 416。忽略无效或多范围。If-Range 只接受精确强验证器。不匹配时返回 200。清单忽略 Range。Content-Encoding 使用 identity，Cache-Control 对音频为 private, no-store，对封面为 private, no-cache。续传仅在 206 的强 ETag、总长度和 Content-Range 都匹配时追加文件。",
+        "description": "每次先核验有效用户和设备、目标资源 ID/版本及当前书库权限，tracks、artifacts、manifests 和 segments 支持同源 Web 登录会话或已登记的 App mTLS 连接和 Bearer。downloads 要求书库读权和下载组成员资格，并以 Content-Disposition: attachment 发送。tracks、covers、artifacts、segments 和 downloads 使用不可变 URL。manifests 返回当前 HLS 快照。内部位置不公开。授权、条件判断和 Nginx 发送使用同一表示。旧对象不可取时返回 410，绝不重定向到新版本。原轨或原始下载快照已有故障记录时，在条件与范围判断前返回 410，不发放 ETag。修复验收后更新强验证器，媒体版本及内容摘要保持原身份。 If-None-Match 优先于 Range。不可变对象支持单字节范围，合法但无交集时 416。忽略无效或多范围。If-Range 只接受精确强验证器。不匹配时返回 200。清单忽略 Range。Content-Encoding 使用 identity，Cache-Control 对音频为 private, no-store，对封面为 private, no-cache。续传仅在 206 的强 ETag、总长度和 Content-Range 都匹配时追加文件。",
         "parameters": [
           {"$ref": "#/components/parameters/range"},
           {"$ref": "#/components/parameters/if_range"},
@@ -3973,7 +3973,7 @@
         "operationId": "headMedia",
         "tags": ["媒体访问"],
         "summary": "读取受权媒体大小与强验证器",
-        "description": "每次先核验有效用户和设备、目标资源 ID/版本及当前书库权限，tracks、artifacts、manifests 和 segments 要求 App mTLS 入口和 Bearer；通过公开入口访问返回 403 APP_PLAYBACK_REQUIRED。downloads 要求书库读权和下载组成员资格，并以 Content-Disposition: attachment 发送。tracks、covers、artifacts、segments 和 downloads 使用不可变 URL。manifests 返回当前 HLS 快照。内部位置不公开。授权、条件判断和 Nginx 发送使用同一表示。旧对象不可取时返回 410，绝不重定向到新版本。原轨或原始下载快照已有故障记录时，在条件与范围判断前返回 410，不发放 ETag。修复验收后更新强验证器，媒体版本及内容摘要保持原身份。 GET 与 HEAD 使用相同媒体类型和验证器。HEAD 所有状态无正文，错误码在 X-Error-Code。",
+        "description": "每次先核验有效用户和设备、目标资源 ID/版本及当前书库权限，tracks、artifacts、manifests 和 segments 支持同源 Web 登录会话或已登记的 App mTLS 连接和 Bearer。downloads 要求书库读权和下载组成员资格，并以 Content-Disposition: attachment 发送。tracks、covers、artifacts、segments 和 downloads 使用不可变 URL。manifests 返回当前 HLS 快照。内部位置不公开。授权、条件判断和 Nginx 发送使用同一表示。旧对象不可取时返回 410，绝不重定向到新版本。原轨或原始下载快照已有故障记录时，在条件与范围判断前返回 410，不发放 ETag。修复验收后更新强验证器，媒体版本及内容摘要保持原身份。 GET 与 HEAD 使用相同媒体类型和验证器。HEAD 所有状态无正文，错误码在 X-Error-Code。",
         "parameters": [{"$ref": "#/components/parameters/if_none_match"}],
         "responses": {
           "200": {
@@ -5024,7 +5024,7 @@
         },
         "required": ["device_id", "name", "created_at", "revoked_at"]
       },
-      "PublicSiteRules": {"type": "object", "additionalProperties": false, "properties": {"version": {"type": "integer", "minimum": 1, "maximum": 9007199254740991}, "name": {"type": "string", "minLength": 1, "maxLength": 100}, "announcement": {"type": "string", "minLength": 0, "maxLength": 500}, "help": {"type": "string", "minLength": 0, "maxLength": 300}, "contact": {"type": "string", "minLength": 0, "maxLength": 200}, "registration": {"enum": ["closed", "invite", "open"]}, "maintenance": {"type": "boolean"}, "web_playback": {"const": false}}, "required": ["version", "name", "announcement", "help", "contact", "registration", "maintenance", "web_playback"]},
+      "PublicSiteRules": {"type": "object", "additionalProperties": false, "properties": {"version": {"type": "integer", "minimum": 1, "maximum": 9007199254740991}, "name": {"type": "string", "minLength": 1, "maxLength": 100}, "announcement": {"type": "string", "minLength": 0, "maxLength": 500}, "help": {"type": "string", "minLength": 0, "maxLength": 300}, "contact": {"type": "string", "minLength": 0, "maxLength": 200}, "registration": {"enum": ["closed", "invite", "open"]}, "maintenance": {"type": "boolean"}, "web_playback": {"const": true}}, "required": ["version", "name", "announcement", "help", "contact", "registration", "maintenance", "web_playback"]},
       "SiteRules": {"type": "object", "additionalProperties": false, "properties": {"version": {"type": "integer", "minimum": 1, "maximum": 9007199254740991}, "name": {"type": "string", "minLength": 1, "maxLength": 100}, "announcement": {"type": "string", "minLength": 0, "maxLength": 500}, "help": {"type": "string", "minLength": 0, "maxLength": 300}, "contact": {"type": "string", "minLength": 0, "maxLength": 200}, "registration": {"enum": ["closed", "invite", "open"]}, "maintenance": {"type": "boolean"}, "default_library": {"anyOf": [{"$ref": "#/components/schemas/Id"}, {"type": "null"}]}, "default_download": {"const": false}, "device_limit": {"type": "integer", "minimum": 1, "maximum": 100}, "playback_limit": {"type": "integer", "minimum": 1, "maximum": 100}, "download_limit": {"type": "integer", "minimum": 1, "maximum": 20}, "download_seconds": {"type": "integer", "minimum": 10, "maximum": 1800}, "scan_queue": {"type": "integer", "minimum": 1, "maximum": 1000}, "transcode_queue": {"type": "integer", "minimum": 1, "maximum": 1000}, "sync_batch": {"type": "integer", "minimum": 1, "maximum": 100}, "admin_batch": {"type": "integer", "minimum": 1, "maximum": 50}}, "required": ["version", "name", "announcement", "help", "contact", "registration", "maintenance", "default_library", "device_limit", "playback_limit", "download_limit", "download_seconds", "scan_queue", "transcode_queue", "sync_batch", "admin_batch"]},
       "AccountGrant": {"type": "object", "additionalProperties": false, "properties": {"read": {"type": "boolean"}, "play": {"type": "boolean"}, "download": {"const": false}, "edit": {"type": "boolean"}, "manage": {"type": "boolean"}, "publish": {"type": "boolean"}}, "required": ["read", "play", "edit", "manage", "publish"]},
       "JoinAccount": {"type": "object", "additionalProperties": false, "properties": {"username": {"type": "string", "minLength": 1, "maxLength": 128}, "password": {"type": "string", "minLength": 12, "maxLength": 1024, "writeOnly": true}, "invite": {"anyOf": [{"type": "string", "pattern": "^[A-Za-z0-9_-]{43}$"}, {"type": "null"}]}, "email": {"oneOf": [{"type": "string", "format": "email", "maxLength": 254}, {"type": "null"}]}}, "required": ["username", "password"]},
