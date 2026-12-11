@@ -15,7 +15,7 @@ revision=$(git rev-parse HEAD)
 mkdir "$out"
 source deploy/stage8/images.env
 release="$out/release"
-mkdir -p "$release"/{bin,deploy/stage8}
+mkdir -p "$release"/{bin,deploy/stage8,deploy/docker}
 component=rust
 cargo build --locked --release --workspace
 bin=${CARGO_TARGET_DIR:-target}/release
@@ -30,6 +30,7 @@ cp -r docs/plugins "$release/docs/"
 cp docs/{accounts,abs-import}.md "$release/docs/"
 cp clients/offline/{reference.py,README.md} "$release/clients/offline/"
 cp api/{README.md,openapi.json,audiobookshelf.openapi.json} "$release/api/"
+cp deploy/docker/{README,backup}.md "$release/deploy/docker/"
 cp deploy/{README.md,grants.sql,nginx.conf.in,render-nginx.py,stage2.env.example,dependencies.tsv} "$release/deploy/"
 cp deploy/stage8/{README.md,backup.py,abs-export.py,observe.py,alerts.json,images.env,postgresql.conf,compose.yaml,compose.accounts.yaml,compose.app.yaml,compose.smtp.yaml,edge.sh,ops.env.example} "$release/deploy/stage8/"
 cp deploy/stage8/{observe_probe.py,observe_signals.py,observe_delivery.py,observe_journal.py,observe.env.example,observe.json.example,probe.json.example} "$release/deploy/stage8/"

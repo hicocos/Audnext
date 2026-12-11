@@ -132,8 +132,17 @@ impl Settings {
     }
 }
 
-/// Register an existing, intentionally labelled root using the migration role.
-pub async fn register(library: Uuid, path: &Path, trust_local_moves: bool) -> Result<()> {
+pub enum LibraryRegistration<'a> {
+    Existing(Uuid),
+    Create { name: &'a str, operator: &'a str },
+}
+
+/// Register an intentionally labelled root using the migration role.
+pub async fn register(
+    target: LibraryRegistration<'_>,
+    path: &Path,
+    trust_local_moves: bool,
+) -> Result<Uuid> {
     ensure!(path.is_absolute(), "scan root must be absolute");
     let handle = files::absolute(path).context("open scan root")?;
     let path = path.canonicalize()?;
@@ -153,6 +162,50 @@ pub async fn register(library: Uuid, path: &Path, trust_local_moves: bool) -> Re
     let device = meta.dev().to_string();
     let inode = meta.ino().to_string();
     let path_text = path.to_str().context("scan root must be UTF-8")?;
+    let library = match target {
+        LibraryRegistration::Existing(id) => id,
+        LibraryRegistration::Create { name, operator } => {
+            ensure!(
+                !name.trim().is_empty() && name.chars().count() <= 256,
+                "library name must contain 1–256 characters"
+            );
+            let user: Uuid = sqlx::query_scalar(
+                "SELECT user_id FROM users WHERE username=$1 AND is_operator
+                 AND disabled_at IS NULL AND erased_at IS NULL FOR SHARE",
+            )
+            .bind(operator)
+            .fetch_optional(&mut *tx)
+            .await?
+            .context("active administrator account required")?;
+            let id: Uuid = if let Some((id, ..)) = seen.iter().find(|row| row.1 == path_text) {
+                let current: String =
+                    sqlx::query_scalar("SELECT name FROM libraries WHERE library_id=$1 FOR SHARE")
+                        .bind(id)
+                        .fetch_one(&mut *tx)
+                        .await?;
+                ensure!(
+                    current == name,
+                    "root already belongs to a differently named library"
+                );
+                *id
+            } else {
+                sqlx::query_scalar("INSERT INTO libraries(name) VALUES ($1) RETURNING library_id")
+                    .bind(name)
+                    .fetch_one(&mut *tx)
+                    .await?
+            };
+            sqlx::query(
+                "INSERT INTO library_grants (user_id,library_id,can_read,can_play,can_manage)
+                 VALUES ($1,$2,true,true,true) ON CONFLICT (user_id,library_id)
+                 DO UPDATE SET can_read=true,can_play=true,can_manage=true",
+            )
+            .bind(user)
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+            id
+        }
+    };
     for (owner, other, dev, ino, token, trusted) in seen {
         if other == path_text {
             ensure!(
@@ -160,7 +213,8 @@ pub async fn register(library: Uuid, path: &Path, trust_local_moves: bool) -> Re
                     == (library, device, inode, marker, trust_local_moves),
                 "existing root registration differs"
             );
-            return Ok(());
+            tx.commit().await?;
+            return Ok(library);
         }
         let other = Path::new(&other);
         ensure!(
@@ -192,7 +246,7 @@ pub async fn register(library: Uuid, path: &Path, trust_local_moves: bool) -> Re
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
-    Ok(())
+    Ok(library)
 }
 
 pub fn probe_supervisor_cli() -> Option<i32> {

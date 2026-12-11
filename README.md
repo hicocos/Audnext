@@ -10,7 +10,20 @@ Audnext 是基于 Rust 与 PostgreSQL 构建的开源有声书服务器，面向
 - **播放与下载**：网页播放器默认可用。登录后，读者可在有播放权限的书目详情中点「网页播放」，支持续播、章节跳转、倍速和睡眠定时。原生 App 使用独立的 mTLS 入口。读者获得相应书库的下载组授权后才能下载。
 - **插件中心**：按需启用 Audiobookshelf 兼容接口，也可安装第三方声明式插件，按读者已有权限提供书目查询。[插件格式与示例](docs/plugins/README.md) · [Audiobookshelf 兼容范围](docs/plugins/audiobookshelf.md)
 
-## 从源码构建
+## Docker 部署
+
+在装有 Docker Engine 和 Compose 插件的 Linux 主机上运行：
+
+```bash
+git clone https://github.com/hicocos/Audnext.git
+cd Audnext
+mkdir -p library
+docker compose up -d --build
+```
+
+首次构建会下载依赖并编译服务端。启动后打开 [https://localhost:8443](https://localhost:8443)。创建首位管理员、挂载有声书目录及使用自己的域名，请见 [Docker 部署指南](deploy/docker/README.md)。
+
+## 在主机上从源码构建
 
 在 Linux 上准备 C 编译和链接工具、Rust 1.96.0、Node.js 24.23.0、Python 3 和 curl。仓库固定了 Rust 依赖及 TypeScript 编译器版本，首次构建需要下载依赖。
 

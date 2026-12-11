@@ -1,0 +1,234 @@
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+x-app: &app
+  image: audnext-local:${COMPOSE_PROJECT_NAME:-audnext}
+  pull_policy: never
+  init: true
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  stop_grace_period: 15s
+  logging: *logging
+
+x-origin: &origin
+  AB_PUBLIC_ORIGIN: "${AB_PUBLIC_ORIGIN:-}"
+  AB_HTTPS_PORT: "${AB_HTTPS_PORT:-8443}"
+
+x-library: &library
+  type: bind
+  source: ${AB_LIBRARY_DIR:-./library}
+  target: /srv/audiobook/library
+  read_only: true
+
+services:
+  prepare:
+    <<: *app
+    build:
+      context: .
+    user: "0:0"
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER]
+    network_mode: none
+    command: [python3, -B, /opt/audiobook/deploy/docker/setup.py, prepare]
+    environment:
+      <<: *origin
+      AB_USE_CUSTOM_TLS: "${AB_TLS_DIR:+1}"
+    volumes:
+      - postgres-secrets:/run/audiobook-setup/postgres
+      - owner-secrets:/run/audiobook-setup/owner
+      - api-secrets:/run/audiobook-setup/api
+      - worker-secrets:/run/audiobook-setup/worker
+      - smtp-secrets:/run/audiobook-setup/smtp
+      - tls:/run/audiobook-setup/tls
+      - media:/srv/audiobook/media
+      - edge-logs:/run/audiobook-edge
+      - type: bind
+        source: ${AB_TLS_DIR:-./deploy/docker}
+        target: /run/audiobook-custom-tls
+        read_only: true
+        bind:
+          create_host_path: false
+
+  db:
+    image: postgres:17
+    restart: unless-stopped
+    stop_grace_period: 30s
+    logging: *logging
+    networks: [database]
+    depends_on:
+      prepare:
+        condition: service_completed_successfully
+    command:
+      - postgres
+      - -c
+      - config_file=/etc/audiobook-postgresql.conf
+      - -c
+      - "listen_addresses=*"
+    environment:
+      POSTGRES_PASSWORD_FILE: /run/audiobook-secrets/pg-admin
+      POSTGRES_INITDB_ARGS: --data-checksums --encoding=UTF8 --locale=C.UTF-8 --auth-host=scram-sha-256
+    healthcheck:
+      test: [CMD, pg_isready, -h, 127.0.0.1, -U, postgres, -d, postgres]
+      interval: 3s
+      timeout: 2s
+      retries: 20
+    volumes:
+      - pg-data:/var/lib/postgresql/data
+      - postgres-secrets:/run/audiobook-secrets:ro
+      - ./deploy/stage8/postgresql.conf:/etc/audiobook-postgresql.conf:ro
+
+  migrate:
+    <<: *app
+    user: "0:0"
+    cap_add: [DAC_OVERRIDE]
+    command: [python3, -B, /opt/audiobook/deploy/docker/setup.py, migrate]
+    environment:
+      AB_MIGRATE_DATABASE_URL_FILE: /run/audiobook-secrets/owner/dsn
+    networks: [database]
+    depends_on:
+      prepare:
+        condition: service_completed_successfully
+      db:
+        condition: service_healthy
+    volumes:
+      - postgres-secrets:/run/audiobook-secrets/postgres:ro
+      - owner-secrets:/run/audiobook-secrets/owner:ro
+
+  # Keep the loopback upstream and download-observer PID namespace alive
+  # when Docker restarts either application process independently.
+  ingress:
+    <<: *app
+    user: "65534:65534"
+    restart: unless-stopped
+    command: [sleep, infinity]
+    networks: [frontend, database]
+    ports:
+      - "${AB_HTTPS_BIND:-127.0.0.1}:${AB_HTTPS_PORT:-8443}:8443"
+
+  api:
+    <<: *app
+    user: "18001:18001"
+    restart: unless-stopped
+    command: [python3, -B, /opt/audiobook/deploy/docker/setup.py, api]
+    environment:
+      <<: *origin
+      AB_API_LISTEN: 127.0.0.1:8081
+      AB_API_DATABASE_URL_FILE: /run/audiobook-secrets/api/dsn
+      AB_MFA_KEY_FILE: /run/audiobook-secrets/api/mfa-key
+      AB_SMTP_KEY_FILE: /run/audiobook-secrets/smtp/key
+      AB_NGINX_DOWNLOAD_LOG: /run/audiobook-edge/download-completions.log
+      AB_MEDIA_DIR: /srv/audiobook/media
+    network_mode: service:ingress
+    pid: service:ingress
+    depends_on:
+      ingress:
+        condition: service_started
+        restart: true
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: [CMD, curl, --fail, --silent, --output, /dev/null, "http://127.0.0.1:8081/readyz"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    volumes:
+      - api-secrets:/run/audiobook-secrets/api:ro
+      - smtp-secrets:/run/audiobook-secrets/smtp:ro
+      - media:/srv/audiobook/media:ro
+      - edge-logs:/run/audiobook-edge:ro
+
+  worker:
+    <<: *app
+    user: "18002:18001"
+    restart: unless-stopped
+    command: [python3, -B, /opt/audiobook/deploy/docker/setup.py, worker]
+    environment:
+      <<: *origin
+      AB_WORKER_LISTEN: 127.0.0.1:8082
+      AB_WORKER_DATABASE_URL_FILE: /run/audiobook-secrets/worker/dsn
+      AB_SMTP_KEY_FILE: /run/audiobook-secrets/smtp/key
+      AB_MEDIA_DIR: /srv/audiobook/media
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    networks: [frontend, database]
+    healthcheck:
+      test: [CMD, curl, --fail, --silent, --output, /dev/null, "http://127.0.0.1:8082/readyz"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    volumes:
+      - worker-secrets:/run/audiobook-secrets/worker:ro
+      - smtp-secrets:/run/audiobook-secrets/smtp:ro
+      - media:/srv/audiobook/media
+      - *library
+
+  edge:
+    <<: *app
+    user: "33:18001"
+    restart: unless-stopped
+    command: [python3, -B, /opt/audiobook/deploy/docker/edge.py]
+    stop_signal: SIGQUIT
+    environment: *origin
+    # The application and download observer require loopback and edge worker PIDs.
+    network_mode: service:ingress
+    pid: service:ingress
+    depends_on:
+      ingress:
+        condition: service_started
+        restart: true
+      api:
+        condition: service_healthy
+        restart: true
+    healthcheck:
+      test: [CMD, python3, -B, /opt/audiobook/deploy/docker/edge.py, healthcheck]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    tmpfs:
+      - /run/audiobook-nginx:mode=0700,uid=33,gid=18001
+    volumes:
+      - tls:/run/audiobook-tls:ro
+      - media:/srv/audiobook/media:ro
+      - edge-logs:/run/audiobook-edge
+
+  admin:
+    <<: *app
+    profiles: [maintenance]
+    user: "18002:18001"
+    entrypoint: [sh, /opt/audiobook/deploy/docker/admin.sh]
+    command: [help]
+    logging:
+      driver: none
+    environment:
+      AB_MIGRATE_DATABASE_URL_FILE: /run/audiobook-secrets/owner/dsn
+      PGHOST: db
+      PGUSER: ab_owner
+      PGDATABASE: audiobook
+      PGPASSFILE: /run/audiobook-secrets/owner/pgpass
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    networks: [database]
+    volumes:
+      - owner-secrets:/run/audiobook-secrets/owner:ro
+      - *library
+
+networks:
+  frontend:
+  database:
+    internal: true
+
+volumes:
+  pg-data:
+  media:
+  postgres-secrets:
+  owner-secrets:
+  api-secrets:
+  worker-secrets:
+  smtp-secrets:
+  tls:
+  edge-logs:

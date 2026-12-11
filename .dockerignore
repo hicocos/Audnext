@@ -1,0 +1,36 @@
+# Include only the source and deployment files used by the image.
+*
+!Cargo.toml
+!Cargo.lock
+!crates/
+!deploy/
+deploy/**
+!deploy/grants.sql
+!deploy/nginx.conf.in
+!deploy/render-nginx.py
+!deploy/docker/admin.sh
+!deploy/docker/edge.py
+!deploy/docker/setup.py
+!deploy/docker/site_config.py
+!deploy/stage8/edge.sh
+!docs/plugins/catalog-export.abplugin.json
+!migrations/
+!web/
+
+# Ignore local build output, deployment state, and credentials.
+**/.env
+**/.env.*
+**/*.env
+**/*.pem
+**/*.key
+**/*.p12
+**/*.pfx
+**/.DS_Store
+**/.git
+**/node_modules
+**/__pycache__
+**/*.py[cod]
+**/*.log
+web/dist/
+deploy/production-b/
+deploy/web-preview/

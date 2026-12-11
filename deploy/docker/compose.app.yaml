@@ -1,0 +1,26 @@
+services:
+  prepare:
+    volumes:
+      - app-socket:/run/audiobook-setup/app-socket
+  ingress:
+    ports:
+      - "${AB_HTTPS_BIND:-127.0.0.1}:${AB_APP_PORT:-8444}:8444"
+  api:
+    environment:
+      AB_APP_SOCKET_DIR: /run/audiobook-app
+    volumes:
+      - app-socket:/run/audiobook-app
+  edge:
+    environment:
+      AB_APP_SOCKET_DIR: /run/audiobook-app
+    volumes:
+      - app-socket:/run/audiobook-app:ro
+      - type: bind
+        source: ${AB_APP_TRUST_DIR:?Set AB_APP_TRUST_DIR to the App client CA and CRL directory}
+        target: /run/audiobook-app-trust
+        read_only: true
+        bind:
+          create_host_path: false
+
+volumes:
+  app-socket:

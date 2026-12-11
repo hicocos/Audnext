@@ -87,20 +87,34 @@ async fn run() -> Result<()> {
             })
         }
         [command, args @ ..] if command == "abs-import" => scan::abs_import::cli(args).await,
+        [command, username, name, path] if command == "add-library" => {
+            let library = scan::register(
+                scan::LibraryRegistration::Create {
+                    operator: username,
+                    name,
+                },
+                std::path::Path::new(path),
+                false,
+            )
+            .await?;
+            println!("{library}");
+            Ok(())
+        }
         [command, library, path, flags @ ..] if command == "register-root" => {
             ensure!(
                 flags.is_empty() || flags == ["--trust-local-moves"],
                 "invalid register-root flag"
             );
             scan::register(
-                uuid::Uuid::parse_str(library)?,
+                scan::LibraryRegistration::Existing(uuid::Uuid::parse_str(library)?),
                 std::path::Path::new(path),
                 !flags.is_empty(),
             )
-            .await
+            .await?;
+            Ok(())
         }
         _ => bail!(
-            "usage: audiobook-api [migrate [--through N] | bootstrap-user USERNAME [--operator] | admin-enrollment USERNAME | account-reset USERNAME | metrics-token | revoke-metrics | register-root LIBRARY_ID PATH [--trust-local-moves] | abs-import preview|apply ...]"
+            "usage: audiobook-api [migrate [--through N] | bootstrap-user USERNAME [--operator] | admin-enrollment USERNAME | account-reset USERNAME | metrics-token | revoke-metrics | add-library USERNAME DISPLAY_NAME PATH | register-root LIBRARY_ID PATH [--trust-local-moves] | abs-import preview|apply ...]"
         ),
     }
 }

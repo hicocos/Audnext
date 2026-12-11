@@ -8,6 +8,7 @@
 /PROJECT_STATUS.md
 /.t3/
 /web/dist/
+/library/
 node_modules/
 __pycache__/
 *.py[cod]

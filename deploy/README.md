@@ -1,5 +1,7 @@
 # 构建与单机部署
 
+使用 Docker 的安装步骤见 [Docker Compose 部署指南](docker/README.md)。以下步骤适用于直接在 Linux 主机上运行各项服务。
+
 同一台 Linux 主机运行 Nginx、PostgreSQL、API 和 worker。外部客户端只连接 Nginx 的 HTTPS 监听地址。API 和 worker 的探针绑定回环地址。基础设施接口见下表，完整契约保存在 [OpenAPI](../api/openapi.json)。
 
 | 功能 | 入口 |
