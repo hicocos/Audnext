@@ -3,6 +3,9 @@ mod accounts;
 mod auth;
 mod books;
 mod catalog;
+mod cleanup;
+mod geetest;
+mod input;
 mod listening;
 mod media;
 mod playback;
@@ -18,9 +21,9 @@ use std::{
 
 use axum::{
     Json, Router,
-    body::Body,
+    body::{Body, HttpBody},
     extract::{MatchedPath, Request, State},
-    http::{HeaderValue, Method, StatusCode, header},
+    http::{HeaderValue, Method, StatusCode, Version, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::get,
@@ -45,6 +48,7 @@ struct Service {
     pg: Pg,
     metrics: Metrics,
     draining: AtomicBool,
+    worker_database_ready: AtomicBool,
     worker_ready: AtomicBool,
     is_worker: bool,
     download_edge: Option<pg::transfers::Edge>,
@@ -86,6 +90,7 @@ impl Runtime {
                 pg::transfers::Edge::from_env()?
             },
             draining: AtomicBool::new(false),
+            worker_database_ready: AtomicBool::new(false),
             worker_ready: AtomicBool::new(false),
         })))
     }
@@ -115,6 +120,10 @@ impl Runtime {
 
     pub fn begin_drain(&self) {
         self.0.draining.store(true, Ordering::Release);
+        // Release queued requests immediately. Existing permits remain valid
+        // while in-flight requests finish within the drain deadline.
+        self.0.active.close();
+        self.0.waiting.close();
     }
 
     pub fn is_draining(&self) -> bool {
@@ -126,7 +135,21 @@ impl Runtime {
     }
 
     pub(crate) fn worker_ready(&self) -> bool {
-        self.0.worker_ready.load(Ordering::Acquire)
+        !self.is_draining() && self.0.worker_ready.load(Ordering::Acquire)
+    }
+
+    // Account maintenance and mail need a compatible, authorized database
+    // but do not depend on the availability of the audio volume.
+    pub(crate) fn worker_database_ready(&self) -> bool {
+        !self.is_draining() && self.0.worker_database_ready.load(Ordering::Acquire)
+    }
+
+    pub(crate) async fn probe_worker_database(&self) -> Result<(), pg::Error> {
+        let result = self.pg().ready().await;
+        self.0
+            .worker_database_ready
+            .store(result.is_ok(), Ordering::Release);
+        result
     }
 
     pub fn set_worker_ready(&self, ready: bool) {
@@ -193,7 +216,7 @@ async fn ready(State(runtime): State<Runtime>) -> Result<Json<serde_json::Value>
         return Err(Problem::Unavailable("draining"));
     }
     if runtime.0.is_worker {
-        if !runtime.0.worker_ready.load(Ordering::Acquire) {
+        if !runtime.worker_ready() {
             return Err(Problem::Unavailable("worker_probe"));
         }
     } else {
@@ -254,22 +277,46 @@ async fn request_context(
     mut request: Request,
     next: Next,
 ) -> Response {
-    let route = request
-        .extensions()
-        .get::<MatchedPath>()
-        .map(|matched| matched.as_str().to_owned());
-    let route = route.as_deref().unwrap_or("unmatched");
+    let route = request.extensions().get::<MatchedPath>().cloned();
+    let route = route.as_ref().map_or("unmatched", MatchedPath::as_str);
     let request_id = Uuid::new_v4();
     request.extensions_mut().insert(RequestId(request_id));
     let started = Instant::now();
     let head = request.method() == Method::HEAD;
+    let http1_body = matches!(request.version(), Version::HTTP_10 | Version::HTTP_11)
+        && !request.body().is_end_stream();
     let probe = matches!(route, "/healthz" | "/readyz");
 
     // Testing a relay includes DNS, TLS, AUTH and the final acknowledgement to DATA.
-    let request_budget = if route == "/api/v1/admin/smtp/test" && request.method() == Method::POST {
+    let request_budget = if matches!(
+        route,
+        "/api/v1/admin/smtp/test" | "/api/v1/auth/registration-code"
+    ) && request.method() == Method::POST
+    {
         runtime.config().request + crate::smtp::SEND_TIMEOUT
     } else {
         runtime.config().request
+    };
+    let verify_request = request.method() == Method::POST
+        && matches!(
+            route,
+            "/api/v1/auth/login"
+                | "/api/v1/auth/registration-code"
+                | "/api/v1/auth/join"
+                | "/api/v1/auth/invite"
+                | "/api/v1/auth/recover"
+                | "/api/v1/auth/membership-points"
+                | "/api/v1/auth/renew-membership"
+                | "/api/v1/admin/geetest/test"
+                | "/api/v1/admin/geetest/credential"
+                | "/api/v1/me/avatar/authorize"
+                | "/api/v1/me/membership-points/claim"
+                | "/abs/login"
+        );
+    let request_budget = if verify_request {
+        request_budget + geetest::TIMEOUT
+    } else {
+        request_budget
     };
     let outcome = timeout(request_budget, async {
         if probe {
@@ -331,14 +378,36 @@ async fn request_context(
     }
 
     let status = response.status();
+    // These paths can return before a client has sent the body. Hyper may
+    // abandon that connection. Explicitly prevent HTTP/1 clients from sending
+    // their next request on a socket that is closing.
+    if http1_body
+        && (matches!(
+            status,
+            StatusCode::PAYLOAD_TOO_LARGE | StatusCode::UNSUPPORTED_MEDIA_TYPE
+        ) || matches!(
+            cause,
+            Some("http_capacity" | "queue_timeout" | "request_timeout" | "draining")
+        ))
+    {
+        response
+            .headers_mut()
+            .insert(header::CONNECTION, HeaderValue::from_static("close"));
+    }
     let elapsed = started.elapsed();
     let result = match status {
         StatusCode::TOO_MANY_REQUESTS => "rejected",
+        StatusCode::NOT_MODIFIED => "success",
         status if status.is_success() => "success",
         status if status.is_client_error() => "client_error",
         _ => "error",
     };
     runtime.0.metrics.request(route, result, elapsed);
+    if status == StatusCode::SERVICE_UNAVAILABLE {
+        runtime
+            .metrics()
+            .unavailable(cause.or(code).unwrap_or("unknown"));
+    }
     if !probe || code.is_some() {
         tracing::info!(
             event = "request", request_id = %request_id, route, status = status.as_u16(),
@@ -388,15 +457,15 @@ impl From<pg::Error> for Problem {
     fn from(error: pg::Error) -> Self {
         match error {
             pg::Error::Credentials => Self::Unauthorized,
+            pg::Error::EmailRestricted => Self::Domain(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "EMAIL_RESTRICTED",
+                "此邮箱不符合本站的邮箱限制，请换一个邮箱",
+            ),
             pg::Error::MembershipExpired => Self::Domain(
                 StatusCode::FORBIDDEN,
                 "MEMBERSHIP_EXPIRED",
                 "账号服务期已结束，请在到期后 7 天内续费",
-            ),
-            pg::Error::SecondFactor => Self::Domain(
-                StatusCode::UNAUTHORIZED,
-                "SECOND_FACTOR_REQUIRED",
-                "请输入当前管理员验证码",
             ),
             pg::Error::Quota(reason, limit, seconds) => Self::Quota(reason, limit, seconds),
             pg::Error::Maintenance => Self::Domain(
@@ -409,6 +478,11 @@ impl From<pg::Error> for Problem {
             pg::Error::Reused => Self::Reused,
             pg::Error::Revision(current) => Self::Revision(current),
             pg::Error::Missing => Self::Missing,
+            pg::Error::Scan("NO_SCAN_ROOT") => Self::Domain(
+                StatusCode::CONFLICT,
+                "NO_SCAN_ROOT",
+                "该书库尚未绑定可扫描的目录",
+            ),
             other => Self::Unavailable(other.category()),
         }
     }
@@ -442,7 +516,7 @@ impl Problem {
                 "IDEMPOTENCY_KEY_REUSED",
                 "同一幂等键已用于不同请求",
             ),
-            Self::Revision(_) => (S::CONFLICT, "REVISION_MISMATCH", "书目修订已变化"),
+            Self::Revision(_) => (S::CONFLICT, "REVISION_MISMATCH", "内容已更新，请刷新后重试"),
             Self::Gone => (S::GONE, "MEDIA_GONE", "此版本的媒体字节已不可用"),
             Self::TooLarge => (S::PAYLOAD_TOO_LARGE, "BODY_TOO_LARGE", "请求体超过有效上限"),
             Self::Unsupported => (

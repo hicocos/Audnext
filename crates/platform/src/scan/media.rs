@@ -2,6 +2,7 @@ use std::{
     collections::BTreeMap,
     fs::File,
     io::{self, SeekFrom},
+    sync::Arc,
     time::Duration,
 };
 
@@ -12,14 +13,17 @@ use tokio::{
     sync::watch,
 };
 
-use crate::pg::catalog::{Fields, MAX_SAFE};
+use crate::pg::catalog::{MAX_SAFE, Metadata};
 
 use super::{
     Settings,
     execution::{self, Execution},
-    process,
+    process, recognition,
 };
 use crate::pg::Pg;
+
+pub(crate) const INPUT_FORMATS: &str =
+    "mp3,mov,aac,flac,wav,ogg,matroska,asf,aiff,amr,amrwb,caf,mpeg,mpegts";
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub enum Probe {
@@ -49,8 +53,13 @@ pub struct Audio {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<String>,
     pub label: Option<String>,
-    pub tags: Fields,
-    pub chapters: Vec<Chapter>,
+    pub tags: Metadata,
+    pub track_number: Option<u32>,
+    pub disc_number: Option<u32>,
+    pub cover_stream: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) markers: Option<Vec<recognition::overdrive::Marker>>,
+    pub chapters: Arc<[Chapter]>,
     #[serde(default)]
     pub format: Option<DirectFormat>,
 }
@@ -189,6 +198,32 @@ pub async fn probe(
         Some((pg, job, lease)),
         calls,
         stop,
+        None,
+    )
+    .await
+}
+
+/// MP4 carries chapters in a separate track. Encoding can trim MP3 padding
+/// from the audio while leaving the chapter track on the source timeline.
+/// Only worker-generated files have an independently verified track length.
+/// The caller still checks audio duration, every chapter and the decoded file.
+pub(crate) async fn probe_derived(
+    pg: &Pg,
+    file: &File,
+    settings: &Settings,
+    job: Execution,
+    source_duration_ms: i64,
+    stop: &mut watch::Receiver<bool>,
+    lease: &watch::Receiver<u64>,
+) -> Result<Probe, ProbeFailure> {
+    probe_owned(
+        file,
+        settings,
+        job.slot,
+        Some((pg, job, lease)),
+        &mut 0,
+        stop,
+        Some(source_duration_ms),
     )
     .await
 }
@@ -198,7 +233,16 @@ pub(super) async fn probe_import(
     settings: &Settings,
     stop: &mut watch::Receiver<bool>,
 ) -> Result<Probe, ProbeFailure> {
-    probe_owned(file, settings, process::IMPORT_SLOT, None, &mut 0, stop).await
+    probe_owned(
+        file,
+        settings,
+        process::IMPORT_SLOT,
+        None,
+        &mut 0,
+        stop,
+        None,
+    )
+    .await
 }
 
 async fn probe_owned(
@@ -208,6 +252,7 @@ async fn probe_owned(
     owner: Option<(&Pg, Execution, &watch::Receiver<u64>)>,
     calls: &mut i64,
     stop: &mut watch::Receiver<bool>,
+    verified_track_ms: Option<i64>,
 ) -> Result<Probe, ProbeFailure> {
     let args = [
         "-v",
@@ -223,7 +268,7 @@ async fn probe_owned(
         "-protocol_whitelist",
         "file",
         "-format_whitelist",
-        "mp3,mov,aac,flac,wav,ogg,matroska,asf",
+        INPUT_FORMATS,
         "-show_error",
         "-show_entries",
         "stream=index,codec_type,codec_name,profile,sample_rate,channels,duration,start_time:stream_disposition=attached_pic:stream_tags:format=duration,format_name,start_time:format_tags:chapter=start_time,end_time:chapter_tags:error=code",
@@ -232,12 +277,98 @@ async fn probe_owned(
         "-i",
         "/proc/self/fd/3",
     ];
+    let outcome = run_tool(
+        file,
+        settings,
+        slot,
+        owner,
+        Some(calls),
+        stop,
+        Tool {
+            path: &settings.ffprobe,
+            arguments: &args,
+            output_limit: settings.probe_bytes,
+        },
+    )
+    .await;
+    let (status, data) = match outcome {
+        Ok(value) => value,
+        Err(error) if error.kind() == io::ErrorKind::FileTooLarge => {
+            return Ok(Probe::Invalid("PROBE_OUTPUT_LIMIT".into()));
+        }
+        Err(error) if error.kind() == io::ErrorKind::TimedOut => {
+            return Err(ProbeFailure::Retry("PROBE_TIMEOUT"));
+        }
+        Err(error) => return Err(error.into()),
+    };
+    match status.code() {
+        Some(process::TIMED_OUT) => return Err(ProbeFailure::Retry("PROBE_TIMEOUT")),
+        Some(process::STOPPED) => return Err(io::Error::from(io::ErrorKind::Interrupted).into()),
+        _ => {}
+    }
+    if status.success() {
+        let probe: ProbeData = serde_json::from_slice(&data).map_err(io::Error::other)?;
+        return Ok(
+            match parse(probe, settings.max_chapters, verified_track_ms) {
+                Some(audio) => Probe::Valid(Box::new(audio)),
+                None => Probe::Invalid("NO_VERIFIED_TIMELINE".into()),
+            },
+        );
+    }
+    // FFmpeg's structured input errors encoded with FFERRTAG.
+    const INVALID_DATA: i64 = -(i32::from_le_bytes(*b"INDA") as i64);
+    const END_OF_FILE: i64 = -(i32::from_le_bytes(*b"EOF ") as i64);
+    let code = serde_json::from_slice::<serde_json::Value>(&data)
+        .ok()
+        .and_then(|output| output["error"]["code"].as_i64());
+    if status.code() == Some(1) && matches!(code, Some(INVALID_DATA | END_OF_FILE)) {
+        return Ok(Probe::Invalid("PROBE_REJECTED".into()));
+    }
+    // A structured input error proves the executable reached the source. EIO can
+    // mean either a truncated container or a temporary read failure.
+    if status.code() == Some(1)
+        && let Some(input_error) = code
+    {
+        tracing::info!(event = "scan_ffprobe_input_retry", slot, input_error);
+        let diagnostic = if input_error == -i64::from(libc::EIO) {
+            "PROBE_IO_RETRY"
+        } else {
+            "PROBE_INPUT_RETRY"
+        };
+        return Err(ProbeFailure::Retry(diagnostic));
+    }
+    tracing::warn!(
+        event = "scan_ffprobe_failed",
+        slot,
+        exit_code = status.code(),
+        input_error = code
+    );
+    Err(io::Error::other("FFprobe did not report a structured input result").into())
+}
+
+struct Tool<'a> {
+    path: &'a std::path::Path,
+    arguments: &'a [&'a str],
+    output_limit: usize,
+}
+
+/// Both tools are supervised under the scan's existing slot, cancellation
+/// signal and generation lease. No external path is sent to the subprocess.
+async fn run_tool(
+    file: &File,
+    settings: &Settings,
+    slot: i16,
+    owner: Option<(&Pg, Execution, &watch::Receiver<u64>)>,
+    mut calls: Option<&mut i64>,
+    stop: &mut watch::Receiver<bool>,
+    tool: Tool<'_>,
+) -> io::Result<(std::process::ExitStatus, Vec<u8>)> {
     let (mut command, mut socket) = process::command(
         file,
         &settings.media_dir,
         slot,
-        &settings.ffprobe,
-        &args,
+        tool.path,
+        tool.arguments,
         settings.probe_timeout,
         settings.probe_grace,
     )?;
@@ -261,19 +392,22 @@ async fn probe_owned(
             if !current || deadline <= process::clock_ms() {
                 return Err(io::ErrorKind::Interrupted.into());
             }
-            probe_gauge = Some(pg.metrics().probe_started());
-            tracing::info!(event="scan_ffprobe_started", job_id=%job.job_id, generation=job.generation, supervisor_pid=pid);
+            if calls.is_some() {
+                probe_gauge = Some(pg.metrics().probe_started());
+            }
+            tracing::info!(event=if calls.is_some() {"scan_ffprobe_started"} else {"scan_cover_started"}, job_id=%job.job_id, generation=job.generation, supervisor_pid=pid);
             deadline
         } else {
             process::clock_ms() + settings.probe_timeout.as_millis() as u64
         };
         socket.write_all(&deadline.to_ne_bytes()).await?;
-        *calls += 1;
+        if let Some(count) = calls.as_deref_mut() {
+            *count += 1;
+        }
         let read = async {
-            let (output, _) =
-                tokio::try_join!(read_limited(output, settings.probe_bytes), async {
-                    read_limited(errors, 8192).await.map_err(io::Error::other)
-                },)?;
+            let (output, _) = tokio::try_join!(read_limited(output, tool.output_limit), async {
+                read_limited(errors, 8192).await.map_err(io::Error::other)
+            },)?;
             let status = child.wait().await?;
             Ok::<_, io::Error>((status, output))
         };
@@ -306,59 +440,61 @@ async fn probe_owned(
         child.wait().await?;
     }
     if let Some((_, job, _)) = owner {
-        tracing::info!(event="scan_ffprobe_reaped", job_id=%job.job_id, generation=job.generation, supervisor_pid=pid);
+        tracing::info!(event=if calls.is_some() {"scan_ffprobe_reaped"} else {"scan_cover_reaped"}, job_id=%job.job_id, generation=job.generation, supervisor_pid=pid);
     }
-    let (status, data) = match outcome {
-        Ok(value) => value,
-        Err(error) if error.kind() == io::ErrorKind::FileTooLarge => {
-            return Ok(Probe::Invalid("PROBE_OUTPUT_LIMIT".into()));
-        }
-        Err(error) if error.kind() == io::ErrorKind::TimedOut => {
-            return Err(ProbeFailure::Retry("PROBE_TIMEOUT"));
-        }
-        Err(error) => return Err(error.into()),
-    };
-    match status.code() {
-        Some(process::TIMED_OUT) => return Err(ProbeFailure::Retry("PROBE_TIMEOUT")),
-        Some(process::STOPPED) => return Err(io::Error::from(io::ErrorKind::Interrupted).into()),
-        _ => {}
+    outcome
+}
+
+pub(super) async fn embedded_cover(
+    pg: &Pg,
+    file: &File,
+    input: super::ScanInput<'_>,
+    stream: i32,
+    stop: &mut watch::Receiver<bool>,
+) -> io::Result<Vec<u8>> {
+    let map = format!("0:{stream}");
+    let args = [
+        "-nostdin",
+        "-v",
+        "error",
+        "-max_alloc",
+        "33554432",
+        "-threads",
+        "1",
+        "-protocol_whitelist",
+        "file",
+        "-format_whitelist",
+        INPUT_FORMATS,
+        "-i",
+        "/proc/self/fd/3",
+        "-map",
+        &map,
+        "-frames:v",
+        "1",
+        "-c:v",
+        "copy",
+        "-f",
+        "image2pipe",
+        "pipe:1",
+    ];
+    let (status, bytes) = run_tool(
+        file,
+        input.settings,
+        input.job.slot,
+        Some((pg, input.job, input.lease)),
+        None,
+        stop,
+        Tool {
+            path: &input.settings.ffmpeg,
+            arguments: &args,
+            output_limit: input.settings.max_cover_bytes,
+        },
+    )
+    .await?;
+    if !status.success() || bytes.is_empty() {
+        return Err(io::ErrorKind::InvalidData.into());
     }
-    if status.success() {
-        let probe: ProbeData = serde_json::from_slice(&data).map_err(io::Error::other)?;
-        return Ok(match parse(probe, settings.max_chapters) {
-            Some(audio) => Probe::Valid(Box::new(audio)),
-            None => Probe::Invalid("NO_VERIFIED_TIMELINE".into()),
-        });
-    }
-    // FFmpeg's structured input errors encoded with FFERRTAG.
-    const INVALID_DATA: i64 = -(i32::from_le_bytes(*b"INDA") as i64);
-    const END_OF_FILE: i64 = -(i32::from_le_bytes(*b"EOF ") as i64);
-    let code = serde_json::from_slice::<serde_json::Value>(&data)
-        .ok()
-        .and_then(|output| output["error"]["code"].as_i64());
-    if status.code() == Some(1) && matches!(code, Some(INVALID_DATA | END_OF_FILE)) {
-        return Ok(Probe::Invalid("PROBE_REJECTED".into()));
-    }
-    // A structured input error proves the executable reached the source. EIO can
-    // mean either a truncated container or a temporary read failure.
-    if status.code() == Some(1)
-        && let Some(input_error) = code
-    {
-        tracing::info!(event = "scan_ffprobe_input_retry", slot, input_error);
-        let diagnostic = if input_error == -i64::from(libc::EIO) {
-            "PROBE_IO_RETRY"
-        } else {
-            "PROBE_INPUT_RETRY"
-        };
-        return Err(ProbeFailure::Retry(diagnostic));
-    }
-    tracing::warn!(
-        event = "scan_ffprobe_failed",
-        slot,
-        exit_code = status.code(),
-        input_error = code
-    );
-    Err(io::Error::other("FFprobe did not report a structured input result").into())
+    Ok(bytes)
 }
 
 async fn read_limited(input: impl AsyncRead + Unpin, limit: usize) -> io::Result<Vec<u8>> {
@@ -422,7 +558,7 @@ fn ms(value: &str) -> Option<i64> {
         .then_some(millis as i64)
 }
 
-fn parse(data: ProbeData, max_chapters: usize) -> Option<Audio> {
+fn parse(data: ProbeData, max_chapters: usize, verified_track_ms: Option<i64>) -> Option<Audio> {
     let stream = data
         .streams
         .iter()
@@ -434,33 +570,31 @@ fn parse(data: ProbeData, max_chapters: usize) -> Option<Audio> {
         .or_else(|| data.format.duration.as_deref().and_then(ms))
         .filter(|ms| *ms > 0)?;
     let format = playback_format(&data, stream);
+    let cover_stream = data
+        .streams
+        .iter()
+        .find(|s| {
+            s.codec_type.as_deref() == Some("video")
+                && s.disposition.as_ref().is_some_and(|d| d.attached_pic == 1)
+                && matches!(s.codec_name.as_deref(), Some("mjpeg" | "png" | "webp"))
+        })
+        .map(|s| s.index);
     let tags: BTreeMap<_, _> = stream
         .tags
         .clone()
         .into_iter()
         .chain(data.format.tags)
+        .filter(|(_, value)| !value.trim().is_empty())
         .map(|(key, value)| (key.to_ascii_lowercase(), value))
         .collect();
-    let tag = |key: &str, limit: usize| {
-        tags.get(key)
-            .filter(|s| !s.trim().is_empty())
-            .map(|s| clean(s, limit))
-    };
-    let single = |key| tag(key, 256).map(|name| vec![name]);
-    let fields = Fields {
-        title: tag("album", 512).or_else(|| tag("title", 512)),
-        authors: single("album_artist").or_else(|| single("artist")),
-        narrators: single("narrator").or_else(|| single("composer")),
-        series: single("series"),
-        description: tag("description", 8192)
-            .or_else(|| tag("comment", 8192))
-            .map(Some),
-        tags: tag("genre", 128).map(|name| vec![name]),
-        aliases: None,
-    };
+    let markers = tags
+        .get("overdrive mediamarkers")
+        .and_then(|raw| recognition::overdrive::parse(raw, max_chapters));
+    let (tags, label, numbers) = recognition::audio_tags(&tags);
     if data.chapters.len() > max_chapters {
         return None;
     }
+    let chapter_limit = duration_ms.max(verified_track_ms.unwrap_or_default());
     let chapters = data
         .chapters
         .into_iter()
@@ -468,14 +602,16 @@ fn parse(data: ProbeData, max_chapters: usize) -> Option<Audio> {
         .filter_map(|(index, chapter)| {
             let start_ms = ms(&chapter.start_time)?;
             let end_ms = ms(&chapter.end_time)?;
-            (start_ms < end_ms && end_ms <= duration_ms).then(|| Chapter {
-                title: chapter
-                    .tags
-                    .get("title")
-                    .filter(|s| !s.is_empty())
-                    .map_or_else(|| format!("Chapter {}", index + 1), |s| clean(s, 256)),
-                start_ms,
-                end_ms,
+            (start_ms < duration_ms && start_ms < end_ms && end_ms <= chapter_limit).then(|| {
+                Chapter {
+                    title: chapter
+                        .tags
+                        .get("title")
+                        .filter(|s| !s.is_empty())
+                        .map_or_else(|| format!("Chapter {}", index + 1), |s| clean(s, 256)),
+                    start_ms,
+                    end_ms,
+                }
             })
         })
         .collect();
@@ -488,8 +624,12 @@ fn parse(data: ProbeData, max_chapters: usize) -> Option<Audio> {
             .and_then(|rate| rate.parse().ok()),
         channels: stream.channels,
         profile: stream.profile.clone(),
-        label: tag("title", 256),
-        tags: fields,
+        label,
+        tags,
+        track_number: numbers.track,
+        disc_number: numbers.disc,
+        cover_stream,
+        markers,
         chapters,
         format: Some(format),
     })
@@ -548,3 +688,40 @@ pub fn clean(value: &str, limit: usize) -> String {
 }
 
 pub const POLL_CANCEL: Duration = Duration::from_millis(100);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mp4() -> ProbeData {
+        serde_json::from_str(r#"{
+            "streams": [{"index": 0, "codec_type": "audio", "codec_name": "aac", "duration": "46.000000"}],
+            "format": {"format_name":"mov,mp4,m4a,3gp,3g2,mj2", "duration": "46.028000"},
+            "chapters": [
+                {"start_time": "0", "end_time":"30.000", "tags":{"title":"First"}},
+                {"start_time": "30.000", "end_time":"46.028", "tags":{"title":"Second"}}
+            ]
+        }"#).unwrap()
+    }
+
+    #[test]
+    fn derived_chapters_follow_verified_timeline_without_extending_audio() {
+        let output = parse(mp4(), 2, Some(46_028)).unwrap();
+        assert_eq!(output.duration_ms, 46_000);
+        assert_eq!(output.chapters.len(), 2);
+        assert_eq!(output.chapters[1].title, "Second");
+        assert_eq!(output.chapters[1].end_ms, 46_028);
+    }
+
+    #[test]
+    fn source_chapters_cannot_use_unverified_container_padding() {
+        let original = parse(mp4(), 2, None).unwrap();
+        assert_eq!(original.chapters.len(), 1);
+        assert_eq!(original.chapters[0].end_ms, 30_000);
+        assert_eq!(parse(mp4(), 2, Some(46_027)).unwrap().chapters.len(), 1);
+        let mut outside = mp4();
+        outside.chapters[1].start_time = "46.001".into();
+        assert_eq!(parse(outside, 2, Some(46_028)).unwrap().chapters.len(), 1);
+        assert!(parse(mp4(), 1, Some(46_028)).is_none());
+    }
+}

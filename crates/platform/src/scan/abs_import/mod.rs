@@ -3,16 +3,17 @@ mod input;
 mod listening;
 mod reading;
 
-use std::{fs::OpenOptions, io::Write};
+use std::{fs::OpenOptions, io::Write, os::unix::fs::OpenOptionsExt};
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Value, json, value::RawValue};
 use sqlx::{Connection, PgConnection, types::Json};
 use uuid::Uuid;
 
 use crate::pg::{self, catalog, playback};
 
+pub(super) use self::input::Seconds;
 use self::input::{Book, Bundle, Mapping, hex, read};
 use self::reading::{ChapterProjection, Media, TrackSource};
 use super::{Settings, process, store};
@@ -74,7 +75,7 @@ impl State {
 }
 
 #[derive(Deserialize, Serialize)]
-struct PlanItem {
+struct PlanItem<Listening = Value> {
     source_item: Uuid,
     target_library: Uuid,
     outcome: String,
@@ -82,18 +83,22 @@ struct PlanItem {
     prior: Option<State>,
     media_fingerprint: Option<String>,
     tracks: Vec<TrackSource>,
-    listening: Vec<Value>,
+    listening: Vec<Listening>,
     similar_title_items: Vec<Uuid>,
 }
 
+// Apply always checks listening records and account permissions afresh. Keep
+// the approved identifiers and versions, without rebuilding every JSON report.
+type Approved = PlanItem<serde::de::IgnoredAny>;
+
 #[derive(Deserialize, Serialize)]
-struct Plan {
+struct Plan<Item = Approved> {
     format: u8,
     source_instance: Uuid,
     input_sha256: String,
     mapping_sha256: String,
     storage_id: Uuid,
-    items: Vec<PlanItem>,
+    items: Vec<Item>,
 }
 
 pub async fn cli(args: &[String]) -> Result<()> {
@@ -103,41 +108,44 @@ pub async fn cli(args: &[String]) -> Result<()> {
             "usage: audiobook-api abs-import preview BUNDLE MAPPING NEW_PLAN | apply BUNDLE MAPPING PLAN BATCH_UUID [RETRY_OF_UUID]"
         ),
     };
-    let (bundle, input_sha) = read::<Bundle>(bundle)?;
+    let (mut bundle, input_sha) = read::<Bundle>(bundle)?;
     let (map, mapping_sha) = read::<Mapping>(map)?;
-    bundle.validate(&map)?;
+    bundle.validate_and_index(&map)?;
     ensure!(
         map.roots.values().all(|root| root.is_absolute()),
         "media roots must be absolute"
     );
     let settings = Settings::from_env()?;
     let mut conn = pg::migration_connection().await?;
-    for statement in [
-        "SET lock_timeout='3s'",
-        "SET statement_timeout='15s'",
-        "SET idle_in_transaction_session_timeout='20s'",
-        "SET transaction_timeout='45s'",
-    ] {
-        sqlx::query(statement)
-            .execute(&mut conn)
-            .await
-            .map_err(database)?;
-    }
+    sqlx::raw_sql(
+        "SET lock_timeout='3s';
+         SET statement_timeout='15s';
+         SET idle_in_transaction_session_timeout='20s';
+         SET transaction_timeout='45s';",
+    )
+    .execute(&mut conn)
+    .await
+    .map_err(database)?;
     pg::validate_ledger(&mut conn).await.map_err(platform)?;
     match (mode.as_str(), tail) {
         ("preview", []) => {
             let storage_id = storage(&mut conn, &settings).await?;
-            let mut plans = Vec::new();
+            let mut plans = Vec::with_capacity(bundle.items.len());
+            let mut size = 0;
             for book in &bundle.items {
                 let media = reading::inspect(book, &map, &settings).await;
-                let mut tx = conn.begin().await.map_err(database)?;
-                sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
-                    .execute(&mut *tx)
+                let mut tx = conn
+                    .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
                     .await
                     .map_err(database)?;
                 let row = preview(&mut tx, &bundle, &map, book, media).await?;
                 tx.commit().await.map_err(database)?;
-                plans.push(row);
+                // Retain encoded items, not the much larger object trees.
+                // Keep the existing pretty layout inside the plan's items array.
+                let encoded = serde_json::to_string_pretty(&row)?.replace('\n', "\n    ");
+                size += encoded.len();
+                ensure!(size <= input::LIMIT, "preview exceeds 64 MiB limit");
+                plans.push(RawValue::from_string(encoded)?);
             }
             let plan = Plan {
                 format: 2,
@@ -147,13 +155,16 @@ pub async fn cli(args: &[String]) -> Result<()> {
                 storage_id,
                 items: plans,
             };
+            let mut bytes = serde_json::to_vec_pretty(&plan)?;
+            bytes.push(b'\n');
+            ensure!(bytes.len() <= input::LIMIT, "preview exceeds 64 MiB limit");
             let mut output = OpenOptions::new()
                 .write(true)
                 .create_new(true)
+                .mode(0o600)
                 .open(path)
                 .context("create new preview file")?;
-            serde_json::to_writer_pretty(&mut output, &plan)?;
-            output.write_all(b"\n")?;
+            output.write_all(&bytes)?;
             output.sync_all()?;
             println!(
                 "{}",
@@ -225,8 +236,10 @@ async fn storage(conn: &mut PgConnection, settings: &Settings) -> Result<Uuid> {
         .await
         .map_err(database)?;
     let path = settings.media_dir.join("tracks/.probe-slots/id");
-    let observed: Uuid = std::fs::read_to_string(path)
-        .context("media store has not been initialized by the worker")?
+    let contents = crate::local_file::read_async(path, 128)
+        .await
+        .context("media store has not been initialized by the worker")?;
+    let observed: Uuid = std::str::from_utf8(&contents)?
         .trim()
         .parse()
         .context("invalid media storage binding")?;
@@ -465,23 +478,24 @@ async fn preview(
             .prior
             .as_ref()
             .is_some_and(|s| s.same_location(book, &media));
-    if !scan_ms(bundle, book)
-        .is_some_and(|scan| !source_scan_conflict(result.prior.as_ref(), scan, same_source))
+    if scan_ms(bundle, book)
+        .is_none_or(|scan| source_scan_conflict(result.prior.as_ref(), scan, same_source))
     {
         result.outcome = "conflict".into();
         result.reason = "SOURCE_SCAN_STALE_OR_REQUIRED".into();
         return Ok(result);
     }
-    let first = if let Some(prior) = &result.prior
-        && same_media
-    {
-        Some(
+    let current = recorded
+        .as_ref()
+        .filter(|_| same_media)
+        .map(|v| &v.timeline);
+    let first = match (&result.prior, current) {
+        (Some(prior), Some(timeline)) if prior.first_version != timeline.media_version_id => Some(
             playback::position_layout(conn, prior.item_id, prior.first_version)
                 .await
                 .map_err(platform)?,
-        )
-    } else {
-        None
+        ),
+        _ => None,
     };
     let source_version_proven = result
         .prior
@@ -496,11 +510,9 @@ async fn preview(
         listening::Target {
             library,
             item: result.prior.as_ref().map(|s| s.item_id),
-            first: first.as_ref(),
-            current: recorded
-                .as_ref()
-                .filter(|_| same_media)
-                .map(|v| &v.timeline),
+            new_item: result.prior.is_none(),
+            first: first.as_ref().or(current),
+            current,
             source_version_proven,
             prior_rounding_version: recorded.as_ref().and_then(|v| v.prior_rounding_version),
         },
@@ -663,7 +675,7 @@ async fn import_book(
     map: &Mapping,
     batch: Uuid,
     book: &Book,
-    approved: &PlanItem,
+    approved: &Approved,
     settings: &Settings,
 ) -> std::result::Result<Value, ObjectError> {
     let library = approved.target_library;
@@ -727,7 +739,7 @@ async fn import_book(
     } else {
         false
     };
-    if prior != approved.prior && !(same_source && !source_metadata_changed) {
+    if prior != approved.prior && (!same_source || source_metadata_changed) {
         let reason =
             if prior
                 .as_ref()
@@ -771,7 +783,7 @@ async fn import_book(
         let (_, _, _, overrides) = catalog::lock_item(&mut tx, item).await?;
         let projection =
             catalog::project(&mut tx, prepared.data.metadata.clone(), overrides.0).await?;
-        catalog::set_entities(&mut tx, item, &projection.entities).await?;
+        catalog::set_entities(&mut tx, item, &projection.entities, &projection.volumes).await?;
         sqlx::query("UPDATE catalog_items SET title=$2,title_key=$3,search_fields=$4,metadata=$5 WHERE item_id=$1")
             .bind(item).bind(projection.title).bind(projection.key).bind(projection.search).bind(Json(&prepared.data.metadata))
             .execute(&mut *tx).await?;
@@ -852,10 +864,11 @@ async fn import_book(
         Some(row) => &row.timeline,
         None => &playback::position_layout(&mut tx, item, version).await?,
     };
-    let first = if let Some(prior) = &prior {
-        playback::position_layout(&mut tx, item, prior.first_version).await?
-    } else {
-        playback::position_layout(&mut tx, item, version).await?
+    let first = match &prior {
+        Some(prior) if prior.first_version != current.media_version_id => {
+            &playback::position_layout(&mut tx, item, prior.first_version).await?
+        }
+        _ => current,
     };
     if !current.complete() {
         return Err(ObjectError::Failed("TARGET_TIMELINE_INCOMPLETE"));
@@ -872,7 +885,8 @@ async fn import_book(
         listening::Target {
             library,
             item: Some(item),
-            first: Some(&first),
+            new_item: prior.is_none(),
+            first: Some(first),
             current: Some(current),
             source_version_proven,
             prior_rounding_version: recorded.as_ref().and_then(|v| v.prior_rounding_version),

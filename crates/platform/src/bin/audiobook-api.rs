@@ -50,18 +50,13 @@ async fn run() -> Result<()> {
             };
             bootstrap(username, operator).await
         }
-        [command, username] if matches!(command.as_str(), "admin-enrollment" | "account-reset") => {
+        [command, username] if command == "account-reset" => {
             let mut conn = pg::migration_connection().await?;
             let account = identity::account(&mut conn, username)
                 .await
                 .map_err(|error| anyhow::anyhow!("could not read account ({})", error.category()))?
                 .context("account unavailable")?;
-            let purpose = if command == "admin-enrollment" {
-                "enrollment"
-            } else {
-                "password"
-            };
-            let code = accounts::mint(&mut conn, account.user_id, None, purpose)
+            let code = accounts::mint_password_reset(&mut conn, account.user_id, None)
                 .await
                 .map_err(|error| {
                     anyhow::anyhow!("could not issue recovery code ({})", error.category())
@@ -114,7 +109,7 @@ async fn run() -> Result<()> {
             Ok(())
         }
         _ => bail!(
-            "usage: audiobook-api [migrate [--through N] | bootstrap-user USERNAME [--operator] | admin-enrollment USERNAME | account-reset USERNAME | metrics-token | revoke-metrics | add-library USERNAME DISPLAY_NAME PATH | register-root LIBRARY_ID PATH [--trust-local-moves] | abs-import preview|apply ...]"
+            "usage: audiobook-api [migrate [--through N] | bootstrap-user USERNAME [--operator] | account-reset USERNAME | metrics-token | revoke-metrics | add-library USERNAME DISPLAY_NAME PATH | register-root LIBRARY_ID PATH [--trust-local-moves] | abs-import preview|apply ...]"
         ),
     }
 }

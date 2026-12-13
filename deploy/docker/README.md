@@ -12,9 +12,13 @@ bash deploy/docker/pull-image.sh && docker compose up -d
 docker compose ps -a
 ```
 
+如果主机使用 `umask 077`，启动前请检查两个挂载点。PostgreSQL 需要读取仓库里的[公开配置](../postgresql.conf)，可执行 `chmod 0644 deploy/postgresql.conf`。书库目录请按下文的服务账号单独授权，保留实例密钥和 `.env` 的私有权限。
+
 在安装 Docker 的机器上打开 [https://localhost:8443](https://localhost:8443)。默认监听本机回环地址，首次安装使用为该实例生成的自签名证书，浏览器会提示核对证书。若 Docker 跑在远程 Linux 主机，可从自己电脑用 SSH 转发 8443 端口后访问 localhost，或按下文配置域名。
 
 安装脚本优先使用与当前 Git 提交对应的 GHCR 镜像，注册表不可用时从公开的 GitHub Release 下载并校验 SHA-256。重复执行会复用已校验提交和架构的本地镜像。已有源码版实例可在原项目目录按下方「从 GitHub 更新」操作。[镜像构建记录](https://github.com/hicocos/Audnext/actions/workflows/docker.yml)
+
+要固定[正式版](https://github.com/hicocos/Audnext/releases/latest)，可在首次克隆时使用 `git clone --branch v0.1.0 https://github.com/hicocos/Audnext.git`。安装脚本会匹配该版本的提交。升级时用 `git fetch --tags` 和 `git switch --detach 新版本标签` 切到目标版本，再运行安装脚本及 `docker compose up -d`。也可在配套的 Compose 配置中指定版本镜像，例如 `AUDNEXT_IMAGE=ghcr.io/hicocos/audnext:v0.1.0`，升级时一起更新该值。
 
 ## 创建首位管理员
 
@@ -25,16 +29,15 @@ read -r -s -p '设置管理员密码：' admin_password
 printf '\n'
 printf '%s\n' "$admin_password" | docker compose run --rm -T admin bootstrap-user admin --operator
 unset admin_password
-docker compose run --rm -T admin admin-enrollment admin
 ```
 
-最后一条命令会在当前终端显示一次性绑定码。在登录页选择「绑定或恢复管理员验证器」，输入账号、密码和绑定码，按页面提示添加验证器并保存恢复码，再登录。管理员可在运营工作台签发邀请码和分配权限。[账号与邀请说明](../../docs/accounts.md)
+使用创建时设置的账号和密码登录。管理员可在运营工作台按角色组生成邀请码、设定使用限额，并在「邮件与模板」中开启注册邮箱验证。`api-secrets` 卷会保留未用邀请码的复制密钥，也用于派生[极验人机验证](../../docs/accounts.md#极验人机验证)的加密密钥，请与数据库配套备份。忘记管理员密码时，运行 `docker compose run --rm -T admin account-reset admin` 签发一次性密码恢复码，再在登录页选择「使用恢复码重设密码」，输入至少 9 个字符的新密码。[账号与邀请说明](../../docs/accounts.md)
 
 ## 放入第一本书
 
-默认的宿主机目录是 `./library`。已有有声书目录时，在仓库根目录的 `.env` 写入 `AB_LIBRARY_DIR=/绝对路径/有声书`，然后运行 `docker compose up -d` 应用挂载。容器内统一从 `/srv/audiobook/library` 只读访问。确保 worker（UID 18002）可遍历目录、读取音频文件。
+默认的宿主机目录是 `./library`。已有有声书目录时，在仓库根目录的 `.env` 写入 `AB_LIBRARY_DIR=/绝对路径/有声书`，然后运行 `docker compose up -d` 应用挂载。容器内统一从 `/srv/audiobook/library` 只读访问。API（UID 18001）和 worker（UID 18002）需要能列出、遍历目录并读取身份标记。worker 还需要读取音频文件。
 
-1. 按书创建子目录，例如 `library/第一本书/01.mp3`。在宿主机书库根目录创建一次身份标记。若根目录已存在标记，请保留它。
+1. 如果准备了多座书库，为每座书库建一个子目录，每本书再单独放入文件夹，例如 `library/文学/第一本书/01.mp3`。在宿主机书库根目录创建一次身份标记。若根目录已存在标记，请保留它。
 
    ```bash
    library_root=./library   # 如已设置 AB_LIBRARY_DIR，改为相同的绝对路径
@@ -44,13 +47,16 @@ docker compose run --rm -T admin admin-enrollment admin
    fi
    ```
 
-2. 用一条命令创建书库、登记目录，并给指定管理员授予浏览、播放与管理权限。成功后会输出书库 UUID。同一目录和书库名可以重复执行。
+2. 进入「管理后台 → 扫描入库」，新建书库并绑定目录，选择「文学」并核对路径。已有书库时直接选择「绑定目录」。只需为共同的根目录准备一次标记。
+3. 选择「开始扫描」。在任务详情查看进度，完成后打开书目核对封面、时长与章节。读者可以点「开始收听」。下载需要通过个人或用户组另行授权。
 
-   ```bash
-   docker compose run --rm -T admin add-library admin '我的有声书'
-   ```
+例如 `有声书/刘慈欣/三体{张三}/0001 科学边界.mp3`。将同一本的音频、`cover.jpg` 和 `desc.txt` 放在同一书名目录中，绑定「有声书」这一层。每本默认最多 4,096 轨和 4,096 章。长篇书可在 `.env` 同时调整 `AB_SCAN_MAX_TRACKS` 和 `AB_SCAN_MAX_CHAPTERS`，上限均为 10,000。单个扫描根的目录项上限 `AB_SCAN_MAX_ENTRIES` 默认为 40,000，最高可设为 200,000。修改后运行 `docker compose up -d` 并重扫。详见[有声书识别与整理](../../docs/audiobook-scanning.md)。
 
-3. 登录运营工作台，选择该书库并提交完整扫描。扫描完成后，有播放权限的读者可在书目详情中点「网页播放」。需要下载时单独授予该书库的下载组权限。
+若想将整个挂载登记给同一座书库，也可用以下命令代替第 2 步，此时目录结构可以是 `library/第一本书/01.mp3`。整座挂载登记后，其下的子目录已在扫描范围内。
+
+```bash
+docker compose run --rm -T admin add-library admin '我的有声书'
+```
 
 ## 换端口或使用域名
 
@@ -76,7 +82,7 @@ AB_APP_TRUST_DIR=/srv/audnext/app-trust
 AB_APP_PORT=8444
 ```
 
-运行 `docker compose up -d` 后，App 使用同一主机名和新端口，提交设备证书与登录令牌。App 端口沿用 `AB_HTTPS_BIND`。通过反向代理对外提供 App 服务时，应将此端口按 TCP 透传。更新吊销列表后运行 `docker compose restart edge`。[设备证书与吊销说明](../stage8/README.md#app-播放入口与下载组)
+运行 `docker compose up -d` 后，App 使用同一主机名和新端口，提交设备证书与登录令牌。App 端口沿用 `AB_HTTPS_BIND`。通过反向代理对外提供 App 服务时，应将此端口按 TCP 透传。更新吊销列表后运行 `docker compose restart edge`。[设备证书与吊销说明](../ops/README.md#app-播放入口与下载组)
 
 ## 日常维护
 
@@ -87,9 +93,12 @@ AB_APP_PORT=8444
 | 停止，再使用原有数据启动 | `docker compose down`，随后 `docker compose up -d` |
 | 从 GitHub 更新 | 完成备份后在原项目目录执行 `git pull --ff-only && bash deploy/docker/pull-image.sh && docker compose up -d` |
 
-请在同一项目目录、使用同一 Compose 项目名管理实例。数据库、扫描入库的音轨与封面、转码产物和安装密钥保存在 Docker 命名卷中。`docker compose down -v` 会删除该项目的命名卷。做停机备份时，保留该项目的命名卷，尤其是 `pg-data`、`media` 和各密钥卷（包括 MFA 和 SMTP），同时保存原始书库、`.env` 与自有证书。[源码部署的停机备份与恢复步骤](backup.md)
-
+请在同一项目目录、使用同一 Compose 项目名管理实例。数据库、扫描入库的音轨与封面、转码产物和安装密钥保存在 Docker 命名卷中。`docker compose down -v` 会删除该项目的命名卷。做停机备份时，保留该项目的命名卷，尤其是 `pg-data`、`media` 和各密钥卷，同时保存原始书库、`.env` 与自有证书。[源码部署的停机备份与恢复步骤](backup.md)
 
 ## 开发时从本地源码构建镜像
 
 如需测试自己的改动，先执行 `docker build -t audnext-local:dev .`，然后在当前项目的 `.env` 中设置 `AUDNEXT_IMAGE=audnext-local:dev`，再运行 `docker compose up -d`。使用自己的镜像仓库时，也可通过 `AUDNEXT_IMAGE` 指定完整标签或镜像摘要。
+
+## 发布正式版
+
+维护者先更新 Rust 和 Web 的包版本及锁文件，等待目标提交的 `Publish Docker images` 成功。再为该提交创建带注释的 `v主版本.次版本.修订号` 标签，把发布说明写入标签注释，单独推送该标签。[发布流程](https://github.com/hicocos/Audnext/actions/workflows/release.yml)会校验版本、两个架构的压缩包和镜像来源，为同一份镜像索引添加版本标签，并将压缩包和 SHA-256 文件附在 GitHub Release 中。

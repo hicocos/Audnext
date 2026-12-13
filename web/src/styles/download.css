@@ -1,0 +1,124 @@
+.track-actions {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  gap: 0.125rem;
+}
+.track-actions > .button-icon {
+  position: absolute;
+  right: 0;
+  top: 50%;
+  translate: 0 -50%;
+}
+.track-actions .download-action[aria-busy="true"] {
+  padding-right: calc(max(44px, 2.75rem) + 0.35rem);
+}
+.glass-button.download-action {
+  position: relative;
+  min-height: max(44px, 2.75rem);
+  width: max(8.7rem, 140px);
+  border-radius: 999px;
+  overflow: hidden;
+  isolation: isolate;
+  color: var(--accent-strong);
+}
+.download-action .download-fill {
+  position: absolute;
+  inset: 0;
+  background: color-mix(in srgb, var(--accent) 21%, transparent);
+  border-radius: inherit;
+  /* Keep the check centered beside the three characters and their gap,
+     even when text is capped at small viewport widths. */
+  --check-x: calc(50% - 1.5em - 0.335rem);
+  clip-path: circle(100% at var(--check-x) 50%);
+  transform-origin: left center;
+  transition: transform 110ms linear;
+  z-index: -1;
+}
+/* Only a locally verified transfer can complete the progress bar. Browser
+   hand-offs get a separate arrow and never claim the bytes reached disk. */
+.download-action[data-phase="success"] {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+}
+.download-action[data-phase="success"]:disabled,
+.download-action[aria-busy="true"] {
+  opacity: 1;
+}
+.download-action[data-verified] .download-fill {
+  background: var(--button-bg);
+  transition:
+    clip-path 250ms var(--ease-out),
+    transform 110ms linear;
+  clip-path: circle(0.82rem at var(--check-x) 50%);
+  @starting-style {
+    clip-path: circle(77% at var(--check-x) 50%);
+  }
+}
+.download-action[data-verified] .download-icon {
+  color: #fff;
+}
+.download-action[data-verified] .download-text {
+  margin-left: 0.22rem;
+}
+.download-action[data-phase="error"] {
+  color: var(--danger);
+}
+.download-action .download-icon {
+  display: inline-grid;
+  place-items: center;
+  width: 17px;
+  height: 17px;
+}
+.download-text {
+  display: inline-block;
+  transition:
+    transform 180ms var(--ease-out),
+    opacity 180ms;
+  @starting-style {
+    transform: translateY(3px);
+    opacity: 0;
+  }
+}
+.download-icon .lucide-check {
+  transition: transform 220ms var(--ease-out);
+  @starting-style {
+    transform: rotate(-35deg) scale(0.75);
+  }
+}
+.download-icon .lucide-check path {
+  stroke-dasharray: 24;
+  stroke-dashoffset: 0;
+  transition: stroke-dashoffset 235ms var(--ease-out);
+  @starting-style {
+    stroke-dashoffset: 24;
+  }
+}
+@media (hover: hover) and (pointer: fine) and (prefers-reduced-motion: no-preference) {
+  .download-icon svg {
+    transition: transform 160ms var(--ease-out);
+  }
+  .download-action:enabled:hover .lucide-download {
+    transform: translateY(2px);
+  }
+  .download-action:enabled:hover .lucide-arrow-up-right {
+    transform: translate(1px, -1px);
+  }
+}
+@media (width < 24rem) {
+  .track-actions .download-action {
+    font-size: min(0.8125rem, 16px);
+    width: 144px;
+    padding-inline: 0.75rem;
+  }
+  .track-actions .download-action[aria-busy="true"] {
+    padding-right: 48px;
+  }
+  .track-actions > .button-icon.glass-button {
+    width: 44px;
+    min-width: 44px;
+    max-height: 100%;
+    min-height: 44px;
+  }
+}

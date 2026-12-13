@@ -8,7 +8,7 @@ use crate::{
     pg::{
         catalog,
         identity::Principal,
-        playback::{BranchMode, BranchProgress, Session, Timeline},
+        playback::{BranchMode, BranchProgress, PositionIndex, Session},
     },
     scan::cover::path_hash,
 };
@@ -69,7 +69,7 @@ impl Event {
     fn history(
         &self,
         raw: &Value,
-        layout: &Timeline,
+        positions: &PositionIndex,
         previous: Position,
         committed: DateTime<Utc>,
     ) -> Result<Option<Value>, Problem> {
@@ -78,7 +78,7 @@ impl Event {
         {
             return Err(Problem::InvalidFields);
         }
-        if !layout.includes(self.position) {
+        if !positions.includes(self.position) {
             return Err(INVALID_POSITION);
         }
         match (&self.action, self.listened_ms, self.interval_start) {
@@ -212,7 +212,7 @@ pub(super) async fn commit(
 ) -> Result<Json<Value>, Problem> {
     let mut trace = super::super::RequestTimings::new(&request, "progress_commit_timings");
     let headers = request.headers().clone();
-    let (batch, raw) = super::super::books::typed_input::<Batch>(request).await?;
+    let (batch, raw) = super::super::input::with_body::<Batch>(request).await?;
     valid_revision(batch.base_revision)?;
     if !(1..=100).contains(&batch.events.len()) {
         return Err(Problem::InvalidFields);
@@ -309,7 +309,8 @@ async fn apply(
     if let Some(error) = archived(conn, principal, batch.batch_id).await? {
         return Err(error);
     }
-    let limit: i32 = sqlx::query_scalar("SELECT sync_batch FROM site_rules")
+    let limit: i32 = sqlx::query_scalar("SELECT sync_batch FROM account_limits($1)")
+        .bind(principal.user_id)
         .fetch_one(&mut *conn)
         .await
         .map_err(pg::Error::from)?;
@@ -373,11 +374,17 @@ async fn apply(
     }
 
     let current_version = store::book(conn, principal.user_id, session.item_id, true).await?;
-    let layout = store::position_layout(conn, session.item_id, session.version_id).await?;
+    let track_ids: Vec<_> = batch
+        .events
+        .iter()
+        .map(|event| event.position.track_id)
+        .collect();
+    let positions =
+        PositionIndex::load(conn, session.item_id, session.version_id, &track_ids).await?;
     let mut previous = cursor.last_position.0;
     let mut history = Vec::with_capacity(ids.len());
     for (event, raw) in batch.events.iter().zip(raw_events) {
-        history.push(event.history(raw, &layout, previous, committed)?);
+        history.push(event.history(raw, &positions, previous, committed)?);
         previous = event.position;
     }
 
@@ -386,9 +393,14 @@ async fn apply(
     let mapped = if cursor.branch_mode == BranchMode::Progress {
         let mapped = match current_version {
             Some(id) if id == session.version_id => Some(previous),
-            Some(id) => store::position_layout(conn, session.item_id, id)
-                .await?
-                .map(&layout, previous),
+            Some(id) => {
+                // Mapping must see repeated audio in both complete editions.
+                let source =
+                    store::position_layout(conn, session.item_id, session.version_id).await?;
+                store::position_layout(conn, session.item_id, id)
+                    .await?
+                    .map(&source, previous)
+            }
             None => None,
         };
         if server.revision != batch.base_revision {

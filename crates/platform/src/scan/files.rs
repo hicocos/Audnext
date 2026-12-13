@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::VecDeque,
     ffi::{CStr, CString, OsStr},
     fs::{self, File, Metadata},
     io::{self, Read},
@@ -19,6 +19,47 @@ const NO_XDEV: u64 = 0x01;
 const NO_SYMLINKS: u64 = 0x04;
 const BENEATH: u64 = 0x08;
 pub const MARKER: &str = ".audiobook-root";
+
+pub(super) fn hidden(name: &OsStr) -> bool {
+    name.as_bytes().starts_with(b".") || name.as_bytes().windows(6).any(|s| s == b"@eaDir")
+}
+
+/// Only a regular local marker counts. Do not follow a link or open a FIFO.
+pub(super) fn ignored(handle: &File) -> io::Result<bool> {
+    let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: the directory handle and C string outlive the call, and stat
+    // is writable. Read the result only when fstatat reports success.
+    let result = unsafe {
+        libc::fstatat(
+            handle.as_raw_fd(),
+            c".ignore".as_ptr(),
+            stat.as_mut_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if result == 0 {
+        return Ok(unsafe { stat.assume_init() }.st_mode & libc::S_IFMT == libc::S_IFREG);
+    }
+    let error = io::Error::last_os_error();
+    if error.kind() == io::ErrorKind::NotFound {
+        Ok(false)
+    } else {
+        Err(error)
+    }
+}
+
+pub(super) fn excluded(root: &File, path: &Path) -> bool {
+    path.iter().any(hidden)
+        || path
+            .ancestors()
+            .skip(1)
+            .take_while(|p| !p.as_os_str().is_empty())
+            .any(|dir| {
+                relative(root, dir, true)
+                    .and_then(|f| ignored(&f))
+                    .unwrap_or(false)
+            })
+}
 
 #[repr(C)]
 struct OpenHow {
@@ -153,6 +194,7 @@ pub struct Root {
     pub device: String,
     pub inode: String,
     pub marker: Uuid,
+    pub marker_root: Option<String>,
     pub trust_local_moves: bool,
     pub generation: i64,
 }
@@ -164,37 +206,67 @@ pub fn root_marker(root: &File) -> Result<Uuid> {
 
 impl Root {
     pub fn open(&self) -> Result<File> {
-        let root = absolute(Path::new(&self.absolute_path))?;
+        let path = Path::new(&self.absolute_path);
+        let marker_path = self.marker_root.as_deref().map_or(path, Path::new);
+        let anchor = absolute(marker_path)?;
+        ensure!(
+            root_marker(&anchor)? == self.marker,
+            "scan marker does not match"
+        );
+        let root = if self.marker_root.is_some() {
+            relative(&anchor, path.strip_prefix(marker_path)?, true)?
+        } else {
+            anchor
+        };
         let meta = root.metadata()?;
         ensure!(
-            meta.dev().to_string() == self.device
-                && meta.ino().to_string() == self.inode
-                && root_marker(&root)? == self.marker,
+            meta.dev().to_string() == self.device && meta.ino().to_string() == self.inode,
             "scan root identity does not match"
         );
         Ok(root)
     }
 }
 
+/// One book with the complete directory membership observed at enumeration.
+/// Both the checkpointed traversal and a targeted retry use this same view.
 pub struct Inventory {
-    pub root: File,
-    pub paths: BTreeMap<String, Vec<String>>,
-    directories: BTreeMap<PathBuf, Stamp>,
-    pub files: usize,
+    pub group: String,
+    pub paths: Vec<String>,
+    pub directories: Vec<(String, String)>,
+    pub total: i64,
+}
+
+fn disc_name(path: &Path) -> bool {
+    path.file_name()
+        .and_then(OsStr::to_str)
+        .and_then(super::recognition::disc_folder)
+        .is_some()
 }
 
 impl Inventory {
-    pub fn group_current(&self, pin: &File, group: &str, paths: &[String]) -> bool {
-        let path = Path::new(group);
-        let directory = if paths.len() == 1 && paths[0] == group {
-            path.parent()
-                .expect("top-level audio has a relative parent")
-        } else {
-            path
-        };
+    pub fn current(&self, pin: &File) -> bool {
         self.directories
-            .get(directory)
-            .is_some_and(|stamp| path_matches(pin, directory, true, Some(stamp)))
+            .iter()
+            .all(|(dir, stamp)| directory_matches(pin, dir, stamp))
+    }
+
+    pub fn single(&self) -> bool {
+        self.paths.len() == 1 && self.paths[0] == self.group
+    }
+
+    pub fn book_boundary(&self) -> bool {
+        if self.single() {
+            return true;
+        }
+        let group = Path::new(&self.group);
+        if group.components().count() > 1 && disc_name(group) {
+            return false;
+        }
+        self.paths.iter().any(|path| {
+            Path::new(path)
+                .parent()
+                .is_some_and(|dir| dir == group || dir.parent() == Some(group) && disc_name(dir))
+        })
     }
 
     pub fn target(
@@ -211,79 +283,67 @@ impl Inventory {
                     .all(|part| matches!(part, std::path::Component::Normal(_))),
             "invalid target group"
         );
-        let mut inventory = Self::new(root);
-        match inventory.read_directory(path) {
-            Ok(entries) => {
-                for (index, entry) in entries.enumerate() {
-                    ensure!(!*stop.borrow(), "enumeration cancelled");
-                    ensure!(index < cap, "target enumeration budget exceeded");
-                    let entry = entry?;
-                    if entry.file_type()?.is_file() {
-                        inventory.add_track(path.join(entry.file_name()), Some(path))?;
+        let mut inventory = Self {
+            group: group.to_owned(),
+            paths: Vec::new(),
+            directories: Vec::new(),
+            total: 0,
+        };
+        if excluded(&root, path) {
+            return Ok(inventory);
+        }
+        let mut remaining = cap;
+        let mut pending = VecDeque::from([path.to_owned()]);
+        while let Some(dir) = pending.pop_front() {
+            ensure!(!*stop.borrow(), "enumeration cancelled");
+            ensure!(
+                dir.components().count() <= 48,
+                "target directory depth exceeded"
+            );
+            let mut reader = match DirectoryReader::open(&root, &dir) {
+                Ok(reader) => reader,
+                Err(e) if dir == path && e.kind() == io::ErrorKind::NotFound => {
+                    return Ok(inventory);
+                }
+                Err(e)
+                    if dir == path
+                        && e.kind() == io::ErrorKind::NotADirectory
+                        && path.components().count() == 1
+                        && audio(path) =>
+                {
+                    relative(&root, path, false)?;
+                    inventory
+                        .directories
+                        .push((String::new(), Stamp::from(root.metadata()?).key()));
+                    inventory.paths.push(group.to_owned());
+                    break;
+                }
+                Err(error) => return Err(error.into()),
+            };
+            let name = dir.to_str().context("non-UTF-8 target directory")?;
+            inventory
+                .directories
+                .push((name.to_owned(), reader.stamp.clone()));
+            loop {
+                let (entries, done) = reader.page(remaining.clamp(1, 512), stop)?;
+                remaining = remaining
+                    .checked_sub(entries.len())
+                    .context("target enumeration budget exceeded")?;
+                for entry in entries {
+                    match entry {
+                        Entry::Directory(child) => pending.push_back(dir.join(child)),
+                        Entry::Track(leaf) => inventory.paths.push(format!("{name}/{leaf}")),
+                        Entry::Other => {}
                     }
                 }
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error)
-                if error.kind() == io::ErrorKind::NotADirectory
-                    && path.components().count() == 1
-                    && audio(path) =>
-            {
-                if let Err(error) = relative(&inventory.root, path, false) {
-                    if error.kind() == io::ErrorKind::NotFound {
-                        return Ok(inventory);
-                    }
-                    return Err(error.into());
+                if done {
+                    break;
                 }
-                let parent = Path::new("");
-                inventory
-                    .directories
-                    .insert(parent.to_owned(), Stamp::from(inventory.root.metadata()?));
-                inventory.add_track(path.to_owned(), None)?;
             }
-            Err(error) => return Err(error.into()),
         }
-        Ok(inventory.sorted())
-    }
-
-    fn new(root: File) -> Self {
-        Self {
-            root,
-            paths: BTreeMap::new(),
-            directories: BTreeMap::new(),
-            files: 0,
-        }
-    }
-
-    fn read_directory(&mut self, dir: &Path) -> io::Result<fs::ReadDir> {
-        let handle = relative(&self.root, dir, true)?;
-        self.directories
-            .insert(dir.to_owned(), Stamp::from(handle.metadata()?));
-        fs::read_dir(format!("/proc/self/fd/{}", handle.as_raw_fd()))
-    }
-
-    fn add_track(&mut self, path: PathBuf, album: Option<&Path>) -> Result<()> {
-        if audio(&path) {
-            let key = album
-                .unwrap_or(&path)
-                .to_str()
-                .context("non-UTF-8 group")?
-                .to_owned();
-            let track = path
-                .into_os_string()
-                .into_string()
-                .map_err(|_| anyhow::anyhow!("non-UTF-8 track"))?;
-            self.paths.entry(key).or_default().push(track);
-            self.files += 1;
-        }
-        Ok(())
-    }
-
-    fn sorted(mut self) -> Self {
-        for tracks in self.paths.values_mut() {
-            sort_tracks(tracks);
-        }
-        self
+        sort_tracks(&mut inventory.paths);
+        inventory.total = inventory.paths.len() as i64;
+        Ok(inventory)
     }
 }
 
@@ -297,6 +357,7 @@ pub struct DirectoryReader {
     pub stamp: String,
     pub cookie: i64,
     pub restartable: bool,
+    ignored: bool,
 }
 
 pub enum Entry {
@@ -315,7 +376,9 @@ impl DirectoryReader {
             libc::fstatfs(handle.as_raw_fd(), filesystem.as_mut_ptr()) == 0
                 && filesystem.assume_init().f_type == libc::EXT4_SUPER_MAGIC
         };
+        let ignored = !path.as_os_str().is_empty() && ignored(&handle)?;
         Ok(Self {
+            ignored,
             handle,
             buffer: Box::new([0; 32 * 1024]),
             offset: 0,
@@ -346,6 +409,9 @@ impl DirectoryReader {
         stop: &tokio::sync::watch::Receiver<bool>,
     ) -> Result<(Vec<Entry>, bool)> {
         let mut entries = Vec::new();
+        if self.ignored {
+            return Ok((entries, true));
+        }
         while entries.len() < limit {
             ensure!(!*stop.borrow(), "enumeration cancelled");
             match self.next()? {
@@ -394,6 +460,9 @@ impl DirectoryReader {
             let name = CStr::from_bytes_until_nul(&record[19..size])?;
             if matches!(name.to_bytes(), b"." | b"..") {
                 continue;
+            }
+            if hidden(OsStr::from_bytes(name.to_bytes())) {
+                return Ok(Some(Entry::Other));
             }
             let text = name.to_str().context("non-UTF-8 path")?;
             let ty = match record[18] {
@@ -447,11 +516,33 @@ pub fn sort_tracks(tracks: &mut Vec<String>) {
     tracks.extend(keys.into_iter().map(|(_, path)| path));
 }
 
-fn audio(path: &Path) -> bool {
+pub(crate) fn audio(path: &Path) -> bool {
+    if path.file_name().is_some_and(hidden) {
+        return false;
+    }
     path.extension().and_then(OsStr::to_str).is_some_and(|ext| {
         matches!(
             ext.to_ascii_lowercase().as_str(),
-            "mp3" | "m4a" | "m4b" | "mp4" | "aac" | "flac" | "wav" | "ogg" | "opus" | "mka" | "wma"
+            "mp3"
+                | "m4a"
+                | "m4b"
+                | "mp4"
+                | "aac"
+                | "flac"
+                | "wav"
+                | "ogg"
+                | "opus"
+                | "mka"
+                | "wma"
+                | "oga"
+                | "aiff"
+                | "aif"
+                | "webm"
+                | "webma"
+                | "awb"
+                | "caf"
+                | "mpg"
+                | "mpeg"
         )
     })
 }
@@ -552,6 +643,9 @@ pub fn watch_paths(root: &File, slots: usize, entries: &mut usize) -> Vec<PathBu
         if paths.len() >= slots {
             break;
         }
+        if !path.as_os_str().is_empty() && ignored(&handle).unwrap_or(true) {
+            continue;
+        }
         let Ok(children) = fs::read_dir(format!("/proc/self/fd/{}", handle.as_raw_fd())) else {
             continue;
         };
@@ -561,6 +655,7 @@ pub fn watch_paths(root: &File, slots: usize, entries: &mut usize) -> Vec<PathBu
             }
             *entries -= 1;
             if let Ok(entry) = entry
+                && !hidden(&entry.file_name())
                 && entry.file_type().is_ok_and(|kind| kind.is_dir())
             {
                 pending.push_back(path.join(entry.file_name()));

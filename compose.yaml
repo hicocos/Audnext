@@ -76,7 +76,7 @@ services:
     volumes:
       - pg-data:/var/lib/postgresql/data
       - postgres-secrets:/run/audiobook-secrets:ro
-      - ./deploy/stage8/postgresql.conf:/etc/audiobook-postgresql.conf:ro
+      - ./deploy/postgresql.conf:/etc/audiobook-postgresql.conf:ro
 
   migrate:
     <<: *app
@@ -114,8 +114,9 @@ services:
     environment:
       <<: *origin
       AB_API_LISTEN: 127.0.0.1:8081
+      AB_SCAN_BASE_DIR: /srv/audiobook/library
       AB_API_DATABASE_URL_FILE: /run/audiobook-secrets/api/dsn
-      AB_MFA_KEY_FILE: /run/audiobook-secrets/api/mfa-key
+      AB_INVITE_KEY_FILE: /run/audiobook-secrets/api/invite-key
       AB_SMTP_KEY_FILE: /run/audiobook-secrets/smtp/key
       AB_NGINX_DOWNLOAD_LOG: /run/audiobook-edge/download-completions.log
       AB_MEDIA_DIR: /srv/audiobook/media
@@ -136,6 +137,7 @@ services:
       - api-secrets:/run/audiobook-secrets/api:ro
       - smtp-secrets:/run/audiobook-secrets/smtp:ro
       - media:/srv/audiobook/media:ro
+      - *library
       - edge-logs:/run/audiobook-edge:ro
 
   worker:
@@ -146,6 +148,9 @@ services:
     environment:
       <<: *origin
       AB_WORKER_LISTEN: 127.0.0.1:8082
+      AB_SCAN_MAX_ENTRIES: ${AB_SCAN_MAX_ENTRIES:-40000}
+      AB_SCAN_MAX_TRACKS: ${AB_SCAN_MAX_TRACKS:-4096}
+      AB_SCAN_MAX_CHAPTERS: ${AB_SCAN_MAX_CHAPTERS:-4096}
       AB_WORKER_DATABASE_URL_FILE: /run/audiobook-secrets/worker/dsn
       AB_SMTP_KEY_FILE: /run/audiobook-secrets/smtp/key
       AB_MEDIA_DIR: /srv/audiobook/media

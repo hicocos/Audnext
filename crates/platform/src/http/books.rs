@@ -3,7 +3,7 @@ use std::collections::BTreeSet;
 use axum::{
     Json, Router,
     extract::{
-        Extension, FromRequest, Path, Query, Request, State,
+        Extension, Path, Query, Request, State,
         rejection::{PathRejection, QueryRejection},
     },
     http::{HeaderMap, StatusCode, header},
@@ -17,7 +17,7 @@ use uuid::Uuid;
 
 use super::{
     Problem, RequestId,
-    auth::{Api, check_encoding, json_problem, single_header, uuid},
+    auth::{Api, single_header, uuid},
     catalog::{Page, PageQuery, default_limit, page, page_query},
 };
 use crate::{
@@ -34,15 +34,14 @@ use crate::{
 mod collections;
 mod discovery;
 mod home;
-
-#[derive(Clone)]
-pub(super) struct BodyBudget(pub(super) usize);
+mod job_history;
 
 pub(super) fn routes(max_queue: u32) -> Router<Api> {
     Router::new()
         .route("/api/v1/items", get(items))
         .route("/api/v1/discovery", get(discovery))
         .merge(discovery::routes())
+        .merge(job_history::routes())
         .merge(collections::routes())
         .route("/api/v1/me/library-home", get(home::get_home))
         .route("/api/v1/items/{item_id}", get(item))
@@ -92,6 +91,54 @@ struct ItemQuery {
     availability: Option<Availability>,
     #[serde(skip_serializing_if = "Option::is_none")]
     sort: Option<discovery::Sort>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cards: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    listening: Option<Listening>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    has_audio: Option<bool>,
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Listening {
+    InProgress,
+    Completed,
+    CompletedHistory,
+    NotStarted,
+}
+
+impl ItemQuery {
+    // Both the literal-title query and ranked discovery use these table aliases.
+    // Keep filters before pagination so anchors, page sizes and counts agree.
+    fn card_filters(&self) -> String {
+        let mut sql = String::new();
+        if let Some(recorded) = self.has_audio {
+            sql.push_str(if recorded { " AND " } else { " AND NOT " });
+            sql.push_str("EXISTS (SELECT FROM media_tracks t WHERE t.version_id=i.version_id)");
+        }
+        if let Some(listening) = self.listening {
+            let finished = "EXISTS (SELECT FROM user_completion c
+                WHERE c.user_id=$1 AND c.item_id=i.item_id AND c.completed)";
+            let started = "EXISTS (SELECT FROM user_progress p
+                WHERE p.user_id=$1 AND p.item_id=i.item_id AND p.position IS NOT NULL)";
+            match listening {
+                Listening::CompletedHistory => sql.push_str(
+                    " AND EXISTS (SELECT FROM user_completion c WHERE c.user_id=$1 AND c.item_id=i.item_id
+                       AND c.completed AND c.hidden_revision IS DISTINCT FROM c.revision)"
+                ),
+                Listening::Completed => sql.push_str(&format!(" AND {finished}")),
+                Listening::NotStarted => {
+                    sql.push_str(&format!(" AND NOT {finished} AND NOT {started}"))
+                }
+                Listening::InProgress => sql.push_str(&format!(
+                    " AND NOT {finished} AND {started} AND coalesce(g.can_play,g.can_read)
+                      AND health.reason='available'"
+                )),
+            }
+        }
+        sql
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -177,84 +224,57 @@ async fn items(
         }
         *q = catalog::normalized(q);
     }
-    if query.sort.is_some() {
-        return discovery::items(api, headers, query).await;
-    }
-    let library = optional_id(query.library_id.as_deref())?;
-    let author = optional_id(query.author_id.as_deref())?;
-    let narrator = optional_id(query.narrator_id.as_deref())?;
-    let series = optional_id(query.series_id.as_deref())?;
-    let (mut conn, principal, _) = api.authenticate(&headers, false, false).await?;
-    if let Some(library) = library {
-        catalog::authorized_library(&mut conn, principal.user_id, library, false).await?;
-    }
-    let prefix = cursor_scope("i1", principal.user_id, &query);
-    let after = query
-        .cursor
-        .as_deref()
-        .map(|cursor| book_cursor(&prefix, cursor))
-        .transpose()?;
-    let after_id = after.as_ref().map(|(id, _)| *id);
-    let after_key = after.as_ref().map(|(_, key)| key.as_str());
-    // The regular branch starts from the requested library/title index. Cursor anchors must still be visible
-    // under identical filters. Normalize input once and treat punctuation as literal substring characters.
-    let filters = "
-        JOIN library_grants g ON g.library_id=s.library_id AND g.user_id=$1 AND g.can_read
-        JOIN catalog_items i USING(item_id)
-        WHERE NOT i.hidden AND ($2::uuid IS NULL OR s.library_id=$2)
-          AND ($3::text IS NULL OR EXISTS (SELECT 1 FROM unnest(i.search_fields) f WHERE strpos(f,$3)>0))
-          AND ($4::text IS NULL OR s.availability=$4)
-          AND NOT EXISTS (SELECT 1 FROM unnest($5::uuid[],ARRAY['authors','narrators','series']) wanted(id,kind)
-              WHERE wanted.id IS NOT NULL AND NOT EXISTS (
-                 SELECT 1 FROM item_entities a JOIN named_entities e USING(entity_id)
-                 WHERE a.item_id=s.item_id AND e.entity_id=wanted.id AND e.kind=wanted.kind))";
-    let query_sql = format!(
-        "WITH summary AS ({ITEM_VIEW}), filtered AS NOT MATERIALIZED (SELECT s.* FROM summary s {filters})
-         SELECT f.* FROM filtered f
-         WHERE $6::uuid IS NULL OR (f.title_key COLLATE \"C\",f.item_id)>($7::text COLLATE \"C\",$6)
-         ORDER BY f.title_key COLLATE \"C\",f.item_id LIMIT $8",
-    );
-    let bind_filters = |stmt| {
-        sqlx::query_as::<_, ItemSummary>(stmt)
-            .bind(principal.user_id)
-            .bind(library)
-            .bind(query.q.as_deref())
-            .bind(query.availability.as_ref().map(Availability::as_str))
-            .bind([author, narrator, series])
-    };
-    let mut tx = conn.begin().await.map_err(pg::Error::from)?;
-    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
-        .execute(&mut *tx)
+    discovery::items(api, headers, query).await
+}
+
+/// Fetch metadata only for the already authorized, bounded page, in the same
+/// repeatable-read snapshot. Never expose a position from a different edition.
+async fn item_page(
+    conn: &mut PgConnection,
+    user: Uuid,
+    cards: Option<bool>,
+    series: Option<Uuid>,
+    page: Page<ItemSummary>,
+) -> Result<Page<Value>, Problem> {
+    let mut items: Vec<Value> = page.items.iter().map(ItemSummary::value).collect();
+    if cards == Some(true) && !items.is_empty() {
+        let ids: Vec<_> = page.items.iter().map(|s| s.item_id).collect();
+        let labels: Vec<Value> = sqlx::query_scalar(
+            "SELECT jsonb_build_object(
+                'authors', ARRAY(SELECT e.name FROM item_entities a JOIN named_entities e USING(entity_id)
+                    WHERE a.item_id=i.item_id AND e.kind='authors' ORDER BY e.name,e.entity_id LIMIT 3),
+                'narrators', ARRAY(SELECT e.name FROM item_entities a JOIN named_entities e USING(entity_id)
+                    WHERE a.item_id=i.item_id AND e.kind='narrators' ORDER BY e.name,e.entity_id LIMIT 3),
+                'series_volume', v.volume,
+                'has_audio', EXISTS (SELECT FROM media_tracks t WHERE t.version_id=i.version_id),
+                'favorite', f.item_id IS NOT NULL,
+                'completed', coalesce(c.completed,false),
+                'completion_revision', coalesce(c.revision,0),
+                'progress_ms', CASE WHEN p.position->>'media_version_id'=i.version_id::text
+                                    THEN p.position->'book_ms' END
+             )
+             FROM unnest($2::uuid[]) WITH ORDINALITY AS page(item_id,ord)
+             JOIN catalog_items i USING(item_id)
+             LEFT JOIN item_entities v ON v.item_id=i.item_id AND v.entity_id=$3
+             LEFT JOIN user_shelf f ON f.item_id=i.item_id AND f.user_id=$1
+             LEFT JOIN user_completion c ON c.item_id=i.item_id AND c.user_id=$1
+             LEFT JOIN user_progress p ON p.item_id=i.item_id AND p.user_id=$1
+             ORDER BY page.ord",
+        )
+        .bind(user)
+        .bind(ids)
+        .bind(series)
+        .fetch_all(conn)
         .await
         .map_err(pg::Error::from)?;
-    let anchor = format!(
-        "WITH summary AS ({ITEM_VIEW}) SELECT s.* FROM summary s {filters} AND s.item_id=$6"
-    );
-    if let Some(id) = after_id
-        && bind_filters(&anchor)
-            .bind(id)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(pg::Error::from)?
-            .is_none()
-    {
-        return Err(Problem::Invalid);
+        for (item, label) in items.iter_mut().zip(labels) {
+            item["card"] = label;
+        }
     }
-    let rows = bind_filters(&query_sql)
-        .bind(after_id)
-        .bind(after_key)
-        .bind((query.limit + 1) as i64)
-        .fetch_all(&mut *tx)
-        .await
-        .map_err(pg::Error::from)?;
-    tx.commit().await.map_err(pg::Error::from)?;
-    let result = page(rows, query.limit, |s| {
-        format!("{prefix}{}.{}", s.item_id, s.title)
-    });
-    Ok(Json(Page {
-        items: result.items.iter().map(ItemSummary::value).collect(),
-        next_cursor: result.next_cursor,
-    }))
+    Ok(Page {
+        items,
+        next_cursor: page.next_cursor,
+    })
 }
 
 fn optional_id(raw: Option<&str>) -> Result<Option<Uuid>, Problem> {
@@ -327,36 +347,10 @@ pub(super) fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
 pub(super) async fn input<T: serde::de::DeserializeOwned>(
     request: Request,
 ) -> Result<(T, Vec<u8>), Problem> {
-    let (typed, body) = typed_input(request).await?;
-    Ok((typed, catalog::digest(&json!({"body":body,"query":{}}))))
-}
-
-pub(super) async fn typed_input<T: serde::de::DeserializeOwned>(
-    request: Request,
-) -> Result<(T, Value), Problem> {
-    check_encoding(request.headers())?;
-    // Parse the contract type first so Serde rejects duplicate known fields at every object level.
-    let (parts, body) = request.into_parts();
-    let limit = parts
-        .extensions
-        .get::<BodyBudget>()
-        .map_or(262_144, |budget| budget.0);
-    let bytes = axum::body::to_bytes(body, limit).await.map_err(|error| {
-        if std::error::Error::source(&error)
-            .is_some_and(|e| e.is::<http_body_util::LengthLimitError>())
-        {
-            Problem::TooLarge
-        } else {
-            Problem::Invalid
-        }
-    })?;
-    let Json(fields) =
-        Json::<T>::from_request(Request::from_parts(parts, bytes.clone().into()), &())
-            .await
-            .map_err(json_problem)?;
-    // All supported commands contain only integer safe revisions and ASCII property names.
-    let body: Value = serde_json::from_slice(&bytes).map_err(|_| Problem::Invalid)?;
-    Ok((fields, body))
+    let (typed, body) = super::input::with_body(request).await?;
+    let mut command = json!({"query": {}});
+    command["body"] = body;
+    Ok((typed, catalog::digest(&command)))
 }
 
 pub(super) struct Receipt<'a> {
@@ -462,7 +456,7 @@ impl<'a> Receipt<'a> {
     pub(super) async fn save(
         &self,
         conn: &mut PgConnection,
-        response: &Value,
+        response: &(impl Serialize + Sync),
     ) -> Result<(), pg::Error> {
         sqlx::query(
             "INSERT INTO catalog_receipts(user_id,device_id,operation,target,key,request_sha256,response) VALUES($1,$2,$3,$4,$5,$6,$7)",
@@ -646,7 +640,7 @@ async fn metadata(
         sqlx::query("UPDATE catalog_items SET revision=revision+1,title=$2,title_key=$3,search_fields=$4,overrides=$5 WHERE item_id=$1")
             .bind(id).bind(projection.title).bind(projection.key).bind(projection.search).bind(SqlJson(merged.fields))
             .execute(&mut *tx).await.map_err(pg::Error::from)?;
-        catalog::set_entities(&mut tx, id, &projection.entities).await?;
+        catalog::set_entities(&mut tx, id, &projection.entities, &projection.volumes).await?;
     }
     let mut relations_changed = false;
     if let Some(work) = work {
@@ -670,29 +664,33 @@ async fn metadata(
                 .rows_affected()
                 != 0;
     }
-    for (entity, volume) in volumes {
-        let previous: Option<Option<i32>> = sqlx::query_scalar(
-            "SELECT a.volume FROM item_entities a JOIN named_entities e USING(entity_id)
-             WHERE a.item_id=$1 AND e.entity_id=$2 AND e.kind='series'",
+    if !volumes.is_empty() {
+        let (series, values): (Vec<_>, Vec<_>) = volumes.into_iter().unzip();
+        let (matched, changed): (i64, bool) = sqlx::query_as(
+            "WITH requested AS MATERIALIZED (
+                 SELECT a.entity_id,v.volume
+                 FROM unnest($2::uuid[],$3::int[]) AS v(entity_id,volume)
+                 JOIN item_entities a USING(entity_id)
+                 JOIN named_entities e USING(entity_id)
+                 WHERE a.item_id=$1 AND e.kind='series'
+             ), updated AS (
+                 UPDATE item_entities a SET volume=r.volume, volume_manual=true
+                 FROM requested r WHERE a.item_id=$1 AND a.entity_id=r.entity_id
+                     AND (NOT a.volume_manual OR a.volume IS DISTINCT FROM r.volume)
+                 RETURNING a.entity_id
+             )
+             SELECT count(*),EXISTS(SELECT FROM updated) FROM requested",
         )
         .bind(id)
-        .bind(entity)
-        .fetch_optional(&mut *tx)
+        .bind(&series)
+        .bind(values)
+        .fetch_one(&mut *tx)
         .await
         .map_err(pg::Error::from)?;
-        let Some(previous) = previous else {
+        if matched != series.len() as i64 {
             return Err(Problem::InvalidFields);
-        };
-        if previous != volume {
-            sqlx::query("UPDATE item_entities SET volume=$3 WHERE item_id=$1 AND entity_id=$2")
-                .bind(id)
-                .bind(entity)
-                .bind(volume)
-                .execute(&mut *tx)
-                .await
-                .map_err(pg::Error::from)?;
-            relations_changed = true;
         }
+        relations_changed |= changed;
     }
     if relations_changed && !fields_changed {
         sqlx::query("UPDATE catalog_items SET revision=revision+1 WHERE item_id=$1")
@@ -728,10 +726,32 @@ async fn item_library(conn: &mut PgConnection, id: Uuid) -> Result<Uuid, pg::Err
         .ok_or(pg::Error::Missing)
 }
 
+// A compact, optional view used by the queue and recent list. Playback
+// always re-checks permissions and the latest version on the detail endpoint.
+const LIST_PREVIEW: &str = "
+    jsonb_build_object(
+        'cover_url',CASE WHEN s.cover_id IS NOT NULL AND s.media_version_id IS NOT NULL
+            THEN format('/api/v1/media/%s/covers/%s',s.media_version_id,s.cover_id) END,
+        'duration_ms',s.duration_ms,
+        'has_audio',EXISTS (SELECT FROM media_tracks t WHERE t.version_id=s.media_version_id),
+        'playable',coalesce(s.availability='available' AND coalesce(g.can_play,g.can_read)
+            AND EXISTS (SELECT FROM media_tracks t WHERE t.version_id=s.media_version_id),false))";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ShelfQuery {
+    #[serde(default = "default_limit")]
+    limit: usize,
+    cursor: Option<String>,
+    cards: Option<bool>,
+    #[serde(default)]
+    recent: bool,
+}
+
 async fn shelf(
     State(api): State<Api>,
     headers: HeaderMap,
-    query: Result<Query<PageQuery>, QueryRejection>,
+    query: Result<Query<ShelfQuery>, QueryRejection>,
 ) -> Result<Json<Page<Value>>, Problem> {
     #[derive(sqlx::FromRow)]
     struct ShelfEntry {
@@ -740,38 +760,62 @@ async fn shelf(
         added_at: DateTime<Utc>,
     }
 
-    let PageQuery { limit, cursor } = page_query(query)?;
+    let Query(ShelfQuery {
+        limit,
+        cursor,
+        cards,
+        recent,
+    }) = query.map_err(|_| Problem::Invalid)?;
+    super::catalog::check_page(limit, cursor.as_deref())?;
     let (mut conn, principal, _) = api.authenticate(&headers, false, false).await?;
-    let prefix = cursor_scope("s2", principal.user_id, ());
+    let (scope, cmp, direction) = if recent {
+        ("s3", "<", "DESC")
+    } else {
+        ("s2", ">", "ASC")
+    };
+    let prefix = cursor_scope(scope, principal.user_id, ());
     let after = time_cursor(&prefix, cursor.as_deref())?;
     let statement = format!(
-        "WITH summary AS ({ITEM_VIEW}), visible AS NOT MATERIALIZED
-            (SELECT s.*, a.added_at FROM summary s JOIN user_shelf a USING(item_id) JOIN catalog_items i USING(item_id)
-             JOIN library_grants g ON g.library_id=s.library_id AND g.user_id=a.user_id AND g.can_read WHERE a.user_id=$1 AND NOT i.hidden)
+        "WITH summary AS ({ITEM_VIEW} AND NOT i.hidden), visible AS NOT MATERIALIZED
+            (SELECT s.*, a.added_at FROM summary s JOIN user_shelf a USING(item_id)
+             JOIN library_grants g ON g.library_id=s.library_id AND g.user_id=a.user_id AND g.can_read WHERE a.user_id=$1)
          SELECT f.*
-           FROM visible f WHERE $2::uuid IS NULL OR (f.added_at,f.item_id)>($3::timestamptz,$2)
-           ORDER BY f.added_at,f.item_id LIMIT $4",
+           FROM visible f WHERE $2::uuid IS NULL OR (f.added_at,f.item_id){cmp}($3::timestamptz,$2)
+           ORDER BY f.added_at {direction},f.item_id {direction} LIMIT $4",
     );
+    let mut tx = catalog::read_snapshot(&mut conn).await?;
     let rows: Vec<ShelfEntry> = sqlx::query_as(&statement)
         .bind(principal.user_id)
         .bind(after.map(|(id, _)| id))
         .bind(after.map(|(_, time)| time))
         .bind((limit + 1) as i64)
-        .fetch_all(&mut *conn)
+        .fetch_all(&mut *tx)
         .await
         .map_err(pg::Error::from)?;
     let result = page(rows, limit, |entry| {
         encode_time_cursor(&prefix, entry.item.item_id, entry.added_at)
     });
-    let items = result
+    let (summaries, dates): (Vec<_>, Vec<_>) = result
         .items
         .into_iter()
-        .map(|entry| json!({"item":entry.item.value(),"added_at":entry.added_at}))
-        .collect();
-    Ok(Json(Page {
-        items,
-        next_cursor: result.next_cursor,
-    }))
+        .map(|entry| (entry.item, entry.added_at))
+        .unzip();
+    let mut response = item_page(
+        &mut tx,
+        principal.user_id,
+        cards,
+        None,
+        Page {
+            items: summaries,
+            next_cursor: result.next_cursor,
+        },
+    )
+    .await?;
+    tx.commit().await.map_err(pg::Error::from)?;
+    for (item, added) in response.items.iter_mut().zip(dates) {
+        *item = json!({"item": item.take(), "added_at": added});
+    }
+    Ok(Json(response))
 }
 
 async fn add_shelf(
@@ -793,7 +837,10 @@ async fn add_shelf(
     .fetch_one(&mut *tx)
     .await
     .map_err(pg::Error::from)?;
-    let statement = format!("SELECT * FROM ({ITEM_VIEW}) summary WHERE summary.item_id=$1");
+    let statement = format!(
+        "SELECT * FROM ({}) summary WHERE summary.item_id=$1",
+        catalog::PAGE_VIEW
+    );
     let item: ItemSummary = sqlx::query_as(&statement)
         .bind(id)
         .fetch_one(&mut *tx)
@@ -824,6 +871,7 @@ async fn remove_shelf(
 enum Submit {
     Scan {
         library_id: String,
+        root_id: Option<Uuid>,
         mode: ScanMode,
         #[serde(default = "default_scan_priority")]
         priority: i16,
@@ -894,19 +942,27 @@ async fn submit_job(
     }
     let settings = api.runtime.derived();
     let job = match command {
-        Submit::Scan { mode, priority, .. } => {
+        Submit::Scan {
+            mode,
+            priority,
+            root_id,
+            ..
+        } => {
             let mode = match mode {
                 ScanMode::Full => "full",
                 ScanMode::Incremental => "incremental",
             };
             jobs::enqueue(
                 &mut tx,
-                library.expect("scan library"),
-                mode,
-                None,
-                priority,
-                max_queue,
-                None,
+                jobs::ScanSubmission {
+                    actor: principal.user_id,
+                    library: library.expect("scan library"),
+                    mode,
+                    retry_of: None,
+                    priority,
+                    max_queue,
+                    target: jobs::ScanTarget::Library(root_id),
+                },
             )
             .await?
         }
@@ -929,14 +985,14 @@ async fn submit_job(
                 _ => return Err(Problem::InvalidFields),
             };
             let spec = derived::Spec::new(&mut tx, settings, item_id, &timeline, output).await?;
-            derived::enqueue(&mut tx, settings, spec, "prebuild", None).await?
+            derived::enqueue(&mut tx, settings, principal.user_id, spec, "prebuild", None).await?
         }
         Submit::Cleanup { scope } => {
             let scope = match scope {
                 CleanupScope::DerivedCache => "derived_cache",
                 CleanupScope::OrphanAttempts => "orphan_attempts",
             };
-            derived::cleanup(&mut tx, settings, scope, None).await?
+            derived::cleanup(&mut tx, settings, principal.user_id, scope, None).await?
         }
     }
     .value();
@@ -945,7 +1001,7 @@ async fn submit_job(
         None,
         Some(principal.user_id),
         "job_submitted",
-        json!({"job_id":job["job_id"],"library_id":library,"type":job["type"],"request_id":request_id}),
+        json!({"job_id":job["job_id"],"library_id":library,"root_id":job["root_id"],"type":job["type"],"request_id":request_id}),
     )
     .await?;
     receipt.save(&mut tx, &job).await?;
@@ -963,6 +1019,10 @@ struct JobQuery {
     state: Option<String>,
     #[serde(rename = "type")]
     kind: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hide_unchanged: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    library_id: Option<Uuid>,
 }
 
 async fn list_jobs(
@@ -983,33 +1043,35 @@ async fn list_jobs(
                 | "cancel_requested"
                 | "cancelled"
         )
-    }) || query.kind.as_deref().is_some_and(|s| {
-        !matches!(
-            s,
-            "scan" | "prebuild" | "cleanup" | "on_demand" | "catalog_batch"
-        )
-    }) {
+    }) || !job_history::valid_kind(query.kind.as_deref())
+    {
         return Err(Problem::Invalid);
     }
     let (mut conn, principal, _) = api.authenticate(&headers, false, false).await?;
     let prefix = cursor_scope("j3", principal.user_id, &query);
     let after = time_cursor(&prefix, query.cursor.as_deref())?;
-    let rows: Vec<Job> = sqlx::query_as(
-        "WITH visible AS NOT MATERIALIZED (SELECT j.* FROM scan_jobs j
-          LEFT JOIN library_grants g ON g.library_id=j.library_id AND g.user_id=$1
-           WHERE ((j.kind<>'catalog_batch' AND g.can_manage) OR
-                 (j.kind='catalog_batch' AND coalesce(g.can_edit,g.can_manage) AND j.generation_spec->>'actor'=$1::uuid::text)
-                 OR (j.kind='cleanup' AND $7)) AND ($2::text IS NULL OR j.state=$2) AND ($3::text IS NULL OR $3=j.kind))
-         SELECT * FROM visible v WHERE $4::uuid IS NULL OR (v.submitted_at,v.job_id)<($5::timestamptz,$4)
-         ORDER BY submitted_at DESC,job_id DESC LIMIT $6",
-    )
+    let changes = if query.hide_unchanged.unwrap_or_default() {
+        "AND NOT j.quiet"
+    } else {
+        ""
+    };
+    let rows: Vec<Job> = sqlx::query_as(&format!(
+        "SELECT {} {}
+                 AND ($3::text IS NULL OR j.state=$3) AND ($4::text IS NULL OR j.kind=$4)
+                 AND ($5::uuid IS NULL OR j.library_id=$5) {changes}
+                 AND ($6::uuid IS NULL OR (j.submitted_at,j.job_id)<($7::timestamptz,$6))
+                 ORDER BY j.submitted_at DESC,j.job_id DESC LIMIT $8",
+        Job::COLUMNS,
+        job_history::VISIBLE
+    ))
     .bind(principal.user_id)
+    .bind(principal.is_operator)
     .bind(query.state.as_deref())
     .bind(query.kind.as_deref())
+    .bind(query.library_id)
     .bind(after.map(|(id, _)| id))
     .bind(after.map(|(_, time)| time))
     .bind((query.limit + 1) as i64)
-    .bind(principal.is_operator)
     .fetch_all(&mut *conn)
     .await
     .map_err(pg::Error::from)?;
@@ -1027,11 +1089,14 @@ pub(super) async fn job_access(
     principal: &Principal,
     id: Uuid,
 ) -> Result<Job, pg::Error> {
-    let job: Job = sqlx::query_as("SELECT * FROM scan_jobs WHERE job_id=$1")
-        .bind(id)
-        .fetch_optional(&mut *conn)
-        .await?
-        .ok_or(pg::Error::Missing)?;
+    let job: Job = sqlx::query_as(&format!(
+        "SELECT {} FROM scan_jobs j WHERE j.job_id=$1",
+        Job::COLUMNS
+    ))
+    .bind(id)
+    .fetch_optional(&mut *conn)
+    .await?
+    .ok_or(pg::Error::Missing)?;
     if job.kind == "catalog_batch" {
         let allowed: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT FROM scan_jobs j JOIN library_grants g USING(library_id)
@@ -1167,16 +1232,24 @@ async fn retry(
         "scan" => {
             jobs::enqueue(
                 &mut tx,
-                job.library_id.expect("scan library"),
-                &job.mode,
-                Some(id),
-                job.priority,
-                max_queue,
-                job.target_item_id,
+                jobs::ScanSubmission {
+                    actor: principal.user_id,
+                    library: job.library_id.expect("scan library"),
+                    mode: &job.mode,
+                    retry_of: Some(id),
+                    priority: job.priority,
+                    max_queue,
+                    target: job
+                        .target_item_id
+                        .map(jobs::ScanTarget::Item)
+                        .unwrap_or(jobs::ScanTarget::Library(job.target_root_id)),
+                },
             )
             .await?
         }
-        "cleanup" => derived::cleanup(&mut tx, settings, &job.mode, Some(id)).await?,
+        "cleanup" => {
+            derived::cleanup(&mut tx, settings, principal.user_id, &job.mode, Some(id)).await?
+        }
         _ => {
             let SqlJson(spec): SqlJson<derived::Spec> =
                 sqlx::query_scalar("SELECT generation_spec FROM scan_jobs WHERE job_id=$1")
@@ -1184,7 +1257,15 @@ async fn retry(
                     .fetch_one(&mut *tx)
                     .await
                     .map_err(pg::Error::from)?;
-            derived::enqueue(&mut tx, settings, spec, &job.kind, Some(id)).await?
+            derived::enqueue(
+                &mut tx,
+                settings,
+                principal.user_id,
+                spec,
+                &job.kind,
+                Some(id),
+            )
+            .await?
         }
     }
     .value();
@@ -1199,4 +1280,36 @@ async fn retry(
     receipt.save(&mut tx, &result).await?;
     tx.commit().await.map_err(pg::Error::from)?;
     Ok((StatusCode::ACCEPTED, Json(result)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn existing_item_cursors_keep_the_original_filter_digest() {
+        let query = ItemQuery::default();
+        let original = r#"{"q":null,"library_id":null,"author_id":null,"narrator_id":null,"series_id":null,"availability":null}"#;
+        assert_eq!(serde_json::to_string(&query).unwrap(), original);
+        assert!(query.card_filters().is_empty());
+    }
+
+    #[test]
+    fn additional_filters_bind_the_cursor_to_their_values() {
+        let scope = |query| cursor_scope("i2", Uuid::nil(), query);
+        let baseline = scope(ItemQuery::default());
+        let mut seen = BTreeSet::new();
+        for state in ["not_started", "completed", "in_progress"] {
+            for recorded in [true, false] {
+                let query: ItemQuery = serde_json::from_value(json!({
+                    "listening": state, "has_audio": recorded, "cards": true
+                }))
+                .unwrap();
+                let key = scope(query);
+                assert_ne!(key, baseline);
+                assert!(seen.insert(key));
+            }
+        }
+        assert!(serde_json::from_value::<ItemQuery>(json!({"listening":"all"})).is_err());
+    }
 }

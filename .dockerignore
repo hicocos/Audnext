@@ -1,10 +1,26 @@
-# Include only the source and deployment files used by the image.
-*
+# Only send inputs needed by the three stages of the root Dockerfile.
+**
 !Cargo.toml
 !Cargo.lock
-!crates/
-!deploy/
-deploy/**
+!crates/platform/Cargo.toml
+!crates/platform/build.rs
+!crates/platform/src/**
+!crates/platform/queries/*.sql
+!migrations/*.sql
+
+!docs/plugins/catalog-export.abplugin.json
+!web/build.sh
+!web/package.json
+!web/package-lock.json
+!web/package-web.py
+!web/retire-sw.js
+!web/tsconfig.json
+!web/vite.config.ts
+!web/index.html
+!web/public/**
+!web/src/**
+
+!LICENSE
 !deploy/grants.sql
 !deploy/nginx.conf.in
 !deploy/render-nginx.py
@@ -12,15 +28,14 @@ deploy/**
 !deploy/docker/edge.py
 !deploy/docker/setup.py
 !deploy/docker/site_config.py
-!deploy/stage8/edge.sh
-!docs/plugins/catalog-export.abplugin.json
-!migrations/
-!web/
 
-# Ignore local build output, deployment state, and credentials.
+# Never copy local credentials or generated files from a source subtree.
 **/.env
 **/.env.*
 **/*.env
+**/secrets
+**/credentials.json
+**/.pgpass
 **/*.pem
 **/*.key
 **/*.p12
@@ -31,6 +46,5 @@ deploy/**
 **/__pycache__
 **/*.py[cod]
 **/*.log
-web/dist/
-deploy/production-b/
-deploy/web-preview/
+**/*.bak
+**/*~

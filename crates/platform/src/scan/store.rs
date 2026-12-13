@@ -37,7 +37,7 @@ pub struct Counts {
 pub struct Prepared {
     pub files: Vec<String>,
     pub source_stamps: Vec<Stamp>,
-    pub sidecar: Option<(PathBuf, Option<Stamp>)>,
+    pub sidecars: Vec<(PathBuf, Option<Stamp>)>,
     pub cover_source: Option<(PathBuf, Stamp)>,
     pub tracks: Vec<Track>,
     pub duration: Option<i64>,
@@ -103,11 +103,28 @@ fn move_identity(keys: &[FileKey], tracks: &[Track], chapters: &[Chapter]) -> Ve
 
 pub async fn root_list(pg: &Pg) -> Result<Vec<Root>, Error> {
     let mut conn = pg.acquire().await?;
-    Ok(
-        sqlx::query_as("SELECT * FROM library_roots ORDER BY root_id LIMIT 1025")
-            .fetch_all(&mut *conn)
-            .await?,
+    Ok(sqlx::query_as(
+        "SELECT * FROM library_roots WHERE detached_at IS NULL ORDER BY root_id LIMIT 1025",
     )
+    .fetch_all(&mut *conn)
+    .await?)
+}
+
+#[derive(sqlx::FromRow)]
+pub(super) struct RecognitionPolicy {
+    pub metadata_precedence: Vec<String>,
+    pub parse_subtitle: bool,
+}
+
+pub(super) async fn recognition(pg: &Pg, library: Uuid) -> Result<RecognitionPolicy, Error> {
+    let mut conn = pg.acquire_for_scan().await?;
+    Ok(sqlx::query_as(
+        "SELECT l.metadata_precedence,s.scanner_parse_subtitle AS parse_subtitle
+         FROM libraries l CROSS JOIN site_rules s WHERE l.library_id=$1",
+    )
+    .bind(library)
+    .fetch_one(&mut *conn)
+    .await?)
 }
 
 pub async fn roots_for_job(
@@ -119,12 +136,14 @@ pub async fn roots_for_job(
     let mut tx = conn.begin().await?;
     guard(&mut tx, job).await?;
     let roots: Vec<Root> = sqlx::query_as(
-        "WITH selected AS (SELECT root_id FROM library_roots r WHERE library_id=$1 AND ($2::uuid IS NULL OR EXISTS(
+        "WITH selected AS (SELECT root_id FROM library_roots r WHERE library_id=$1 AND detached_at IS NULL
+           AND EXISTS(SELECT FROM scan_jobs j WHERE j.job_id=$3 AND (j.target_root_id IS NULL OR j.target_root_id=r.root_id))
+           AND ($2::uuid IS NULL OR EXISTS(
            SELECT FROM scan_locations l WHERE l.item_id=$2 AND l.root_id=r.root_id AND l.path_claimed))
            ORDER BY root_id LIMIT 1025)
          UPDATE library_roots r SET generation=generation+1 FROM selected s WHERE r.root_id=s.root_id
          RETURNING r.*"
-    ).bind(job.library_id).bind(target).fetch_all(&mut *tx).await?;
+    ).bind(job.library_id).bind(target).bind(job.job_id).fetch_all(&mut *tx).await?;
     if roots.len() > 1024 {
         return Err(Error::Capacity);
     }
@@ -180,20 +199,32 @@ pub async fn schedule(
     max_queue: u32,
 ) -> Result<BTreeSet<Uuid>, Error> {
     let mut conn = pg.acquire().await?;
+    if hints.is_empty() {
+        let due: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT FROM library_roots WHERE detached_at IS NULL
+             AND coalesce(reconciled_at,configured_at) < statement_timestamp()-$1*interval '1 second')",
+        )
+        .bind(interval)
+        .fetch_one(&mut *conn)
+        .await?;
+        if !due {
+            return Ok(BTreeSet::new());
+        }
+    }
     let mut tx = conn.begin().await?;
     jobs::queue_lock(&mut tx).await?;
     let scheduled = sqlx::query_scalar(
-        "WITH capacity AS (SELECT greatest(0,least($3,(SELECT scan_queue FROM site_rules))-count(*)) AS slots FROM scan_jobs WHERE kind='scan' AND state='queued'),
+        "WITH capacity AS (SELECT greatest(0,least($3,(SELECT scan_queue FROM automatic_scan_limits))-count(*)) AS slots FROM scan_jobs WHERE kind='scan' AND state='queued'),
           eligible AS (
             SELECT DISTINCT library_id FROM library_roots r
-            WHERE (r.root_id=ANY($1) OR coalesce(r.reconciled_at,r.configured_at) < now()-$2*interval '1 second')
+            WHERE r.detached_at IS NULL AND (r.root_id=ANY($1) OR coalesce(r.reconciled_at,r.configured_at) < now()-$2*interval '1 second')
               AND NOT EXISTS(SELECT 1 FROM scan_jobs j WHERE j.kind='scan' AND j.library_id=r.library_id AND
                   (j.state IN ('queued','retry_wait','running','cancel_requested') OR j.available_at > now()-interval '2 seconds'))
             ORDER BY library_id LIMIT (SELECT slots FROM capacity)),
           added AS (
-            INSERT INTO scan_jobs(library_id,mode,available_at,priority)
-            SELECT library_id,'incremental',clock_timestamp()+interval '500 milliseconds',10 FROM eligible RETURNING library_id)
-          SELECT root_id FROM library_roots JOIN added USING(library_id) WHERE root_id=ANY($1)",
+            INSERT INTO scan_jobs(library_id,mode,available_at,priority,automatic)
+            SELECT library_id,'incremental',clock_timestamp()+interval '500 milliseconds',10,true FROM eligible RETURNING library_id)
+          SELECT root_id FROM library_roots JOIN added USING(library_id) WHERE detached_at IS NULL AND root_id=ANY($1)",
     ).bind(hints).bind(interval).bind(i64::from(max_queue)).fetch_all(&mut *tx).await?;
     tx.commit().await?;
     Ok(scheduled.into_iter().collect())
@@ -222,18 +253,15 @@ pub async fn cached(
     pg: &Pg,
     root: Uuid,
     fingerprint: &str,
-    legacy: &str,
 ) -> Result<Option<(Vec<u8>, i64, Json<Probe>)>, Error> {
     let mut conn = pg.acquire_for_scan().await?;
-    // Version 2 negatives are trustworthy. Positive entries need a one-time codec probe.
+    // The recognition version is part of the key. Older probes omitted
+    // disc/track evidence, attached pictures and the original artist order.
     Ok(sqlx::query_as(
-        "SELECT sha256,size_bytes,probe FROM scan_file_cache
-         WHERE root_id=$1 AND (fingerprint=$2 OR (fingerprint=$3 AND probe ? 'Invalid'))
-         ORDER BY (fingerprint=$2) DESC LIMIT 1",
+        "SELECT sha256,size_bytes,probe FROM scan_file_cache WHERE root_id=$1 AND fingerprint=$2",
     )
     .bind(root)
     .bind(fingerprint)
-    .bind(legacy)
     .fetch_optional(&mut *conn)
     .await?)
 }
@@ -313,20 +341,25 @@ pub struct Location {
 
 #[derive(sqlx::FromRow)]
 pub struct ClaimedSource {
+    files: Json<Vec<String>>,
     move_identity: Option<Vec<u8>>,
     source_file_keys: Option<Json<Vec<FileKey>>>,
 }
 
 impl ClaimedSource {
     pub fn matches(&self, prepared: &Prepared) -> bool {
-        if self.move_identity != prepared.move_identity {
-            return false;
+        if self.move_identity.is_some() && self.move_identity == prepared.move_identity {
+            return true;
         }
-        self.move_identity.is_some()
-            || self
-                .source_file_keys
-                .as_ref()
-                .is_some_and(|old| prepared.source_file_keys().as_ref() == Some(&old.0))
+        // A metadata-only chapter replacement changes the timeline digest.
+        // Neither the filenames nor their physical membership has moved.
+        let same_files = self
+            .source_file_keys
+            .as_ref()
+            .is_some_and(|old| prepared.source_file_keys().as_ref() == Some(&old.0));
+        same_files
+            && (self.move_identity == prepared.move_identity
+                || (prepared.state == "available" && self.files.0 == prepared.files))
     }
 }
 
@@ -337,7 +370,7 @@ pub async fn claimed_source(
 ) -> Result<Option<ClaimedSource>, Error> {
     let mut conn = pg.acquire_for_scan().await?;
     Ok(sqlx::query_as(
-        "SELECT move_identity,source_file_keys FROM scan_locations
+        "SELECT files,move_identity,source_file_keys FROM scan_locations
          WHERE root_id=$1 AND relative_path=$2 AND path_claimed",
     )
     .bind(root)
@@ -521,16 +554,24 @@ pub async fn publish(
     };
     let (item, old_metadata, overrides) = if let Some(location) = existing {
         let (_, _, metadata, overrides) = catalog::lock_item(&mut tx, location.item_id).await?;
-        // A directory fallback belongs to the logical item after a verified move.
-        if data
-            .metadata
-            .sources
-            .get("title")
-            .is_some_and(|s| s == "directory")
-            && metadata
+        // Only a plain fallback belongs to the logical item after a
+        // verified move. A parsed title must follow the selected policy,
+        // including switching subtitle parsing back off.
+        let group = std::path::Path::new(path);
+        let (fallback, source) = if data.files.len() == 1 && data.files[0] == path {
+            (group.file_stem(), "filename")
+        } else {
+            (group.file_name(), "directory")
+        };
+        if root.trust_local_moves
+            && data
+                .metadata
                 .sources
                 .get("title")
-                .is_some_and(|s| s == "directory")
+                .is_some_and(|s| s == source)
+            && data.metadata.fields.title.as_deref() == fallback.and_then(|s| s.to_str())
+            && metadata.sources.get("title").is_some_and(|s| s == source)
+            && metadata.sources.get("subtitle").is_none_or(|s| s != source)
         {
             data.metadata
                 .fields
@@ -579,7 +620,7 @@ pub async fn publish(
         let metadata_changed = old_metadata.as_ref() != Some(&data.metadata);
         if metadata_changed {
             let projection = catalog::project(&mut tx, data.metadata.clone(), overrides).await?;
-            catalog::set_entities(&mut tx, item, &projection.entities).await?;
+            catalog::set_entities(&mut tx, item, &projection.entities, &projection.volumes).await?;
             sqlx::query("UPDATE catalog_items SET title=$2,title_key=$3,search_fields=$4,metadata=$5 WHERE item_id=$1")
                 .bind(item).bind(projection.title).bind(projection.key).bind(projection.search).bind(Json(&data.metadata))
                 .execute(&mut *tx).await?;
@@ -732,7 +773,12 @@ pub async fn target_for_job(pg: &Pg, job: Execution) -> Result<Option<Uuid>, Err
 pub async fn target_path(pg: &Pg, root: Uuid, target: Uuid) -> Result<Option<String>, Error> {
     let mut conn = pg.acquire_for_scan().await?;
     Ok(sqlx::query_scalar(
-        "SELECT relative_path FROM scan_locations WHERE root_id=$1 AND item_id=$2 AND path_claimed",
+        // An older per-disc record may still have readable files, but its
+        // parent now owns them. A targeted retry must never resurrect it.
+        "SELECT old.relative_path FROM scan_locations old
+         WHERE old.root_id=$1 AND old.item_id=$2 AND old.path_claimed AND NOT EXISTS (
+             SELECT FROM scan_locations parent WHERE parent.root_id=old.root_id AND parent.path_claimed
+               AND parent.state<>'missing' AND starts_with(old.relative_path,parent.relative_path||'/'))",
     )
     .bind(root)
     .bind(target)
@@ -867,13 +913,26 @@ async fn confirm_coverage(
     let mut current = checkpoint.current_on(conn, &pin, None).await?;
     if current && has_missing {
         let mut paths = sqlx::query_scalar::<_, String>(
-            "SELECT files.path FROM scan_locations l JOIN scan_location_history h USING(location_id)
+            // A former per-disc item can now belong to its parent book (or
+            // vice versa). Accept a still-present path only if that exact
+            // member is accounted for by a live, observed group in this root.
+            "WITH assigned AS (
+                 SELECT n.relative_path, members.path FROM scan_locations n
+                 JOIN scan_inventory_groups g ON g.job_id=$3 AND g.root_id=n.root_id
+                    AND g.path_hash=sha256(convert_to(n.relative_path,'UTF8')) AND g.group_path=n.relative_path
+                 CROSS JOIN LATERAL jsonb_array_elements_text(n.files) members(path)
+                 WHERE n.root_id=$1 AND n.path_claimed AND n.state='available'
+             )
+             SELECT files.path FROM scan_locations l JOIN scan_location_history h USING(location_id)
              CROSS JOIN LATERAL jsonb_array_elements_text(h.files) files(path)
              WHERE l.root_id=$1 AND l.path_claimed AND l.state='missing'
-               AND h.generation=$2 AND h.state='missing'",
-        ).bind(root.root_id).bind(root.generation).fetch(conn);
+               AND h.generation=$2 AND h.state='missing'
+               AND NOT EXISTS (SELECT FROM assigned a WHERE a.path=files.path
+                    AND (starts_with(a.relative_path,l.relative_path||'/')
+                      OR starts_with(l.relative_path,a.relative_path||'/')))",
+        ).bind(root.root_id).bind(root.generation).bind(checkpoint.job.job_id).fetch(conn);
         while let Some(path) = paths.try_next().await? {
-            if !files::missing(&pin, &path) {
+            if !files::missing(&pin, &path) && !files::excluded(&pin, std::path::Path::new(&path)) {
                 current = false;
                 break;
             }
@@ -913,7 +972,7 @@ async fn write_coverage(
            WHEN bool_and(availability='online') THEN 'online'
            WHEN bool_and(availability='offline') THEN 'offline'
            WHEN bool_and(availability='unknown') THEN 'unknown'
-           ELSE 'degraded' END FROM library_roots WHERE library_id=$1) WHERE library_id=$1",
+           ELSE 'degraded' END FROM library_roots WHERE library_id=$1 AND detached_at IS NULL) WHERE library_id=$1",
     )
     .bind(root.library_id)
     .execute(&mut *conn)

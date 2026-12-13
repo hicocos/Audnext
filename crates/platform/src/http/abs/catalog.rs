@@ -8,10 +8,10 @@ use axum::{
 use base64::{Engine as _, engine::general_purpose};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sqlx::{Connection, PgConnection};
+use sqlx::PgConnection;
 use uuid::Uuid;
 
-use super::media::progress_for_item;
+use super::{detail::Detail, media::progress_for_item};
 use crate::http::{
     Problem,
     auth::{Api, uuid},
@@ -20,6 +20,7 @@ use crate::http::{
 use crate::pg::{self, catalog, identity::Principal};
 
 mod queries;
+pub(super) use queries::book_details;
 
 pub(super) fn routes() -> Router<Api> {
     Router::new()
@@ -79,7 +80,7 @@ async fn libraries(
 ) -> Result<Json<Value>, Problem> {
     let Query(query) = query.map_err(|_| Problem::Invalid)?;
     let mut conn = api.runtime.pg().acquire().await?;
-    let mut tx = read_snapshot(&mut conn).await?;
+    let mut tx = catalog::read_snapshot(&mut conn).await?;
     let libraries = libraries_for_user(&mut tx, user.user_id).await?;
     let stats = if query.has("stats") {
         Some(queries::library_stats(&mut tx, user.user_id).await?)
@@ -126,7 +127,7 @@ async fn library(
     let Query(query) = query.map_err(|_| Problem::Invalid)?;
     let id = resource_id(&id)?;
     let mut conn = api.runtime.pg().acquire().await?;
-    let mut tx = read_snapshot(&mut conn).await?;
+    let mut tx = catalog::read_snapshot(&mut conn).await?;
     let libraries = libraries_for_user(&mut tx, user.user_id).await?;
     let (index, library) = libraries
         .iter()
@@ -151,7 +152,7 @@ async fn filters(
 ) -> Result<Json<Value>, Problem> {
     let id = resource_id(&id)?;
     let mut conn = api.runtime.pg().acquire().await?;
-    let mut tx = read_snapshot(&mut conn).await?;
+    let mut tx = catalog::read_snapshot(&mut conn).await?;
     catalog::authorized_library(&mut tx, user.user_id, id, false).await?;
     let data = queries::filter_data(&mut tx, user.user_id, id).await?;
     tx.commit().await.map_err(pg::Error::from)?;
@@ -183,12 +184,14 @@ impl PageQuery {
     }
 
     fn envelope(&self, results: Vec<Value>, total: i64) -> Value {
-        json!({
-            "results": results, "total": total, "limit": self.limit, "page": self.page.unwrap_or_default(),
+        let mut envelope = json!({
+            "total": total, "limit": self.limit, "page": self.page.unwrap_or_default(),
             "offset": u64::from(self.limit) * u64::from(self.page.unwrap_or_default()),
             "sortBy": self.sort, "sortDesc": self.desc.as_deref() == Some("1"), "filterBy": self.filter,
             "minified": self.minified.as_deref() == Some("1"), "include": self.includes.include
-        })
+        });
+        envelope["results"] = Value::Array(results);
+        envelope
     }
 }
 
@@ -240,7 +243,7 @@ async fn items(
     let filter = Filter::parse(query.filter.as_deref())?;
     let order = queries::book_order(query.sort.as_deref(), query.desc.as_deref() == Some("1"))?;
     let mut conn = api.runtime.pg().acquire().await?;
-    let mut tx = read_snapshot(&mut conn).await?;
+    let mut tx = catalog::read_snapshot(&mut conn).await?;
     catalog::authorized_library(&mut tx, user.user_id, id, false).await?;
     let (total, results) = queries::book_page(
         &mut tx,
@@ -251,7 +254,6 @@ async fn items(
             offset,
             filter: &filter,
             order: &order,
-            search: None,
         },
     )
     .await?;
@@ -289,28 +291,9 @@ async fn search(
     let term = catalog::normalized(term);
     let limit = i64::from(query.limit);
     let mut conn = api.runtime.pg().acquire().await?;
-    let mut tx = read_snapshot(&mut conn).await?;
+    let mut tx = catalog::read_snapshot(&mut conn).await?;
     catalog::authorized_library(&mut tx, user.user_id, id, false).await?;
-    let (_, books) = queries::book_page(
-        &mut tx,
-        user.user_id,
-        id,
-        queries::BookPage {
-            limit: Some(limit),
-            offset: 0,
-            filter: &Filter::parse(None)?,
-            order: "b.discovery_title",
-            search: Some(&term),
-        },
-    )
-    .await?;
-    let mut response = queries::search_entities(&mut tx, user.user_id, id, &term, limit).await?;
-    response["book"] = json!(
-        books
-            .into_iter()
-            .map(|book| json!({"libraryItem": book}))
-            .collect::<Vec<_>>()
-    );
+    let response = queries::search(&mut tx, user.user_id, id, &term, limit).await?;
     tx.commit().await.map_err(pg::Error::from)?;
     Ok(Json(response))
 }
@@ -349,62 +332,31 @@ async fn personalized(
     }
     let id = resource_id(&id)?;
     let mut conn = api.runtime.pg().acquire().await?;
-    let mut tx = read_snapshot(&mut conn).await?;
+    let mut tx = catalog::read_snapshot(&mut conn).await?;
     catalog::authorized_library(&mut tx, user.user_id, id, false).await?;
+    let mut pages = queries::shelves(&mut tx, user.user_id, id, i64::from(query.limit)).await?;
+    tx.commit().await.map_err(pg::Error::from)?;
     let mut shelves = Vec::new();
-    for (shelf_id, label, key, group, order) in [
+    for (id, label, label_string_key) in [
         (
             "continue-listening",
             "Continue Listening",
             "LabelContinueListening",
-            "continue",
-            "b.confirmed_at DESC NULLS LAST",
         ),
-        (
-            "recently-added",
-            "Recently Added",
-            "LabelRecentlyAdded",
-            "all",
-            "b.added_at DESC NULLS LAST",
-        ),
-        (
-            "listen-again",
-            "Listen Again",
-            "LabelListenAgain",
-            "finished-playable",
-            "b.confirmed_at DESC NULLS LAST",
-        ),
+        ("recently-added", "Recently Added", "LabelRecentlyAdded"),
+        ("listen-again", "Listen Again", "LabelListenAgain"),
     ] {
-        let filter = Filter {
-            group: group.into(),
-            value: None,
-            entity: None,
-        };
-        let (total, entities) = queries::book_page(
-            &mut tx,
-            user.user_id,
-            id,
-            queries::BookPage {
-                limit: Some(i64::from(query.limit)),
-                offset: 0,
-                filter: &filter,
-                order,
-                search: None,
-            },
-        )
-        .await?;
-        if total > 0 {
+        if let Some((total, entities)) = pages.remove(id) {
             shelves.push(Shelf {
-                id: shelf_id,
+                id,
                 label,
-                label_string_key: key,
+                label_string_key,
                 kind: "book",
                 entities,
                 total,
             });
         }
     }
-    tx.commit().await.map_err(pg::Error::from)?;
     Ok(Json(shelves))
 }
 
@@ -442,13 +394,15 @@ async fn entities_page(
     };
     let order = queries::entity_order(query.sort.as_deref(), query.desc.as_deref() == Some("1"))?;
     let mut conn = api.runtime.pg().acquire().await?;
-    let mut tx = read_snapshot(&mut conn).await?;
+    let mut tx = catalog::read_snapshot(&mut conn).await?;
     catalog::authorized_library(&mut tx, user, id, false).await?;
     let (total, results) =
         queries::entity_page(&mut tx, user, id, kind, &order, limit, offset).await?;
     tx.commit().await.map_err(pg::Error::from)?;
     if authors_envelope {
-        return Ok(Json(json!({"authors": results})));
+        let mut envelope = json!({});
+        envelope["authors"] = Value::Array(results);
+        return Ok(Json(envelope));
     }
     Ok(Json(query.envelope(results, total)))
 }
@@ -460,7 +414,7 @@ async fn narrators(
 ) -> Result<Json<Value>, Problem> {
     let id = resource_id(&id)?;
     let mut conn = api.runtime.pg().acquire().await?;
-    let mut tx = read_snapshot(&mut conn).await?;
+    let mut tx = catalog::read_snapshot(&mut conn).await?;
     catalog::authorized_library(&mut tx, user.user_id, id, false).await?;
     let (_, narrators) =
         queries::entity_page(&mut tx, user.user_id, id, "narrators", "e.name", None, 0).await?;
@@ -472,7 +426,9 @@ async fn narrators(
             .expect("query returns a narrator name");
         narrator["id"] = json!(general_purpose::STANDARD.encode(name));
     }
-    Ok(Json(json!({"narrators": narrators})))
+    let mut envelope = json!({});
+    envelope["narrators"] = Value::Array(narrators);
+    Ok(Json(envelope))
 }
 
 async fn library_series(
@@ -529,18 +485,19 @@ async fn item(
     Extension(user): Extension<Principal>,
     Path(id): Path<String>,
     query: Result<Query<ItemQuery>, QueryRejection>,
-) -> Result<Json<Value>, Problem> {
+) -> Result<Json<Detail>, Problem> {
     let Query(query) = query.map_err(|_| Problem::Invalid)?;
     let id = resource_id(&id)?;
     let mut conn = api.runtime.pg().acquire().await?;
     let expanded = query.expanded.as_deref() == Some("1");
-    let mut tx = read_snapshot(&mut conn).await?;
-    let mut book = book_for_user(&mut tx, user.user_id, id, expanded).await?;
+    let mut tx = catalog::read_snapshot(&mut conn).await?;
+    let mut book = book_for_user(&mut tx, user.user_id, id, expanded, None).await?;
     if expanded && query.includes.has("rssfeed") {
-        book["rssFeed"] = Value::Null;
+        book.fields["rssFeed"] = Value::Null;
     }
     if expanded && query.includes.has("progress") {
-        book["userMediaProgress"] = json!(progress_for_item(&mut tx, user.user_id, id).await?);
+        book.fields["userMediaProgress"] =
+            json!(progress_for_item(&mut tx, user.user_id, id).await?);
     }
     tx.commit().await.map_err(pg::Error::from)?;
     Ok(Json(book))
@@ -551,8 +508,12 @@ pub(super) async fn book_for_user(
     user: Uuid,
     item: Uuid,
     expanded: bool,
-) -> Result<Value, Problem> {
-    queries::book_detail(conn, user, item, expanded).await
+    layout: Option<&pg::playback::Timeline>,
+) -> Result<Detail, Problem> {
+    book_details(conn, user, &[item], expanded, layout)
+        .await?
+        .remove(&item)
+        .ok_or(Problem::Missing)
 }
 
 async fn cover(
@@ -574,15 +535,4 @@ async fn cover(
 
 fn resource_id(raw: &str) -> Result<Uuid, Problem> {
     uuid(raw).map_err(|_| Problem::Missing)
-}
-
-async fn read_snapshot(
-    conn: &mut PgConnection,
-) -> Result<sqlx::Transaction<'_, sqlx::Postgres>, Problem> {
-    let mut tx = conn.begin().await.map_err(pg::Error::from)?;
-    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
-        .execute(&mut *tx)
-        .await
-        .map_err(pg::Error::from)?;
-    Ok(tx)
 }

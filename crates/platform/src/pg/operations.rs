@@ -1,9 +1,37 @@
-use std::{ffi::CString, os::unix::ffi::OsStrExt, path::PathBuf};
+use std::{
+    collections::HashMap,
+    ffi::CString,
+    os::unix::ffi::OsStrExt,
+    path::PathBuf,
+    sync::Mutex,
+    time::{Duration, Instant},
+};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
+
+/// Cache only names accepted by this server's pg_timezone_names. PostgreSQL
+/// still evaluates calendar boundaries and zone rules at each report time.
+#[derive(Default)]
+pub(crate) struct ReportingZones(Mutex<HashMap<String, Instant>>);
+
+impl ReportingZones {
+    pub fn known(&self, name: &str) -> bool {
+        self.0.lock().is_ok_and(|entries| {
+            entries
+                .get(name)
+                .is_some_and(|at| at.elapsed() < Duration::from_secs(3600))
+        })
+    }
+
+    pub fn confirm(&self, name: String) {
+        if let Ok(mut entries) = self.0.lock() {
+            entries.insert(name, Instant::now());
+        }
+    }
+}
 
 #[derive(Clone, Deserialize, Serialize)]
 pub(crate) struct BatchTarget {
@@ -74,29 +102,15 @@ pub(crate) async fn backup_status(schema: Option<i64>) -> Value {
     let Some(path) = std::env::var_os("AB_BACKUP_STATUS_FILE") else {
         return json!({"state":"unknown"});
     };
-    let backup = tokio::task::spawn_blocking(move || {
-        use std::{io::Read, os::unix::fs::OpenOptionsExt};
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
-            .open(path)?;
-        if !file.metadata()?.is_file() {
-            return Err(std::io::ErrorKind::InvalidData.into());
-        }
-        let mut bytes = Vec::new();
-        file.take(4097).read_to_end(&mut bytes)?;
-        if bytes.len() > 4096 {
-            return Err(std::io::ErrorKind::InvalidData.into());
-        }
-        serde_json::from_slice::<Backup>(&bytes).map_err(std::io::Error::other)
-    })
-    .await;
-    let backup = match backup {
-        Ok(Ok(backup)) => backup,
-        Ok(Err(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+    let backup = match crate::local_file::read_async(path, 4096).await {
+        Ok(bytes) => match serde_json::from_slice::<Backup>(&bytes) {
+            Ok(backup) => backup,
+            Err(_) => return json!({"state":"collection_error"}),
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return json!({"state":"no_sample"});
         }
-        _ => return json!({"state":"collection_error"}),
+        Err(_) => return json!({"state":"collection_error"}),
     };
     let now = Utc::now();
     let stale_after = backup.stale_after_seconds.unwrap_or(86400);

@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use serde::Serialize;
 use serde_json::{Value, json};
 use sqlx::{PgConnection, types::Json};
 use uuid::Uuid;
@@ -10,19 +11,23 @@ use crate::pg::{
 };
 
 use super::{
-    input::{Book, Bundle, Mapping, Seconds, User},
+    input::{Book, Bundle, Mapping, Records, Seconds, User},
     reading::{Media, SourceLayout},
 };
 
+const ROW_LIMIT: usize = 512;
+
 pub(super) async fn lock_accounts(conn: &mut PgConnection, map: &Mapping) -> Result<(), pg::Error> {
-    let ids = map.users.values().copied().collect::<BTreeSet<_>>();
-    for id in ids {
-        // Missing and disabled accounts are diagnosed separately; never create
-        // or grant privileges as a side effect of interpreting an ABS row.
-        match pg::accounts::lock_user(conn, id).await {
-            Ok(()) | Err(pg::Error::Missing) => {}
-            Err(error) => return Err(error),
-        }
+    if !map.users.is_empty() {
+        // Match lock_user's mode and global UUID order. Missing and disabled
+        // users are reported separately and never created or granted access.
+        let ids = map.users.values().copied().collect::<Vec<_>>();
+        sqlx::query(
+            "SELECT user_id FROM users WHERE user_id=ANY($1) ORDER BY user_id FOR NO KEY UPDATE",
+        )
+        .bind(ids)
+        .execute(conn)
+        .await?;
     }
     Ok(())
 }
@@ -30,6 +35,7 @@ pub(super) async fn lock_accounts(conn: &mut PgConnection, map: &Mapping) -> Res
 pub(super) struct Target<'a> {
     pub library: Uuid,
     pub item: Option<Uuid>,
+    pub new_item: bool,
     pub first: Option<&'a Timeline>,
     pub current: Option<&'a Timeline>,
     pub source_version_proven: bool,
@@ -52,18 +58,10 @@ enum Payload<'a> {
     History(Option<i64>),
 }
 
-fn records<'a>(user: &'a User, book: &Book, media: &Media) -> Vec<Row<'a>> {
-    let progress = user
-        .media_progress
-        .iter()
-        .filter(|row| {
-            row.library_item_id == Some(book.id)
-                || (row.library_item_id.is_none() && row.media_item_id == book.media.id)
-        })
-        .collect::<Vec<_>>();
-    let mut rows = Vec::new();
-    for row in &progress {
-        let issue = if progress.len() > 1 {
+fn records<'a>(user: &User, book: &Book, media: &Media, source: Records<'a>) -> Vec<Row<'a>> {
+    let mut rows = Vec::with_capacity(source.len());
+    for row in source.progress {
+        let issue = if source.progress.len() > 1 {
             Some("DUPLICATE_SOURCE_PROGRESS")
         } else if row.user_id != user.id
             || row.media_item_id != book.media.id
@@ -87,19 +85,16 @@ fn records<'a>(user: &'a User, book: &Book, media: &Media) -> Vec<Row<'a>> {
         });
     }
     let mut by_ms = BTreeMap::new();
-    for bookmark in user
+    let offsets: Vec<_> = source
         .bookmarks
         .iter()
-        .filter(|row| row.library_item_id == book.id)
-    {
-        *by_ms.entry(bookmark.time.millis()).or_insert(0_u32) += 1;
-    }
-    for bookmark in user
-        .bookmarks
-        .iter()
-        .filter(|row| row.library_item_id == book.id)
-    {
-        let offset = bookmark.time.millis();
+        .map(|bookmark| {
+            let ms = bookmark.time.millis();
+            *by_ms.entry(ms).or_insert(0_u32) += 1;
+            ms
+        })
+        .collect();
+    for (bookmark, offset) in source.bookmarks.iter().zip(offsets) {
         let invalid = if offset.is_none() {
             Some("SOURCE_BOOKMARK_TIME_INVALID")
         } else if by_ms[&offset] > 1 {
@@ -120,11 +115,7 @@ fn records<'a>(user: &'a User, book: &Book, media: &Media) -> Vec<Row<'a>> {
         });
     }
     let mut seen = BTreeSet::new();
-    for session in user
-        .listening_sessions
-        .iter()
-        .filter(|row| row.library_item_id == book.id)
-    {
+    for session in source.history {
         let issue = if session.user_id != user.id
             || session.media_type != "book"
             || session.book_id != Some(book.media.id)
@@ -159,18 +150,30 @@ pub(super) async fn inspect(
     write: bool,
 ) -> Result<Vec<Value>, sqlx::Error> {
     let mut results = Vec::new();
-    let mut remaining = 512;
+    let accounts = eligibility(conn, bundle.source_instance, map, target.library).await?;
+    let receipts = if target.new_item {
+        Some(BTreeMap::new())
+    } else {
+        book_receipts(conn, bundle, book.id, &accounts).await?
+    };
+    let mut batch = Batch {
+        source_instance: bundle.source_instance,
+        source_item: book.id,
+        item: target.item,
+        receipts,
+        inserts: Vec::new(),
+    };
+    let mut remaining = ROW_LIMIT;
     for user in &bundle.users {
-        let rows = records(user, book, media);
+        let rows = user.for_item(book.id);
         let Some(&uid) = map.users.get(&user.id) else {
-            if !rows.is_empty() || user.kind != "user" {
+            if rows.len() != 0 || user.kind != "user" {
                 results.push(json!({"source_user":user.id,"records":rows.len(),"outcome":"skipped","reason":"NO_EXPLICIT_USER_BINDING"}));
             }
             continue;
         };
-        let invalid =
-            account_issue(conn, bundle.source_instance, user, uid, target.library).await?;
-        if let Some(reason) = invalid {
+        let account = &accounts[&user.id];
+        if let Some(reason) = account.issue(user) {
             results.push(json!({"source_user":user.id,"target_user":uid,"outcome":"conflict","reason":reason}));
             continue;
         }
@@ -179,7 +182,7 @@ pub(super) async fn inspect(
             continue;
         }
         remaining -= rows.len();
-        if write {
+        if write && !account.bound {
             sqlx::query("INSERT INTO abs_import_users VALUES($1,$2,$3) ON CONFLICT DO NOTHING")
                 .bind(bundle.source_instance)
                 .bind(user.id)
@@ -187,7 +190,7 @@ pub(super) async fn inspect(
                 .execute(&mut *conn)
                 .await?;
         }
-        for row in rows {
+        for row in records(user, book, media, rows) {
             let result = record(
                 conn,
                 bundle.source_instance,
@@ -197,57 +200,70 @@ pub(super) async fn inspect(
                 media,
                 &target,
                 &row,
+                &mut batch,
                 write,
             )
             .await?;
             results.push(result);
         }
     }
+    batch.flush(conn).await?;
     Ok(results)
 }
 
-async fn account_issue(
+#[derive(sqlx::FromRow)]
+struct Eligibility {
+    source_user: Uuid,
+    bound: bool,
+    blocked: bool,
+    collision: bool,
+    allowed: bool,
+}
+
+impl Eligibility {
+    fn issue(&self, user: &User) -> Option<&'static str> {
+        if user.kind != "user" || !user.is_active {
+            Some("SOURCE_ACCOUNT_INELIGIBLE")
+        } else if self.blocked {
+            Some("SOURCE_USER_BOUND_OR_ERASED")
+        } else if self.collision {
+            Some("TARGET_USER_ALREADY_BOUND")
+        } else if !self.allowed {
+            Some("TARGET_ACCOUNT_OR_GRANT_INELIGIBLE")
+        } else {
+            None
+        }
+    }
+}
+
+async fn eligibility(
     conn: &mut PgConnection,
     instance: Uuid,
-    user: &User,
-    uid: Uuid,
+    map: &Mapping,
     library: Uuid,
-) -> Result<Option<&'static str>, sqlx::Error> {
-    if user.kind != "user" || !user.is_active {
-        return Ok(Some("SOURCE_ACCOUNT_INELIGIBLE"));
+) -> Result<BTreeMap<Uuid, Eligibility>, sqlx::Error> {
+    if map.users.is_empty() {
+        return Ok(BTreeMap::new());
     }
-    let binding: Option<Option<Uuid>> = sqlx::query_scalar(
-        "SELECT target_user FROM abs_import_users WHERE source_instance=$1 AND source_user=$2",
-    )
-    .bind(instance)
-    .bind(user.id)
-    .fetch_optional(&mut *conn)
-    .await?;
-    if binding.is_some_and(|existing| existing != Some(uid)) {
-        return Ok(Some("SOURCE_USER_BOUND_OR_ERASED"));
-    }
-    let collision: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT FROM abs_import_users
-        WHERE source_instance=$1 AND target_user=$2 AND source_user<>$3)",
-    )
-    .bind(instance)
-    .bind(uid)
-    .bind(user.id)
-    .fetch_one(&mut *conn)
-    .await?;
-    if collision {
-        return Ok(Some("TARGET_USER_ALREADY_BOUND"));
-    }
-    let allowed: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT FROM users u JOIN library_grants g USING(user_id)
-             WHERE u.user_id=$1 AND u.disabled_at IS NULL AND u.erased_at IS NULL
-               AND NOT u.is_operator AND g.library_id=$2 AND g.can_read AND COALESCE(g.can_play,true))")
-        .bind(uid).bind(library).fetch_one(&mut *conn).await?;
-    Ok((!allowed).then_some("TARGET_ACCOUNT_OR_GRANT_INELIGIBLE"))
+    let (sources, targets): (Vec<_>, Vec<_>) = map.users.iter().map(|(&s, &t)| (s, t)).unzip();
+    let rows = sqlx::query_as::<_, Eligibility>(
+        "SELECT r.source_user,b.source_user IS NOT NULL AS bound,
+                b.source_user IS NOT NULL AND b.target_user IS DISTINCT FROM r.target_user AS blocked,
+                other.source_user IS NOT NULL AS collision,
+                COALESCE(u.disabled_at IS NULL AND u.erased_at IS NULL AND NOT u.is_operator
+                         AND g.can_read AND COALESCE(g.can_play,true),false) AS allowed
+         FROM unnest($2::uuid[],$3::uuid[]) r(source_user,target_user)
+         LEFT JOIN abs_import_users b ON b.source_instance=$1 AND b.source_user=r.source_user
+         LEFT JOIN abs_import_users other ON other.source_instance=$1
+           AND other.target_user=r.target_user AND other.source_user<>r.source_user
+         LEFT JOIN users u ON u.user_id=r.target_user
+         LEFT JOIN library_grants g ON g.user_id=u.user_id AND g.library_id=$4")
+        .bind(instance).bind(sources).bind(targets).bind(library).fetch_all(conn).await?;
+    Ok(rows.into_iter().map(|row| (row.source_user, row)).collect())
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn record(
+async fn record<'a>(
     conn: &mut PgConnection,
     instance: Uuid,
     source_user: Uuid,
@@ -255,7 +271,8 @@ async fn record(
     book: &Book,
     media: &Media,
     target: &Target<'_>,
-    row: &Row<'_>,
+    row: &Row<'a>,
+    batch: &mut Batch<'a>,
     write: bool,
 ) -> Result<Value, sqlx::Error> {
     let mut evidence = json!({"source_user":source_user,"target_user":uid,"kind":row.kind,
@@ -268,13 +285,24 @@ async fn record(
     if let Some(reason) = row.invalid {
         return Ok(result(evidence, "conflict", reason));
     }
-    let mut matched =
-        find_receipt(conn, instance, source_user, book.id, row.kind, &row.key).await?;
-    if matched.is_none()
+    // Valid exact keys occur once per book. Duplicate progress, bookmark
+    // collisions and repeated history IDs have already been diagnosed.
+    let mut matched = match &mut batch.receipts {
+        Some(rows) => rows.remove(&(source_user, row.kind.into(), row.key.clone())),
+        None => find_receipt(conn, instance, source_user, book.id, row.kind, &row.key).await?,
+    };
+    if target.item.is_some()
+        && matched.is_none()
         && let Payload::Bookmark(_, time) = row.payload
         && let Some(old_key) = time.legacy_float().map(|value| value.to_string())
         && old_key != row.key
     {
+        // A legacy float alias may refer to another row in this same input.
+        // Read through to the transaction, including any earlier repairs.
+        if write {
+            batch.flush(conn).await?;
+            batch.receipts = None;
+        }
         matched = find_receipt(conn, instance, source_user, book.id, row.kind, &old_key)
             .await?
             .filter(|receipt| row.updated.is_some() && receipt.source_updated_ms == row.updated);
@@ -375,7 +403,7 @@ async fn record(
             "conflict",
             "SOURCE_RECORD_MEDIA_VERSION_UNPROVEN",
         ));
-    } else if !row.offset.is_some_and(|ms| ms <= media.source.duration) {
+    } else if row.offset.is_none_or(|ms| ms > media.source.duration) {
         return Ok(result(evidence, "conflict", "SOURCE_POSITION_OUT_OF_RANGE"));
     }
     evidence["history_from_progress"] = Value::Null;
@@ -383,7 +411,7 @@ async fn record(
         return Ok(result(evidence, "added", "NEW_TARGET_BOOK"));
     };
     let mut existing = match row.payload {
-        Payload::Progress(_) => {
+        Payload::Progress(_) if !target.new_item => {
             sqlx::query_scalar(
                 "SELECT EXISTS(SELECT FROM user_progress WHERE user_id=$1 AND item_id=$2)
                  OR EXISTS(SELECT FROM user_completion WHERE user_id=$1 AND item_id=$2)",
@@ -399,7 +427,9 @@ async fn record(
         .offset
         .and_then(|ms| projected_position(&media.source, target.current?, ms));
     let mut bookmark = None;
-    if let (Payload::Bookmark(..), Some(position)) = (&row.payload, position) {
+    if !target.new_item
+        && let (Payload::Bookmark(..), Some(position)) = (&row.payload, position)
+    {
         bookmark = sqlx::query_scalar(
             "SELECT b.bookmark_id FROM user_bookmarks b WHERE user_id=$1 AND item_id=$2 AND position=$3
              AND NOT EXISTS (SELECT FROM abs_import_listening r WHERE r.target_bookmark=b.bookmark_id)
@@ -429,30 +459,37 @@ async fn record(
     if listened.is_none() && position.is_none() {
         return Ok(result(evidence, "conflict", "TARGET_POSITION_UNRESOLVED"));
     }
-    if !existing {
-        match row.payload {
-            Payload::Progress(completed) => {
-                sqlx::query("INSERT INTO user_progress(user_id,item_id,revision,position) VALUES($1,$2,1,$3)")
-                    .bind(uid).bind(item).bind(position.map(Json)).execute(&mut *conn).await?;
-                sqlx::query("INSERT INTO user_completion(user_id,item_id,revision,completed) VALUES($1,$2,1,$3)")
-                    .bind(uid).bind(item).bind(completed).execute(&mut *conn).await?;
+    let (completed, note) = match row.payload {
+        Payload::Progress(completed) => (Some(completed), None),
+        Payload::Bookmark(note, _) => {
+            if !existing {
+                bookmark = Some(Uuid::new_v4());
             }
-            Payload::Bookmark(note, _) => {
-                let id = Uuid::new_v4();
-                sqlx::query("INSERT INTO user_bookmarks(bookmark_id,user_id,item_id,position,note) VALUES($1,$2,$3,$4,$5)")
-                    .bind(id).bind(uid).bind(item).bind(position.map(Json)).bind(note).execute(&mut *conn).await?;
-                bookmark = Some(id);
-            }
-            Payload::History(_) => {}
+            (None, Some(note))
         }
+        Payload::History(_) => (None, None),
+    };
+    batch.inserts.push(Addition {
+        source_user,
+        user_id: uid,
+        kind: row.kind,
+        source_key: row.key.clone(),
+        source_version: listened.is_none().then_some(layout.media_version_id),
+        source_record_id: row.native_id,
+        target_bookmark: bookmark,
+        source_updated_ms: row.updated,
+        source_book_ms: row.offset,
+        listened_ms: listened,
+        result: if existing { "preserved" } else { "imported" },
+        position,
+        completed,
+        note,
+    });
+    // Only a freshly inserted book is guaranteed to have no local records.
+    // On an existing book the next row may need to see this bookmark receipt.
+    if !target.new_item {
+        batch.flush(conn).await?;
     }
-    sqlx::query("INSERT INTO abs_import_listening
-        (source_instance,source_user,source_item,kind,source_key,source_version,source_record_id,target_bookmark,source_updated_ms,source_book_ms,listened_ms,result)
-        VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)")
-        .bind(instance).bind(source_user).bind(book.id).bind(row.kind).bind(&row.key)
-        .bind(listened.is_none().then_some(layout.media_version_id)).bind(row.native_id).bind(bookmark).bind(row.updated).bind(row.offset).bind(listened)
-        .bind(if existing { "preserved" } else { "imported" })
-        .execute(&mut *conn).await?;
     evidence["position"] = json!(position);
     evidence["target_bookmark"] = json!(bookmark);
     if let Payload::Progress(completed) = row.payload {
@@ -469,8 +506,53 @@ async fn record(
     ))
 }
 
+#[derive(Serialize)]
+struct Addition<'a> {
+    source_user: Uuid,
+    user_id: Uuid,
+    kind: &'static str,
+    source_key: String,
+    source_version: Option<Uuid>,
+    source_record_id: Option<Uuid>,
+    target_bookmark: Option<Uuid>,
+    source_updated_ms: Option<i64>,
+    source_book_ms: Option<i64>,
+    listened_ms: Option<i64>,
+    result: &'static str,
+    position: Option<Position>,
+    completed: Option<bool>,
+    note: Option<&'a str>,
+}
+
+struct Batch<'a> {
+    source_instance: Uuid,
+    source_item: Uuid,
+    item: Option<Uuid>,
+    receipts: Option<Receipts>,
+    inserts: Vec<Addition<'a>>,
+}
+
+impl Batch<'_> {
+    async fn flush(&mut self, conn: &mut PgConnection) -> Result<(), sqlx::Error> {
+        if self.inserts.is_empty() {
+            return Ok(());
+        }
+        sqlx::query(include_str!("../../../queries/import_listening.sql"))
+            .bind(self.source_instance)
+            .bind(self.source_item)
+            .bind(self.item)
+            .bind(Json(&self.inserts))
+            .execute(conn)
+            .await?;
+        self.inserts.clear();
+        Ok(())
+    }
+}
+
 #[derive(sqlx::FromRow)]
 struct Receipt {
+    source_user: Uuid,
+    kind: String,
     source_key: String,
     source_version: Option<Uuid>,
     target_bookmark: Option<Uuid>,
@@ -479,6 +561,56 @@ struct Receipt {
     listened_ms: Option<i64>,
     result: String,
     corrected_from_ms: Option<i64>,
+}
+
+type Receipts = BTreeMap<(Uuid, String, String), Receipt>;
+
+async fn book_receipts(
+    conn: &mut PgConnection,
+    bundle: &Bundle,
+    item: Uuid,
+    accounts: &BTreeMap<Uuid, Eligibility>,
+) -> Result<Option<Receipts>, sqlx::Error> {
+    let users: Vec<_> = bundle
+        .users
+        .iter()
+        .filter(|user| {
+            accounts
+                .get(&user.id)
+                .is_some_and(|check| check.issue(user).is_none())
+        })
+        .map(|user| user.id)
+        .collect();
+    if users.is_empty() {
+        return Ok(Some(BTreeMap::new()));
+    }
+    // More than one batch can contribute to a book over time. Never use a
+    // partial receipt set as proof of absence. Fall back to the full keys.
+    let rows = sqlx::query_as::<_, Receipt>(
+        "SELECT source_user,kind,source_key,source_version,target_bookmark,source_updated_ms,
+                source_book_ms,listened_ms,result,corrected_from_ms
+         FROM abs_import_listening
+         WHERE source_instance=$1 AND source_user=ANY($2) AND source_item=$3 LIMIT $4",
+    )
+    .bind(bundle.source_instance)
+    .bind(users)
+    .bind(item)
+    .bind(ROW_LIMIT as i64 + 1)
+    .fetch_all(conn)
+    .await?;
+    if rows.len() > ROW_LIMIT {
+        return Ok(None);
+    }
+    Ok(Some(
+        rows.into_iter()
+            .map(|row| {
+                (
+                    (row.source_user, row.kind.clone(), row.source_key.clone()),
+                    row,
+                )
+            })
+            .collect(),
+    ))
 }
 
 async fn find_receipt(
@@ -490,19 +622,19 @@ async fn find_receipt(
     key: &str,
 ) -> Result<Option<Receipt>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT source_key,source_version,target_bookmark,source_updated_ms,source_book_ms,listened_ms,result,corrected_from_ms
+        "SELECT source_user,kind,source_key,source_version,target_bookmark,source_updated_ms,source_book_ms,listened_ms,result,corrected_from_ms
          FROM abs_import_listening WHERE (source_instance,source_user,source_item,kind,source_key)=($1,$2,$3,$4,$5)")
         .bind(instance).bind(user).bind(item).bind(kind).bind(key).fetch_optional(conn).await
 }
 
 fn projected_position(source: &SourceLayout, timeline: &Timeline, ms: i64) -> Option<Position> {
-    let tracks: Vec<_> = timeline
-        .tracks
-        .iter()
-        .map(|track| (track.offset_ms, track.duration_ms))
-        .collect();
-    (tracks.len() == source.tracks.len()).then_some(())?;
-    timeline.at(source.position(&tracks, ms)?)
+    (timeline.tracks.len() == source.tracks.len()).then_some(())?;
+    timeline.at(source.position(ms, |index| {
+        timeline
+            .tracks
+            .get(index)
+            .map(|track| (track.offset_ms, track.duration_ms))
+    })?)
 }
 
 #[allow(clippy::too_many_arguments)]

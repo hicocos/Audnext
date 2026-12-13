@@ -1,13 +1,5 @@
-use std::{
-    error::Error as _,
-    fs::OpenOptions,
-    io::{self, Read},
-    net::IpAddr,
-    os::unix::fs::{OpenOptionsExt, PermissionsExt},
-    time::Duration,
-};
+use std::{error::Error as _, io, net::IpAddr, time::Duration};
 
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use lettre::{
     Address, Message,
     message::{
@@ -26,11 +18,15 @@ use ring::{
     rand::{SecureRandom, SystemRandom},
 };
 use serde::Serialize;
-use sqlx::{Connection, PgConnection};
+use sqlx::{Connection, PgConnection, types::Json};
 use tokio::time::timeout;
 use uuid::Uuid;
 
-use crate::{http::Runtime, mail_templates::Rendered, pg};
+use crate::{
+    http::Runtime,
+    mail_templates::Rendered,
+    pg::{self, reader_email},
+};
 
 pub(crate) const SEND_TIMEOUT: Duration = Duration::from_secs(10);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
@@ -41,30 +37,10 @@ pub(crate) struct Key(aead::LessSafeKey);
 
 impl Key {
     pub(crate) fn from_env() -> anyhow::Result<Option<Self>> {
-        let Some(path) = std::env::var_os("AB_SMTP_KEY_FILE") else {
+        let Some(raw) = crate::config::secret_key("AB_SMTP_KEY_FILE")? else {
             return Ok(None);
         };
-        let file = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NONBLOCK)
-            .open(path)
-            .map_err(|_| anyhow::anyhow!("could not open AB_SMTP_KEY_FILE"))?;
-        let metadata = file
-            .metadata()
-            .map_err(|_| anyhow::anyhow!("could not inspect AB_SMTP_KEY_FILE"))?;
-        anyhow::ensure!(
-            metadata.is_file() && metadata.permissions().mode() & 0o037 == 0,
-            "AB_SMTP_KEY_FILE must be a restricted regular file"
-        );
-        let mut contents = String::new();
-        file.take(256)
-            .read_to_string(&mut contents)
-            .map_err(|_| anyhow::anyhow!("could not read AB_SMTP_KEY_FILE"))?;
-        let invalid = || anyhow::anyhow!("AB_SMTP_KEY_FILE must contain a base64url 32-byte key");
-        anyhow::ensure!(contents.len() < 256, "AB_SMTP_KEY_FILE is too large");
-        let raw = URL_SAFE_NO_PAD
-            .decode(contents.trim())
-            .map_err(|_| invalid())?;
+        let invalid = || anyhow::anyhow!("could not initialize SMTP key");
         let key = aead::UnboundKey::new(&aead::AES_256_GCM, &raw).map_err(|_| invalid())?;
         Ok(Some(Self(aead::LessSafeKey::new(key))))
     }
@@ -154,12 +130,15 @@ pub(crate) struct Status {
     #[serde(flatten)]
     #[sqlx(flatten)]
     settings: Settings,
+    #[serde(flatten)]
+    #[sqlx(flatten)]
+    pub(crate) policy: reader_email::Policy,
     password_set: bool,
 }
 
 pub(crate) async fn status(conn: &mut PgConnection) -> Result<Status, pg::Error> {
     Ok(sqlx::query_as(
-        "SELECT enabled,from_address,host,port,security,auth,username,
+        "SELECT enabled,from_address,host,port,security,auth,username,registration_email_required,email_filter,
                 password_ciphertext IS NOT NULL AS password_set
          FROM smtp_settings WHERE singleton",
     )
@@ -170,15 +149,18 @@ pub(crate) async fn status(conn: &mut PgConnection) -> Result<Status, pg::Error>
 pub(crate) async fn update(
     conn: &mut PgConnection,
     settings: Settings,
+    registration_email_required: bool,
+    email_filter: Option<reader_email::EmailFilter>,
     keep_password: bool,
     ciphertext: Option<Vec<u8>>,
 ) -> Result<Option<Status>, pg::Error> {
     Ok(sqlx::query_as(
         "UPDATE smtp_settings
          SET enabled=$1,from_address=$2,host=$3,port=$4,security=$5,auth=$6,username=$7,
+             registration_email_required=$10,email_filter=coalesce($11,email_filter),
              password_ciphertext=CASE WHEN $8 THEN password_ciphertext ELSE $9 END
          WHERE singleton AND (NOT $1 OR NOT $6 OR CASE WHEN $8 THEN password_ciphertext ELSE $9 END IS NOT NULL)
-         RETURNING enabled,from_address,host,port,security,auth,username,
+         RETURNING enabled,from_address,host,port,security,auth,username,registration_email_required,email_filter,
                    password_ciphertext IS NOT NULL AS password_set",
     )
     .bind(settings.enabled)
@@ -190,6 +172,8 @@ pub(crate) async fn update(
     .bind(settings.username)
     .bind(keep_password)
     .bind(ciphertext)
+    .bind(registration_email_required)
+    .bind(email_filter.map(Json))
     .fetch_optional(conn).await?)
 }
 

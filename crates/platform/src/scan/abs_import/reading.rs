@@ -40,6 +40,7 @@ pub(super) struct SourceLayout {
     pub duration: i64,
     pub tracks: Vec<TrackSource>,
     pub fingerprint: Vec<u8>,
+    ordered: bool,
 }
 
 pub(super) struct Media {
@@ -165,8 +166,9 @@ pub(super) async fn inspect(
         .iter()
         .map(|c| (c.start.legacy_float(), c.end.legacy_float(), &c.title))
         .collect();
-    let layout = |duration, tracks| SourceLayout {
+    let layout = |duration, tracks: Vec<TrackSource>| SourceLayout {
         fingerprint: catalog::digest(&("abs-media-v1", duration, &tracks, &chapters)),
+        ordered: tracks.is_sorted_by_key(|track| track.offset_ms),
         duration,
         tracks,
     };
@@ -209,19 +211,25 @@ pub(super) async fn inspect(
 }
 
 impl SourceLayout {
-    pub fn position(&self, target: &[(i64, i64)], ms: i64) -> Option<i64> {
+    pub fn position(&self, ms: i64, target: impl Fn(usize) -> Option<(i64, i64)>) -> Option<i64> {
         if ms > self.duration || ms < 0 {
             return None;
         }
         if ms == self.duration {
-            return target.last().map(|(start, span)| start + span);
+            return target(self.tracks.len().checked_sub(1)?).map(|(start, span)| start + span);
         }
-        let index = self
-            .tracks
-            .iter()
-            .rposition(|track| track.offset_ms <= ms)?;
+        let index = if self.ordered {
+            self.tracks
+                .partition_point(|track| track.offset_ms <= ms)
+                .checked_sub(1)?
+        } else {
+            // Tiny adjacent tracks can overlap within the source's 1 ms tolerance.
+            self.tracks
+                .iter()
+                .rposition(|track| track.offset_ms <= ms)?
+        };
         let within = ms - self.tracks[index].offset_ms;
-        let &(start, span) = target.get(index)?;
+        let (start, span) = target(index)?;
         (within < span).then_some(start + within)
     }
 
@@ -231,7 +239,8 @@ impl SourceLayout {
         timeline: &[(i64, i64)],
         millis: fn(&Seconds) -> Option<i64>,
     ) -> Option<Vec<media::Chapter>> {
-        let project = |seconds| self.position(timeline, millis(seconds)?);
+        let project =
+            |seconds| self.position(millis(seconds)?, |index| timeline.get(index).copied());
         book.media
             .chapters
             .iter()
@@ -438,7 +447,7 @@ impl Media {
             data: Prepared {
                 files: Vec::new(),
                 source_stamps: Vec::new(),
-                sidecar: None,
+                sidecars: Vec::new(),
                 cover_source: None,
                 tracks,
                 duration: Some(duration),

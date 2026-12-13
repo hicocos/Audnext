@@ -172,61 +172,50 @@ pub(super) async fn finish_verification(
         }
     }
 
-    let mut check = Vec::new();
     for (hash, size) in &faults {
         let key = (hash.as_slice(), *size);
-        let Some(stamp) = verified.get(&key) else {
-            // Preserve a confirmed fault and the worker's original storage
-            // error. An otherwise successful observation needs a new attempt.
-            if write_failed.contains(&key) {
-                continue;
-            }
+        // Keep a confirmed fault on a failed write. An unchecked object with
+        // a newly reported fault needs a fresh verification attempt.
+        if !verified.contains_key(&key) && !write_failed.contains(&key) {
             return Err(Error::Scan("TRACK_STORE_CHANGED"));
-        };
-        sqlx::query("DELETE FROM version_snapshot_faults WHERE sha256=$1 AND size_bytes=$2")
-            .bind(hash)
-            .bind(size)
-            .execute(&mut *conn)
-            .await?;
-        sqlx::query(
-            "UPDATE media_contents SET snapshot_cache_key=gen_random_uuid()
-             WHERE sha256=$1 AND size_bytes=$2",
-        )
-        .bind(hash)
-        .bind(size)
-        .execute(&mut *conn)
-        .await?;
-        check.push((hash.as_slice(), *size, *stamp));
+        }
+    }
+    if verified.is_empty() {
+        return Ok(());
     }
 
-    let installed = if verified.is_empty() {
-        Vec::new()
-    } else {
-        let (hashes, sizes): (Vec<_>, Vec<_>) = verified.keys().copied().unzip();
-        sqlx::query_as::<_, (Vec<u8>, i64)>(
-            "UPDATE media_contents c SET snapshot_installed=true, snapshot_recheck_required=false,
-                snapshot_cache_key=CASE WHEN c.snapshot_recheck_required THEN gen_random_uuid() ELSE c.snapshot_cache_key END
-             FROM unnest($1::bytea[],$2::bigint[]) AS t(sha256,size_bytes)
-             WHERE c.sha256=t.sha256 AND c.size_bytes=t.size_bytes AND c.snapshot_installed IS DISTINCT FROM true
-             RETURNING c.sha256,c.size_bytes",
-        )
-        .bind(hashes)
-        .bind(sizes)
-        .fetch_all(&mut *conn)
-        .await?
-    };
-    check.extend(installed.iter().map(|(hash, size)| {
-        let key = (hash.as_slice(), *size);
-        (key.0, key.1, verified[&key])
-    }));
+    // One object can be shared by multiple tracks and editions. Clear only
+    // verified faults and rotate each affected validator once, even when
+    // several versions reported the same loss.
+    let (hashes, sizes): (Vec<_>, Vec<_>) = verified.keys().copied().unzip();
+    let changed: Vec<(Vec<u8>, i64)> = sqlx::query_as(
+        "WITH checked AS MATERIALIZED (
+             SELECT * FROM unnest($1::bytea[],$2::bigint[]) AS t(sha256,size_bytes)
+         ), repaired AS (
+             DELETE FROM version_snapshot_faults f USING checked t
+             WHERE f.sha256=t.sha256 AND f.size_bytes=t.size_bytes
+             RETURNING f.sha256,f.size_bytes
+         )
+         UPDATE media_contents c SET snapshot_installed=true, snapshot_recheck_required=false,
+             snapshot_cache_key=CASE WHEN c.snapshot_recheck_required OR r.sha256 IS NOT NULL
+                 THEN gen_random_uuid() ELSE c.snapshot_cache_key END
+         FROM checked t LEFT JOIN (SELECT DISTINCT sha256,size_bytes FROM repaired) r USING(sha256,size_bytes)
+         WHERE c.sha256=t.sha256 AND c.size_bytes=t.size_bytes
+           AND (c.snapshot_installed IS NOT TRUE OR c.snapshot_recheck_required OR r.sha256 IS NOT NULL)
+         RETURNING c.sha256,c.size_bytes",
+    )
+    .bind(hashes)
+    .bind(sizes)
+    .fetch_all(&mut *conn)
+    .await?;
 
     // Both first installations and repairs remain private until the files
     // still match the observations after any database lock wait.
     let dir = media_dir();
-    if check
-        .into_iter()
-        .any(|(hash, size, stamp)| !objects::matches_stamp(&objects::path(&dir, hash, size), stamp))
-    {
+    if changed.iter().any(|(hash, size)| {
+        let stamp = verified[&(hash.as_slice(), *size)];
+        !objects::matches_stamp(&objects::path(&dir, hash, *size), stamp)
+    }) {
         return Err(Error::Scan("TRACK_STORE_CHANGED"));
     }
     Ok(())

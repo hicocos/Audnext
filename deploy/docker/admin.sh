@@ -14,7 +14,7 @@ case "${1:-help}" in
         fi
         exec /opt/audiobook/bin/audiobook-api add-library "$@"
         ;;
-    bootstrap-user|admin-enrollment|account-reset|register-root)
+    bootstrap-user|account-reset|register-root)
         exec /opt/audiobook/bin/audiobook-api "$@"
         ;;
     help)
@@ -22,7 +22,6 @@ case "${1:-help}" in
 Usage: docker compose run --rm admin COMMAND
 
   bootstrap-user USERNAME [--operator]              Read the password from stdin
-  admin-enrollment USERNAME                         Issue an administrator enrollment code
   account-reset USERNAME                            Issue a password reset code
   add-library USERNAME DISPLAY_NAME [PATH]           Add a book library and register its source
   register-root LIBRARY_ID PATH [--trust-local-moves]

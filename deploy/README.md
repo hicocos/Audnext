@@ -7,7 +7,8 @@
 | 功能 | 入口 |
 | --- | --- |
 | 登录、轮换、退出 | `POST /api/v1/auth/login`、`POST /api/v1/auth/refresh`、`POST /api/v1/auth/logout` |
-| 设备 | `GET /api/v1/devices`、`POST /api/v1/devices/{device_id}/revoke` |
+| 设备 | `GET /api/v1/devices`、`POST /api/v1/devices/{device_id}/revoke`、`DELETE /api/v1/devices/{device_id}` |
+| 分组与日志 | `/api/v1/admin/groups`、`/api/v1/admin/events`、`/api/v1/admin/events/policy` |
 | 授权书库 | `GET /api/v1/libraries`、`GET /api/v1/libraries/{library_id}` |
 | 运维 | `GET /api/v1/ops/maintenance`、`GET /metrics` |
 | API 与 worker 的进程探针 | `GET /healthz`、`GET /readyz`。Nginx 转发 API 探针给本机，worker 探针从本机独立访问。 |
@@ -17,6 +18,27 @@
 部署目标为 Debian 13（amd64）、PostgreSQL 17 和 Nginx。从源码部署时，使用 Rust 1.96.0 和 Node.js 24.23.0，在仓库根目录运行 `cargo build --release --locked --workspace` 及 `bash web/build.sh "$PWD/web/dist"`。服务端依赖固定在 [Cargo.lock](../Cargo.lock)，版本、来源及许可见[依赖表](dependencies.tsv)。构建后用同一提交的 API、worker、Web 静态文件和数据库迁移部署。
 
 在仓库根目录执行 `export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}"`，让下列命令使用同一编译产物目录。
+
+## 升级到 0049
+
+备份当前数据库、服务配置和密钥、媒体卷、原始目录以及完整的旧发布。暂停写入并排空全部 API 与 worker 后，使用新发布执行下方迁移与授权命令，重新生成 Nginx 配置并一起更新 Web、API 和 worker。先核对两个就绪探针，再开放写入。回退时需恢复配套的数据库、密钥和旧发布。
+
+- [0037](../migrations/0037_library_administration.sql) 提供用户组、目录绑定和日志保留策略。
+- [0038](../migrations/0038_invitations_and_avatars.sql) 与 [0039](../migrations/0039_registration_email.sql) 保留旧邀请和既有账号，新增邀请批次、头像和可选的注册邮箱验证。原站已有仅大小写不同的用户名时，保留这两个账号的原拼写登录。新注册的用户名忽略大小写后必须唯一。
+- [0040](../migrations/0040_default_access_group.sql) 新建内置默认角色组。存在同名组时将为内置组添加后缀。原开放注册的默认书库会转为该组的浏览及收听授权，原有账号不自动入组。新建书库时默认授权内置组，可取消勾选。
+- [0041](../migrations/0041_group_limits.sql) 把原站点的八项限额复制到每个组，后续独立编辑。没有角色组的账号使用内置组限额，原有个人权限不变。
+- [0042](../migrations/0042_record_cleanup.sql) 增加按权限手动清理记录的支持。迁移不删除现有记录。重跑授权脚本后再启动新 API 和 worker。
+- [0043](../migrations/0043_audiobook_recognition.sql) 增加元数据来源顺序和副标题设置。已有卷序保留为手工值。
+- [0044](../migrations/0044_global_scanner_subtitle.sql) 将副标题拆分改为全站设置。所有已有书库都开启时继承开启，其余情况默认关闭。旧值保留在 `libraries.parse_subtitle` 供核对。站点管理员可在「站点规则与配额 → 扫描设置」修改。各书库独立管理元数据来源顺序。升级前请检查直接含有音频的父目录和原先独立入库的 CD 分盘，执行迁移和授权后重扫书库，详见[识别规则与升级说明](../docs/audiobook-scanning.md)。
+- [0045](../migrations/0045_membership_rewards.sql) 增加积分任务、续期优惠和每日领取约束。保持原开关、费率、余额和期限，新增奖励和优惠默认均为 0。迁移会为播放记录增加索引，大型站点应预留时间与空间。重新运行授权脚本后再启动新版服务。
+- [0046](../migrations/0046_geetest.sql) 增加极验配置与一次性验证记录，默认关闭。重新执行授权脚本，并更新 API、worker、网页及 Nginx 模板。已有站点信息和账号保持不变。
+- [0047](../migrations/0047_user_email_filter.sql) 增加[用户邮箱限制](../docs/accounts.md#邮件)，默认关闭。迁移后重跑授权脚本，更新 API、worker 和网页。已绑定的邮箱和通知偏好保持不变。
+- [0048](../migrations/0048_remove_featured_books.sql) 删除精选专题关联表及其索引。升级前请备份专题数据。书目、音频、收听记录和历史审计均保留。
+- [0049](../migrations/0049_catalog_lookup.sql) 更新版本可用性视图，为未安装的媒体副本和按入库时间查找版本建立索引。建索引时会读取现有表，升级前给数据库和 WAL 预留空间。这个版本保留已有的书目、音轨和播放回执。
+
+新版 worker 可以执行升级前排队的 HLS 任务。新窗口只记录目标音轨和版本签名，缓存键随之变化，首次访问可能需要重新生成。新版 API 能读旧的完整播放回执，新回执使用媒体版本引用。请一起更新 API 和 worker，回退请使用升级前的配套备份。测试和测量方法见[后端验证指南](../docs/backend.md)。
+
+可选的 `AB_SCAN_BASE_DIR` 用于管理员目录选择器。应只指向受控的原始有声书挂载，不要放置密钥、数据库、备份或转码缓存。未配置时已登记的根仍能扫描。登录后可按[账号说明](../docs/accounts.md)使用用户组、邀请与日常日志保留策略。
 
 ## PostgreSQL 初始化、授权和升级
 
@@ -38,7 +60,7 @@ GRANT CONNECT ON DATABASE audiobook TO ab_api, ab_worker;
 REVOKE CREATE ON SCHEMA public FROM PUBLIC;
 ```
 
-用部署的密码或等效认证填充只读 DSN 秘密文件。所有 DSN 指向同一数据库，API 只持有 API DSN，worker 只持有 worker DSN，迁移凭据只供维护命令使用。样例和资源限额见 [stage2.env.example](stage2.env.example)。部署进程需按实际实例数更新 PostgreSQL 的角色连接限制和样例中的实例预算。迁移命令使用专用直连，不进入 API/worker 业务池。
+用部署的密码或等效认证填充只读 DSN 秘密文件。每个文件最多 128 KiB，可通过挂载的符号链接指向普通文件。所有 DSN 指向同一数据库，API 只持有 API DSN，worker 只持有 worker DSN，迁移凭据只供维护命令使用。样例和资源限额见 [service.env.example](service.env.example)。部署进程需按实际实例数更新 PostgreSQL 的角色连接限制和样例中的实例预算。API 和 worker 连接池在会话内关闭 PostgreSQL JIT，以减少短查询的编译时间。数据库全局设置保持不变。迁移命令使用专用直连，不进入 API/worker 业务池。
 
 ```bash
 export AB_MIGRATE_DATABASE_URL_FILE=/run/audiobook-secrets/migration-dsn
@@ -51,29 +73,50 @@ psql -h 127.0.0.1 -U ab_owner -d audiobook -v ON_ERROR_STOP=1 \
 
 从空库迁移和从已有版本升级均使用上述入口。SQLx 在 PostgreSQL 上取得同库 advisory lock，逐版事务应用并检查账本的校验和。持久迁移 [0001](../migrations/0001_identity_and_libraries.sql) 建立用户、设备、书库和授权，[0002](../migrations/0002_credentials_and_availability.sql) 增加凭据和书库状态，[0003](../migrations/0003_catalog_order.sql) 建立分页所需的 ICU 排序规则和复合索引，[0004](../migrations/0004_scanning_and_catalog.sql) 建立扫描任务、根、媒体版本、书目与书架，[0005](../migrations/0005_scan_location_claims.sql) 保留腾空位置的历史与当前路径归属。迁移和授权脚本可分别重跑。API 的 `/readyz` 校验迁移账本及当前角色所需的查询、插入和列更新权限，缺少权限时返回 503，应用授权后自动恢复。worker 校验迁移账本及独立工作角色的扫描授权，缺少权限时停止领取。升级后确认 API 和 worker 均已就绪。回退前核对目标二进制与迁移账本是否兼容。
 
-引导用户通过终端读密码，或使用秘密管理器将一行密码送到程序标准输入。无参启动只运行服务。重复引导同名用户将失败并保留原账号和权限。为运营账号增加 `--operator`，书库授权独立分配。
+### 创建首位管理员
+
+首次安装时，用迁移角色执行一次以下命令。密码从标准输入读取，长度为 12 至 1,024 个字符。已初始化的站点会拒绝再次创建首位管理员。
 
 ```bash
-read -r -s -p 'Initial password: ' initial_password; printf '\n'
-printf '%s\n' "$initial_password" | "$CARGO_TARGET_DIR/release/audiobook-api" bootstrap-user reader
+read -r -s -p '设置管理员密码' initial_password
+printf '\n'
+printf '%s\n' "$initial_password" | "$CARGO_TARGET_DIR/release/audiobook-api" bootstrap-user admin --operator
 unset initial_password
-# 运维账号使用同一输入方式，将命令末尾改为 bootstrap-user monitor --operator。
 ```
 
-首次管理员初始化使用 `bootstrap-user USERNAME --operator`。先为所有 API 实例配置持久的 `AB_MFA_KEY_FILE`，文件内容是 32 字节随机密钥的无填充 Base64URL 编码，仅授权服务账号读取。以迁移角色运行 `audiobook-api admin-enrollment USERNAME` 获取一次性绑定码，通过私密渠道交给管理员，在登录页「绑定或恢复管理员验证器」完成绑定。
+登录后可在[管理后台绑定目录](#用网页绑定入库目录)并邀请读者。也可在已准备好根标记的目录上运行 `audiobook-api add-library admin '示例书库' "$root_dir"`，同时创建书库并授予该管理员管理权限。创建普通读者时使用 `bootstrap-user USERNAME`，书库授权另行分配。
 
-以有权管理书库的数据库维护身份在 `psql` 中创建和授权首个书库。
+忘记密码时，用迁移角色运行 `audiobook-api account-reset USERNAME` 签发一次性恢复码，再在登录页点击「忘记密码」，设置至少 9 个字符的新密码。
+
+## 邀请码密钥
+
+源码 Docker Compose 安装会将独立的 `invite-key` 自动保存在 `api-secrets` 卷。原生部署请给每个 API 实例配置相同的 `AB_INVITE_KEY_FILE`，文件内为 32 个随机字节的无填充 Base64URL 编码。可以在受保护的密钥目录内一次性生成，并把文件设为仅 API 账号可读。
+
+```bash
+(umask 077; set -C; python3 -c 'import secrets; print(secrets.token_urlsafe(32))' > invite-key)
+```
+
+请将此密钥与数据库配套备份。它决定能否再次复制未用的邀请码，注册验证码也用它进行校验。未配置时单个进程使用临时密钥。重启或换钥后，已经发给读者的邀请码仍可注册，但无法从原批次还原明文，尚未提交的邮箱验证码需重发。多实例部署务必共享同一把持久密钥。
+
+## 极验配置
+
+极验为可选功能。启用前为所有 API 实例提供相同的持久密钥。默认从已有的 `AB_INVITE_KEY_FILE` 派生独立用途的加密密钥。也可在首次保存前指定单独的 `AB_GEETEST_KEY_FILE`，格式与邀请密钥相同，保存为受限的 32 字节随机密钥文件。它用于保护数据库中的极验密钥，实际的 `captcha_key` 通过管理后台填写。请单独备份所用密钥文件，切换密钥后须重新填写凭据。worker 无需访问极验密钥。
+
+网页在独立沙箱中加载极验。启用注册或注册邮件验证时，读者开始填写注册表单后会提前加载对应的验证组件。登录和重设密码时，服务端确认需要验证后才会加载。请使用新版 `render-nginx.py` 和 `nginx.conf.in`，仅对验证子页面允许所需的外部资源。上层代理应保留验证子页面的响应头和 `X-Avatar-Upload` 请求头，并为头像上传禁用请求体落盘。API 需能通过 HTTPS 访问 `gcaptcha4.geetest.com`，主机时间应准确。启用第三方服务前请核对[极验数据说明](https://docs.geetest.com/gt4/compliance)和站点隐私告知。
+
+站点管理员用正确密码登录时自动免验，可以在管理后台关闭总开关。旧版已保存的凭据可直接点击「验证并保存」复验，复验前不能新增场景分配。紧急情况下也可用迁移所有者在当前站点数据库执行以下语句，然后刷新登录页。此操作保留凭据和场景，旧上传凭证随配置版本失效。
 
 ```sql
-INSERT INTO libraries (name, availability) VALUES ('示例书库', 'unknown')
-RETURNING library_id AS new_library_id \gset
-INSERT INTO library_grants (user_id, library_id, can_read)
-SELECT user_id, :'new_library_id'::uuid, true FROM users WHERE username = 'reader';
+UPDATE geetest_settings SET enabled=false,revision=revision+1 WHERE singleton AND enabled;
 ```
+
+[验证方式和操作步骤](../docs/accounts.md#极验人机验证)
 
 ## SMTP 投递
 
-迁移 0032 默认停用 SMTP。启用密码认证前，为这个安装生成一个独立的随机 32 字节密钥，以无填充的 Base64URL 保存在受限的普通文件中。使用 `0600`，或在 API 与 worker 共用受限读组时使用 `0640`。原生服务通过 `AB_SMTP_KEY_FILE` 指向密钥文件。OCI 部署可在发行工具中使用 `compose --smtp` 挂载同一把密钥，详见 [Compose 邮件配置](stage8/README.md#配置邮件通知)。两个服务使用同一个持久密钥，迁移进程无需读取。请单独保留密钥备份，恢复数据库时使用与密文匹配的密钥。更换密钥后，可使用管理员接口重新保存 SMTP 密码。
+「邮件与模板 → 注册时验证邮箱」默认关闭。启用该选项需要已开启发信服务，可与邀请制并用。注册验证码在邮件服务器确认接收后才会提示发送成功。
+
+迁移 0032 默认停用 SMTP。启用密码认证前，为这个安装生成一个独立的随机 32 字节密钥，以无填充的 Base64URL 保存在受限的普通文件中。使用 `0600`，或在 API 与 worker 共用受限读组时使用 `0640`。原生服务通过 `AB_SMTP_KEY_FILE` 指向密钥文件。OCI 部署可在发行工具中使用 `compose --smtp` 挂载同一把密钥，详见 [Compose 邮件配置](ops/README.md#配置邮件通知)。两个服务使用同一个持久密钥，迁移进程无需读取。请单独保留密钥备份，恢复数据库时使用与密文匹配的密钥。更换密钥后，可使用管理员接口重新保存 SMTP 密码。
 
 管理员通过 `/api/v1/admin/smtp` 读取和保存设置。`tls` 从建立连接时启用 TLS，`starttls` 要求服务器完成加密升级。两种模式都校验证书和 SMTP 主机名，使用系统 CA 存储。按服务商要求填写主机与端口。阿里云 DirectMail 支持 465 端口直接 TLS，也支持 80 端口强制 STARTTLS。用户名留空时使用发件地址。保存时省略 `password` 会保留当前密码，非空字符串会替换，显式 `null` 会清除。清除时如使用认证，同一次请求需关闭 `enabled` 或 `auth`。读取只返回 `password_set`。[阿里云 SMTP 文档](https://www.alibabacloud.com/help/en/direct-mail/user-guide/send-emails-using-smtp)
 
@@ -81,7 +124,7 @@ SELECT user_id, :'new_library_id'::uuid, true FROM users WHERE username = 'reade
 
 ## HTTPS 启停与日常检查
 
-网页播放器默认使用同源 HTTPS 入口。读者登录后可按书库播放权限创建会话并读取音频。原生 App 与读者媒体探针使用独立的 mTLS 端口。按 [App 入口与下载组](stage8/README.md#app-播放入口与下载组) 配置设备证书、私有 socket 和书库下载权限。
+网页播放器默认使用同源 HTTPS 入口。读者登录后可按书库播放权限创建会话并读取音频。原生 App 与读者媒体探针使用独立的 mTLS 端口。按 [App 入口与下载组](ops/README.md#app-播放入口与下载组) 配置设备证书、私有 socket 和书库下载权限。
 
 向各服务环境注入相应 DSN 文件、容量参数和 API 的公开 HTTPS origin，若入口使用非 443 端口须写进 origin。证书和密钥路径由运维注入并限制读取权限，静态和内部媒体目录需允许 Nginx worker 读取。运行目录须提前创建。按下文创建并授权媒体目录后再启动服务。下面的 shell 命令展示单机受控运行方式，持久托管时由进程管理器分别维护 PID、环境和标准输出。
 
@@ -109,7 +152,7 @@ kill -TERM "$api_pid"; wait "$api_pid"
 nginx -c /run/audiobook-nginx/nginx.conf -s quit
 ```
 
-Nginx 的健康路由只允许回环探针访问。主机名可解析到多个地址时，从本机运行的探针用 `curl --resolve audiobook.example:443:127.0.0.1` 访问。用 Web 页登录 reader，查看授权书库和设备，刷新会话后退出。运维通过 `audiobook-api metrics-token` 签发监控令牌，使用秘密管理器保存，调用 `/metrics` 时将 Authorization header 从受限文件注入。API 的结构化日志保留请求 ID、模板化路由、状态、分级原因和耗时，Nginx 访问日志保留关联 ID 和状态，指标使用固定标签。worker 以独立池和探针验证数据库及迁移，探测失败指数退避，达到配置上限后按该上限重试。API 和 worker SIGTERM 后进入排空，现有工作按同一截止时间完成，探针在监听关闭前报告未就绪。API 进程另保留至多 100 ms 的运行时关闭时间。
+Nginx 的健康路由只允许回环探针访问。主机名可解析到多个地址时，从本机运行的探针用 `curl --resolve audiobook.example:443:127.0.0.1` 访问。用 Web 页登录测试读者账号，查看授权书库和设备，刷新会话后退出。运维通过 `audiobook-api metrics-token` 签发监控令牌，使用秘密管理器保存，调用 `/metrics` 时将 Authorization header 从受限文件注入。API 的结构化日志保留请求 ID、模板化路由、状态、分级原因和耗时，Nginx 访问日志保留关联 ID 和状态，指标使用固定标签。worker 以独立池和探针验证数据库及迁移，探测失败指数退避，达到配置上限后按该上限重试。API 和 worker SIGTERM 后进入排空，现有工作按同一截止时间完成，探针在监听关闭前报告未就绪。API 进程另保留至多 100 ms 的运行时关闭时间。
 
 Nginx 模板的体积数字需和 `AB_HTTP_BODY_BYTES` 一起设置，代理时限需大于 API 请求时限。模板默认每 IP 登录 8 次/秒并允许有限突发，单来源超限返回 429。Nginx 全站连接、API 全局并发或等待额度、密码校验池等共享资源不足时返回 503。两种状态均带 `Retry-After`。API 指标将 503 记为 `error`，Nginx 记录含 429 在内的入口限流结果并保留请求 ID。
 
@@ -120,6 +163,17 @@ Nginx 模板的体积数字需和 `AB_HTTP_BODY_BYTES` 一起设置，代理时�
 内部媒体前缀由 Nginx 拒绝直访。直接播放及会话见下文。
 
 ## 扫描与书库
+
+### 用网页绑定入库目录
+
+将 API 的 `AB_SCAN_BASE_DIR` 指向专用绝对路径，例如 `/srv/audiobook/originals`。API 和 worker 必须看到相同的只读目录与文件系统身份。为 API 提供列目录、遍历子目录和读取标记的权限，worker 还需能读取音频和封面。在根目录准备一次 `.audiobook-root`，文件内容为独立 UUID，保留已有标记。配置变更后重启对应服务。
+
+1. 例如在 `originals/文学/刘慈欣/三体{张三}/` 放入 `0001 科学边界.mp3`、`0002 台球.mp3` 和可选的 `cover.jpg`、`desc.txt`。由文件系统的管理者放入文件。网页扫描不会上传、删除或改写原件。
+2. 打开「管理后台 → 扫描入库」，选择书库后点「绑定目录」，或点「新建书库并绑定目录」。在上例中选择「文学」，确认显示的绝对路径。若要分配多座书库，为每座书库选择互不重叠的目录。
+3. 未单独放置标记的子目录可继承配置根的 UUID。服务另行校验子目录的设备号与 inode。预览后目录被替换时，需重新选择再绑定。目录选择器不跟随符号链接，不接受上级路径、隐藏目录或跨挂载路径。
+4. 点「开始扫描」。一座书库有多个绑定时可选其中一个或全部目录。新书默认发布策略在「扫描设置」中查看。任务详情显示检查的文件、复用缓存、音频解析和更新数量。没有变化的自动扫描默认收起，完整历史仍可展开。已有入库记录或扫描正在进行时禁止解除绑定。
+
+### 命令行登记已有书库
 
 安装 FFprobe。媒体探测使用 Debian FFmpeg/FFprobe 7.1.5-0+deb13u1 实测。worker 可通过 `AB_FFPROBE` 指定受控路径。使用支持 `openat2` 的 Linux。worker 以独立用户运行，给其原始目录和文件只读权限，并单独给封面目录写权限。API 读取封面文件属性，Nginx 读取封面字节，三者的媒体派生目录配置应一致。
 
@@ -136,9 +190,9 @@ chmod 0444 "$root_dir/.audiobook-root"
 
 同一注册命令可重跑。根以设备、目录 inode 和磁盘 UUID 标记共同验证，拒绝重叠根。部署重挂载后如设备号或目录 inode 有变化，先对照挂载和备份确认身份，由维护角色更新该根的身份并递增代次，再重扫。已验证具备可信 inode 和 birth time 的本地文件系统，可在首次注册时显式启用 `--trust-local-moves`。自动关联限同根，要求已完成本轮覆盖，并基于设备号、inode 及其出生时间、相同有序强内容及章节布局确认唯一来源和唯一目的地。旧位置可以被其他已验证的文件占用。旧路径仍指向原文件或同一文件拥有多个候选目的地时，新增路径登记为独立书目。整轮统一裁决连贯移动和路径互换。整根目录覆盖复查在事务外执行，事务内通过扫描代次和涉及的位置、音轨及侧边文件检查保护提交。扫描入口拒绝符号链接和扫描根下的其他挂载。跨根导入产生独立书目。完成本轮根覆盖后，可由唯一可信移动来源接管已确认腾空的路径。目标在同一轮被腾空并复用时也保留旧书目与版本历史。覆盖中断时，候选移动延至后续完整扫描裁决，原书目继续保留。
 
-通过 `library_grants.can_manage` 授予扫描与编辑操作权限。管理员可在 Web 选择书库和模式提交，也可调用 `POST /api/v1/jobs` 发送 `{"type":"scan","library_id":"…","mode":"full"}`，并提交至少 16 字符的 `Idempotency-Key`。轮询返回 ID 的任务接口读取文件进度。全量与增量均检查根覆盖和指纹，并复用稳定探测结果。文件事件提示排队，周期核对覆盖漏报。默认 900 秒，可通过 `AB_SCAN_RECONCILE_SECONDS=0` 暂停自动入队。取消会等媒体进程回收后确认终态。有关作业查询、取消、重试、书架和元数据的路径见 [OpenAPI](../api/openapi.json)。
+扫描要求 `library_grants.can_manage`，书目编辑与发布可分别授权。管理员可在 Web 选择书库和模式提交，也可调用 `POST /api/v1/jobs` 发送 `{"type":"scan","library_id":"…","mode":"full"}`，并提交至少 16 字符的 `Idempotency-Key`。请求中可加 `root_id` 限制本次范围。轮询返回 ID 的任务接口读取文件进度。全量与增量均检查根覆盖和指纹，并复用稳定探测结果。文件事件提示排队，周期核对覆盖漏报。默认 900 秒，可通过 `AB_SCAN_RECONCILE_SECONDS=0` 暂停自动入队。取消会等媒体进程回收后确认终态。有关作业查询、取消、重试、书架和元数据的路径见 [OpenAPI](../api/openapi.json)。
 
-书库根下独立音频各成一本。在子目录内，共享直接父目录的音频成一本，按 NFC、Unicode case folding、数字自然顺序、原始路径排序。单文件书使用 `<stem>.book.json` 和 `<stem>.jpg/png`，目录书使用 `book.json` 和 `cover.jpg/png`。下面的例子使用整书毫秒，侧边章节完整替换内嵌章节。
+书库根下独立音频各成一本。目录书按 Audiobookshelf 2.38 的分组规则收录，支持分盘目录、作者和系列目录、`书名{演播者}` 目录和分集音频标签。请先阅读[有声书识别与整理](../docs/audiobook-scanning.md)，尤其要避免把散放的音频留在含多本书的作者目录中。单文件书使用 `<stem>.book.json` 和同名封面，目录书使用 `book.json` 和 `cover.jpg` 等封面。支持 JPEG、PNG 和 WebP。下面的例子使用整书毫秒，侧边章节完整替换内嵌章节。
 
 ```json
 {
@@ -156,9 +210,9 @@ chmod 0444 "$root_dir/.audiobook-root"
 }
 ```
 
-字段优先级依次为人工、侧边文件、按轨序首个提供该字段的音频标签和目录。外部提供器按原范围后续启用。书目详情的 `metadata_sources` 返回展示字段来源。管理员 PATCH 以 `expected_revision` 校验竞争，幂等重放返回原确认。作者、演播者和系列的手工编辑沿用契约中的现有实体 ID，空数组可清空该项。封面从侧边 JPEG 或 PNG 选取，JPEG 优先，完整解码通过后在派生目录保存不可变字节，由 Nginx 在每次授权成功后发送。封面缓存独立于原媒体，需与数据库恢复点配对保留。
+人工编辑及原生侧边文件始终优先。其余六种来源可在「扫描设置 → 有声书识别」中按书库排序。默认先取 ABS 元数据文件、OPF、文本和 NFO，再读取排序后第一轨的音频标签和目录结构。书目详情的 `metadata_sources` 返回展示字段来源。管理员 PATCH 以 `expected_revision` 校验竞争，幂等重放返回原确认。作者、演播者和系列的手工编辑沿用契约中的现有实体 ID，空数组可清空该项。封面优先选择书目录中的图片，缺失时从音轨提取内嵌图片。通过校验后在派生目录保存 JPEG 或 PNG，由 Nginx 在每次授权成功后发送。封面缓存独立于原媒体，需与数据库恢复点配对保留。
 
-更新扫描服务时，停止旧 API 和 worker，应用迁移及授权后启动新 release。新版按新的探测缓存键写入，用仍匹配的旧版成功结果加速重扫。首次 full 或 incremental 会自动重新探测旧版的负面条目，包括曾被工具故障误判的文件。FFprobe 正常启动并以结构化输入错误报告无效数据或 EOF 时，稳定坏文件进入新版缓存，后续书目继续扫描。无变化重扫可复用该结果。FFprobe 启动、依赖加载或协议异常时，任务可通过 `FFPROBE_UNAVAILABLE` 识别。恢复工具后可重试原任务或提交新扫描，同一份文件会重新探测。若 FFprobe 报告结构化 I/O 错误，扫描会记录 `PROBE_IO_RETRY` 并继续处理其他文件。此类结构化输入错误每轮尝试一次，后续由文件提示、周期核对或手动扫描复查。探测超时按扫描任务退避策略处理。
+更新扫描服务时，停止旧 API 和 worker，应用迁移及授权后启动新 release。新版使用 v4 探测缓存键。首次全量或增量扫描会重新探测旧版缓存的音频，补齐碟号、轨号、封面和元数据。FFprobe 正常启动并以结构化输入错误报告无效数据或 EOF 时，稳定坏文件进入新版缓存，后续书目继续扫描。无变化重扫可复用该结果。FFprobe 启动、依赖加载或协议异常时，任务可通过 `FFPROBE_UNAVAILABLE` 识别。恢复工具后可重试原任务或提交新扫描，同一份文件会重新探测。若 FFprobe 报告结构化 I/O 错误，扫描会记录 `PROBE_IO_RETRY` 并继续处理其他文件。此类结构化输入错误每轮尝试一次，后续由文件提示、周期核对或手动扫描复查。探测超时按扫描任务退避策略处理。
 
 探测期间若目录成员或源快照变化，事务回滚该书目候选，现行版本保留。根覆盖异常可用 `COVERAGE_INTERRUPTED` 识别。临时失去侧边文件读取权限时，任务及已有位置保留 `SIDECAR_UNREADABLE` 诊断，书目沿用上次已确认的投影。恢复权限后重扫会清除诊断。完整重扫确认侧边文件确实缺席时，正常按字段优先级回退。可使用手动重试或现有文件通知和周期核对复查。
 
@@ -168,21 +222,21 @@ chmod 0444 "$root_dir/.audiobook-root"
 
 书架按加入时间与条目 ID 递增，任务列表按提交时间与任务 ID 递减。每页重新过滤当前授权。新版书架、任务游标携带时间边界，保留翻页期间退出筛选结果的边界。升级前取得的旧格式游标需从第一页重新查询。
 
-扫描和探测默认每个 worker 一条执行通道，任务队列、每根枚举、每书轨章、单文件、媒体进程时长与输出及封面大小均有上限。配置和范围见 [环境样例](stage2.env.example)。NAS 的移动与挂载身份、生产规模和 SLO 需要在目标环境测量。进程强杀或数据库断开后的接管按[扫描任务恢复流程](#扫描任务部署和恢复)执行。
+扫描和探测默认每个 worker 一条执行通道，任务队列、每根枚举、每书轨章、单文件、媒体进程时长与输出及封面大小均有上限。配置和范围见 [环境样例](service.env.example)。NAS 的移动与挂载身份、生产规模和 SLO 需要在目标环境测量。进程强杀或数据库断开后的接管按[扫描任务恢复流程](#扫描任务部署和恢复)执行。
 
 已领取扫描的数据库操作在同一 worker 连接池中排队，单次取连接最长等待 `AB_DB_ACQUIRE_MS + AB_DB_STATEMENT_MS`，覆盖一个后台 SQL 完成和原取连接时限。API、就绪检查和 worker 注册心跳使用 `AB_DB_ACQUIRE_MS`。取消轮询、续租和领取使用扫描池预算，续租另受到当次租期约束。数据库连接数、语句和锁等待上限沿用现有配置。
 
 ## 直接播放、升级与音轨存储
 
-先停止旧 API 和 worker，应用迁移 0008 并重跑 [grants.sql](grants.sql)，创建 `$AB_MEDIA_DIR/tracks`，再启动新 API 和 worker。新版探针检查迁移账本、分角色数据库权限及音轨目录。worker 独占音轨目录写权限，API 查文件属性，Nginx 读取字节。给 Nginx 使用专用系统账号及组，渲染配置时通过 `--worker-user` 指定，生产环境避免和其他服务共享该用户组。渲染器在 `--state` 下建立受限的 `track-proxy` 目录，用 Unix 套接字连接 Nginx 的静态发送位置。Nginx 流连接与控制 API 分开限额，`--media-connections` 默认 64。worker 连接上限覆盖每路控制连接最多两个描述符、每路媒体连接最多三个描述符及保留量。
+先按[升级步骤](#升级到-0049)执行当前版本的全部迁移和授权，并在启动前创建 `$AB_MEDIA_DIR/tracks`。就绪探针检查迁移账本、分角色数据库权限及音轨目录。worker 独占音轨目录写权限，API 查文件属性，Nginx 读取字节。给 Nginx 使用专用系统账号及组，渲染配置时通过 `--worker-user` 指定，生产环境避免和其他服务共享该用户组。渲染器在 `--state` 下建立受限的 `track-proxy` 目录，用 Unix 套接字连接 Nginx 的静态发送位置。Nginx 流连接与控制 API 分开限额，`--media-connections` 默认 64。worker 连接上限覆盖每路控制连接最多两个描述符、每路媒体连接最多三个描述符及保留量。
 
-由书库管理者每库提交一次扫描。每个有效旧探测记录在首次遇到当前文件时补探实际选定流的封装和编解码信息，成功后使用新版缓存。稳定坏文件的 v2 负面结果仍可重用。扫描按现有文件计数、最大文件大小、稳定期及探测时限运行，无需在迁移事务里读取媒体。补齐只登记内容能力及发布副本。它不更改原文件、账本 0001–0007、原书目 ID、已存在版本、轨道或书架。历史版本的源字节如果已在升级前替换，需恢复匹配原摘要的文件并扫描才有可服务的副本。重试扫描时验证已有的内容地址，配额不足或暂时无法访问媒体目录时可在恢复条件后重试。
+从旧探测格式升级时，书库管理者需要为每个书库提交一次扫描，补齐音频流的封装、编解码信息和媒体副本。扫描遵守文件数量、大小、稳定期及探测时限，原文件保持只读。历史版本的源字节如果已在升级前替换，需恢复匹配原摘要的文件并扫描才有可服务的副本。重试扫描时验证已有的内容地址，配额不足或暂时无法访问媒体目录时可在恢复条件后重试。
 
-直放副本的容量约为所有唯一且可直接服务的完整对象长度之和，另预留文件系统实际块和元数据、封面及空闲空间。媒体副本独立于只读扫描根。已验证副本按摘要和长度去重，扫描路径、原地覆盖和重排均与已发布 inode 分离。每次复制使用一份受限临时文件，并将其长度纳入新增对象预算。默认配额为 `AB_TRACK_STORE_MIB=65536` 与 `AB_TRACK_STORE_OBJECTS=100000`。同一目录下所有 worker 须使用相同预算并共享支持 `flock`、原子重命名和 `fsync` 的本地文件系统。锁内增量更新配额账本，初次建立或恢复未完成发布时对账一次。配置容量用尽时已有对象继续按权限发送，新增对象等待扩容和复扫。读取 `track_snapshot_unavailable`、`track_snapshot_timeout` 和 `track_quota_reconciled` 观察 publish 结果。部分轨道缺副本的书返回 `MEDIA_UNAVAILABLE`。
+直放副本的容量约为所有唯一且可直接服务的完整对象长度之和，另预留文件系统实际块和元数据、封面及空闲空间。媒体副本独立于只读扫描根。已验证副本按摘要和长度去重，扫描路径、原地覆盖和重排均与已发布 inode 分离。每次复制使用一份受限临时文件，并将其长度纳入新增对象预算。默认配额为 `AB_TRACK_STORE_MIB=65536` 与 `AB_TRACK_STORE_OBJECTS=100000`。同一目录下所有 worker 须使用相同预算并共享支持 `flock`、原子重命名和 `fsync` 的本地文件系统。锁内增量更新配额账本，初次建立或恢复未完成发布时对账一次。配置容量用尽时已有对象继续按权限发送，新增对象等待扩容和复扫。读取 `track_snapshot_unavailable`、`track_snapshot_timeout` 和 `track_quota_reconciled` 观察副本发布结果。部分轨道缺副本的书返回 `MEDIA_UNAVAILABLE`。
 
 运维恢复或维护派生卷时，停止 worker，用受信任的备份恢复文件，将 `.quota.json` 移出音轨目录，然后启动 worker 并提交一次扫描。下一次发布对账。保留历史字节需要同时备份数据库和音轨卷。仅恢复扫描根无法还原已替换的旧音轨。已知旧对象丢失时媒体请求返回 410，旧 URL 仍指向原表示。API 在请求中核验当前用户、设备、书目及表示。它用资源身份与内容摘要派生强 ETag，经条件判断后发送规范化范围给 Nginx。传输期间无数据库连接借用。已放行的传输可结束或取消，新请求逐次重验。
 
-浏览器通过同源会话、受信 App 通过 mTLS 和设备令牌建立播放会话。服务结合音轨、客户端能力和资源预算选择直接播放、重封装或转码。位置冲突保留双方进度，客户端可在同步期限内继续提交待确认事件。公开 Web 入口只提供书目、进度及获授权的附件下载。
+浏览器通过同源会话、受信 App 通过 mTLS 和设备令牌建立播放会话。服务结合音轨、客户端能力和资源预算选择直接播放、重封装或转码。位置冲突保留双方进度，客户端可在同步期限内继续提交待确认事件。公开 HTTPS 入口支持同源 Cookie 网页播放和获授权的附件下载。使用 Bearer 令牌播放时必须走 App 入口。
 
 ## 扫描任务部署和恢复
 
@@ -194,11 +248,13 @@ chmod 0444 "$root_dir/.audiobook-root"
 
 按请求 ID 关联 API 日志 `playback_create_timings`、`progress_commit_timings` 与常规 `request`、边缘访问记录。会话创建日志分别包含连接获取、认证、收据查询、时间轴与轨道检查、书目锁、插入和提交耗时。进度日志单列同步提交耗时，便于区分此前的 API 处理和持久化等待。
 
-同一数据库默认有两个活动槽与 64 个延迟重试名额。库所有者在 worker 全部排空后可修改 `scan_limits.active_slots` 和 `scan_limits.delayed_retries`。每槽最多一个尝试和一个受监督的探测树，每库同时最多一个尝试。手工提交的 `priority` 默认为 50，范围 0–100。周期核对优先级为 10，已就绪的同优先级任务按就绪时间及 ID 排序。手工队列由 `AB_SCAN_QUEUE` 限制，相关 API 和 worker 配置用同一值。队列满返回带 `Retry-After` 和 `details.reason=scan_queue` 的 503。延迟重试用独立名额，满时该次失败停在终态，尝试记录 `retry_capacity`。现有工作清空后恢复接收。
+同一数据库默认有两个活动槽与 64 个延迟重试名额。库所有者在 worker 全部排空后可修改 `scan_limits.active_slots` 和 `scan_limits.delayed_retries`。每槽最多一个尝试和一个受监督的探测树，每库同时最多一个尝试。手工提交的 `priority` 默认为 50，范围 0–100。周期核对优先级为 10，已就绪的同优先级任务按就绪时间及 ID 排序。手工扫描按提交人计算排队任务数，达到角色组限额会返回 429 和 `details.limit`。全站扫描队列由 `AB_SCAN_QUEUE` 限制，相关 API 和 worker 配置用同一值，满时返回 503。两种响应都带有 `Retry-After` 和 `details.reason=scan_queue`。定时扫描还受内置默认角色组的扫描限额约束。延迟重试用独立名额，满时该次失败停在终态，尝试记录 `retry_capacity`。现有工作清空后恢复接收。
 
 默认每任务最多三个尝试，租期 12 秒，约每三分之一租期续一次。租期用 PostgreSQL 时间核验，探测子树另受本机单调时钟约束。临时数据库、探测工具、超时、离线根和对象存储故障用 500 ms 起步指数退避，单次等待最高 60 秒。稳定坏文件仍保留文件级诊断，结构化且可能来自坏容器的 I/O 错误继续按文件复查。手工重试新建任务并沿用优先级。SIGTERM 标记排空。待领事务在取得锁后和提交前均检查排空标记。已提交的尝试清理探测树后将仍需执行的工作交回延迟队列。已接受的取消在同一结算事务中优先。取消落库前已确认的单书事务继续可见。因租期或数据库故障未能结算的任务由正常 worker 在租期到期并取得进程回收证据后接管。
 
 此版 worker 使用同一 Linux 主机、同一服务账户、同一受控的本地派生媒体目录。保护 `tracks/.probe-slots` 及其固定槽文件，不移动、替换或给其他应用写权限。数据库记录其存储标识。副本文件系统需支持 `flock`、硬链接、原子重命名和 `fsync`。FFprobe 包装器须受部署方控制。独立监督进程在控制套接字关闭、租期到期、取消或探测超时时停止进程树，先发 SIGTERM，默认宽限 200 ms，之后用 SIGKILL。监督进程等待内核回收所有子进程和被接管后代，清除槽内活动标记后释放锁。旧 worker 恢复时，数据库按任务、代次、租期和当前状态校验写入。回收依据槽锁和清理标记，数据库结束时间本身没有进程证据。
+
+worker 每次探测和扫描中的心跳都会核对 `tracks/.probe-slots/id`。扫描与转码在领取任务时记录数据库绑定的卷标识，转码还会在续租、发布和清理时核对卷标识。标识缺失或不一致时，worker 会取消就绪状态并停止领取任务。中断的任务仍需等待原槽的租期和接管检查。恢复与数据库匹配的原卷后，检查 `/readyz`、`scan_volume_changed`、`derived_volume_changed`、任务租期和接管记录。请勿通过覆盖标识文件将另一块卷伪装成原卷。
 
 进程管理器需保留 supervisor 自行清理的时间，并在服务控制组设置适合机器的 CPU、内存、任务和 I/O 上限。独立 supervisor 被强杀或内核有不可中断 I/O 时，槽会保持占用。先排空 worker，在相同机器和控制组核查进程树、打开文件和目标槽，再恢复卷或手工清除相应槽文件的单字节活动标记为 `0`。重新启动 worker 后检查尝试与就绪状态。恢复到替代卷时，先确认旧服务全部排空，再由维护角色清空 `scan_limits.storage_id` 以绑定新卷。
 
@@ -210,24 +266,24 @@ API、worker 同时保留各自的有界 SQLx 池。每实例 worker 仅扫描�
 
 ## 转码、预生成与派生存储
 
-升级前排空 v11 或 v12 API 和 worker。迁移至 0013 并重跑 [角色授权](grants.sql)，再发布使用同一 checkout 的 API、worker、Web 与 Nginx 配置。创建派生存储目录，使 worker 能写入且 Nginx 能读取已发布对象。API 读取公开对象的文件属性。保留现有卷的存储标识。源对象仍位于 `tracks`，清理派生缓存只处理 `derived`。迁移保留既有作业、收据和 MP4 表示，同时将未经过解码验证的 v12 HLS 快照退出缓存。旧快照 URL 返回 410，播放客户端可重新选位来生成经过验证的表示。退休文件由正常缓存回收处理。
+按[升级步骤](#升级到-0049)更新服务。在启动前创建派生存储目录，使 worker 能写入且 Nginx 能读取已发布对象。API 读取公开对象的文件属性。保留现有卷的存储标识。源对象仍位于 `tracks`，清理派生缓存只处理 `derived`。从 0012 或更早的版本升级时，迁移保留既有作业、收据和 MP4 表示，同时停用未经过解码验证的旧 HLS 快照。旧快照 URL 返回 410，播放客户端可重新选位来生成经过验证的表示。退休文件由正常缓存回收处理。
 
 ```bash
 install -d -o audiobook-worker -g audiobook-worker -m 0755 "$AB_MEDIA_DIR/derived"
 install -d -o audiobook-worker -g audiobook-worker -m 0755 "$AB_MEDIA_DIR/derived/objects"
 install -d -o audiobook-worker -g audiobook-worker -m 0700 "$AB_MEDIA_DIR/derived/staging"
-"$CARGO_TARGET_DIR/release/audiobook-api" migrate
-psql -v ON_ERROR_STOP=1 -v api_role=ab_api -v worker_role=ab_worker -f deploy/grants.sql
 ```
 
 FFmpeg 使用受控的绝对路径。确认该版本支持 AAC-LC 编解码、MP4 和 fMP4 HLS。API 与所有 worker 必须使用相同的 FFmpeg 可执行文件和 `AB_TRANSCODE_TOOLCHAIN_REVISION`。升级影响编码字节的动态库或改变包装器行为时递增该修订。改动会产生新缓存键。v11 已入库的非直放音轨应从原书库再执行一次扫描，以安装内容寻址源副本。ADTS 跳过有效 ID3 标签后按音频帧及采样率计时。已由 v13 扫描的旧 ADTS 也需重扫。有时长差异的现行版本会更新为使用实测时长的新版本，新建的同字节书目也使用实测时长。旧会话、进度及书签仍保留原版本坐标。无法可靠映射的续听要为新版本指定位置。
 
 书库管理者可提交 `prebuild`，`aac-mp4` 生成完整逐轨 MP4，输入为 AAC 时复制流，其余转为 64 kb/s、48 kHz、单声道 AAC-LC。`aac-hls` 准备第一轨第一个 HLS 窗口。即时任务由播放选择提交。运维用户可提交 `cleanup`，通过 `orphan_attempts` 回收已结算暂存，通过 `derived_cache` 同时回收超过保留期且无有效引用的产物。任务查询、取消和新建重试通过现有作业接口。
 
-每个 worker 实例各可同时处理一个扫描、一个即时生成和一个批量作业。同一卷的协调槽分别在数据库限制与环境变量中配置。槽位预算大于单实例能力时启动多个 worker，并同步调整数据库角色的连接预算。即时和批量队列分别设置上限。试运行默认 30 秒窗口、约 2 秒分片、单进程 FFmpeg 截止 120 秒、单次尝试 512 MiB、派生层 4 GiB 和 32,768 个文件、保留 7 天。见 [环境变量样例](stage2.env.example)。以上是可调整的试运行值。使用控制组约束 CPU、内存、进程和 I/O。
+每个 worker 实例各可同时处理一个扫描、一个即时生成和一个批量作业。同一卷的协调槽分别在数据库限制与环境变量中配置。槽位预算大于单实例能力时启动多个 worker，并同步调整数据库角色的连接预算。即时和批量队列的全站容量分别由 `AB_TRANSCODE_REALTIME_QUEUE` 和 `AB_TRANSCODE_BATCH_QUEUE` 设置。每个账号的转码限额合并计算按需转码、预生成与清理任务。复用已有任务不会重复占额。个人超额时返回 429，全站队列满时返回 503，两种响应的 `details.reason` 均为 `transcode_queue`。默认使用 30 秒窗口、约 2 秒分片、单进程 FFmpeg 截止 120 秒、单次尝试 512 MiB、派生层 4 GiB 和 32,768 个文件、保留 7 天。见 [环境变量样例](service.env.example)。可按实际负载调整。使用控制组约束 CPU、内存、进程和 I/O。
 
 实时槽空闲时优先领取仍被有效读者选中的按需作业。同组保留原优先级及就绪顺序。已经领取的尝试沿用租约和取消规则，等待中的零引用作业可在当前需求后填充缓存。
 
 完整产物校验解码、封装、时长和章节并同步落盘后提交。HLS 用独立窗口和不可变分片。清单只列出已关闭、通过结构校验且能解码出预期样本数的资源。每个正在生成的 HLS 窗口最多并发一个单线程校验进程，编解码进程都由代次租约和独立进程槽监督。坏片会使任务失败，已发布的健康前缀继续对原有授权引用可读。浏览器按选位描述续接窗口，通过原生 HLS 或 Media Source Extensions 播放。每次媒体请求都核验当前设备、书库权及所选派生目标。回收先撤销可见性并延迟至少 30 秒再断开文件名，使已经授权的 Nginx 发送可持有文件描述符。清单过时快照也使用同样的交接期。会话、预生成和源对象使用独立生命周期。
 
-派生卷恢复时需配对数据库、`derived/objects` 与仍有尝试记录的 `derived/staging`。若只恢复数据库和源对象，先排空 worker，再在维护窗口退休所有派生输出，由新会话生成新表示。缺失旧文件返回 410。配额压力或 ENOSPC 后可扩容，等待有界退避或重试终止任务。运行手册第 5 节的独立监督进程及脏槽恢复同样适用于 FFmpeg。派生作业的数据库槽位为 33–96，配对的解码槽位编号加 64。恢复 HLS 作业前需取得这两个槽位的进程清理证据。回环 `/metrics` 提供 `ab_derived_jobs`、`ab_derived_cache`，任务日志包含生成进程、快照覆盖、缓存复用、拒绝及回收。
+API 每次读取派生文件都检查文件属性，内容校验结果按文件 ID、文件属性和预期摘要复用。每个 API 进程按需保存最多 16,384 个结果，5 分钟后重新校验。缓存命中不会延长有效期。最多同时校验两个文件。文件过大或全量恢复后首次请求可能暂时返回 503，可按 `Retry-After` 重试。
+
+派生卷恢复时需配对数据库、`derived/objects` 与仍有尝试记录的 `derived/staging`。若只恢复数据库和源对象，先排空 worker，再在维护窗口退休所有派生输出，由新会话生成新表示。缺失旧文件返回 410。配额压力或 ENOSPC 后可扩容，等待有界退避或重试终止任务。[扫描任务部署和恢复](#扫描任务部署和恢复)中的进程监督和异常槽位恢复步骤也适用于 FFmpeg。派生作业的数据库槽位为 33–96，配对的解码槽位编号加 64。恢复 HLS 作业前需取得这两个槽位的进程清理证据。回环 `/metrics` 提供 `ab_derived_jobs`、`ab_derived_cache`，任务日志包含生成进程、快照覆盖、缓存复用、拒绝及回收。

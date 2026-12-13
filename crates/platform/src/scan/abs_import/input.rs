@@ -1,7 +1,8 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs::File,
-    io::Read,
+    fs::OpenOptions,
+    io::ErrorKind,
+    os::unix::fs::OpenOptionsExt,
     path::{Component, Path, PathBuf},
 };
 
@@ -13,19 +14,20 @@ use uuid::Uuid;
 
 use crate::pg::catalog::{Fields, MAX_SAFE};
 
+pub(super) const LIMIT: usize = 64 * 1024 * 1024;
+
 pub(super) fn read<T: serde::de::DeserializeOwned>(path: &str) -> Result<(T, String)> {
-    const LIMIT: u64 = 64 * 1024 * 1024;
-    let mut bytes = Vec::new();
-    let file = File::open(path).context("open import input")?;
-    ensure!(
-        file.metadata()?.is_file(),
-        "import input must be a regular file"
-    );
-    file.take(LIMIT + 1).read_to_end(&mut bytes)?;
-    ensure!(
-        bytes.len() as u64 <= LIMIT,
-        "import input exceeds 64 MiB limit"
-    );
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .context("open import input")?;
+    let bytes =
+        crate::local_file::read_handle(file, LIMIT).map_err(|error| match error.kind() {
+            ErrorKind::InvalidData => anyhow::anyhow!("import input must be a regular file"),
+            ErrorKind::FileTooLarge => anyhow::anyhow!("import input exceeds 64 MiB limit"),
+            _ => error.into(),
+        })?;
     let digest = hex(&Sha256::digest(&bytes));
     let value = serde_json::from_slice(&bytes).map_err(|error| {
         anyhow::anyhow!(
@@ -38,7 +40,7 @@ pub(super) fn read<T: serde::de::DeserializeOwned>(path: &str) -> Result<(T, Str
 }
 
 pub(super) fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+    crate::scan::cover::path_hash(bytes)
 }
 
 #[derive(Deserialize)]
@@ -53,7 +55,7 @@ pub(super) struct Bundle {
 }
 
 impl Bundle {
-    pub fn validate(&self, map: &Mapping) -> Result<()> {
+    pub fn validate_and_index(&mut self, map: &Mapping) -> Result<()> {
         ensure!(
             self.format == 1 && self.server_version == "2.38.0",
             "unsupported ABS bundle format/version"
@@ -69,11 +71,11 @@ impl Bundle {
                 && self.users.len() <= 1024,
             "bundle exceeds the supported library, book or account limit"
         );
-        let mut libraries = BTreeMap::new();
-        let mut folders = BTreeSet::new();
+        let mut libraries = BTreeSet::new();
+        let mut folders = BTreeMap::new();
         for library in &self.libraries {
             ensure!(
-                library.media_type == "book" && libraries.insert(library.id, library).is_none(),
+                library.media_type == "book" && libraries.insert(library.id),
                 "library identity is duplicated or not an audiobook library"
             );
             ensure!(
@@ -83,24 +85,19 @@ impl Bundle {
             for folder in &library.folders {
                 ensure!(
                     folder.library_id == library.id
-                        && folders.insert(folder.id)
+                        && folders.insert(folder.id, library.id).is_none()
                         && map.roots.contains_key(&folder.id),
                     "folder identity mismatch or missing root mapping"
                 );
             }
         }
         let mut ids = BTreeSet::new();
-        let mut media = BTreeSet::new();
+        let mut media = BTreeMap::new();
         for book in &self.items {
             ensure!(
                 ids.insert(book.id)
-                    && media.insert(book.media.id)
-                    && libraries
-                        .get(&book.library_id)
-                        .is_some_and(|library| library
-                            .folders
-                            .iter()
-                            .any(|folder| folder.id == book.folder_id)),
+                    && media.insert(book.media.id, book.id).is_none()
+                    && folders.get(&book.folder_id) == Some(&book.library_id),
                 "duplicate item/media ID or inconsistent item folder"
             );
         }
@@ -120,6 +117,19 @@ impl Bundle {
             map.users.values().collect::<BTreeSet<_>>().len() == map.users.len(),
             "target account mapped to multiple source users"
         );
+        for user in &mut self.users {
+            // Only absent item IDs can fall back to media IDs. Keep explicit
+            // mismatches for the per-book identity check and preserve row order.
+            for row in &mut user.media_progress {
+                if row.library_item_id.is_none() {
+                    row.library_item_id = media.get(&row.media_item_id).copied();
+                }
+            }
+            user.media_progress.sort_by_key(|row| row.library_item_id);
+            user.bookmarks.sort_by_key(|row| row.library_item_id);
+            user.listening_sessions
+                .sort_by_key(|row| row.library_item_id);
+        }
         Ok(())
     }
 }
@@ -256,10 +266,37 @@ pub(super) struct User {
     #[serde(rename = "type")]
     pub kind: String,
     pub is_active: bool,
-    pub media_progress: Vec<Progress>,
-    pub bookmarks: Vec<Bookmark>,
+    media_progress: Vec<Progress>,
+    bookmarks: Vec<Bookmark>,
     #[serde(default)]
-    pub listening_sessions: Vec<Session>,
+    listening_sessions: Vec<Session>,
+}
+
+pub(super) struct Records<'a> {
+    pub progress: &'a [Progress],
+    pub bookmarks: &'a [Bookmark],
+    pub history: &'a [Session],
+}
+
+impl Records<'_> {
+    pub fn len(&self) -> usize {
+        self.progress.len() + self.bookmarks.len() + self.history.len()
+    }
+}
+
+impl User {
+    pub fn for_item(&self, item: Uuid) -> Records<'_> {
+        fn group<T, K: Ord>(rows: &[T], id: K, key: impl Fn(&T) -> K) -> &[T] {
+            let start = rows.partition_point(|row| key(row) < id);
+            let rest = &rows[start..];
+            &rest[..rest.partition_point(|row| key(row) == id)]
+        }
+        Records {
+            progress: group(&self.media_progress, Some(item), |row| row.library_item_id),
+            bookmarks: group(&self.bookmarks, item, |row| row.library_item_id),
+            history: group(&self.listening_sessions, item, |row| row.library_item_id),
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -301,7 +338,7 @@ pub(super) struct Session {
 
 #[derive(Deserialize)]
 #[serde(transparent)]
-pub(super) struct Seconds(Box<RawValue>);
+pub(in crate::scan) struct Seconds(Box<RawValue>);
 
 impl Seconds {
     pub fn millis(&self) -> Option<i64> {

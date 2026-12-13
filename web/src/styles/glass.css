@@ -1,0 +1,319 @@
+/* Reading surfaces stay still. Navigation, playback and other controls that
+   float above content get a brighter rim and a separate optical plane. */
+:root {
+  --rim: rgb(255 255 255 / 84%);
+  --sheen: rgb(255 255 255 / 48%);
+  --surface-track: rgb(42 83 82 / 7.5%);
+  --sheet: color-mix(in srgb, var(--paper) 95%, transparent);
+  --prism: rgb(248 255 255 / 66%);
+  --prism-ink: #173c3e;
+  --lens-tint: rgb(85 203 174 / 25%);
+  --lens-line: rgb(10 139 112 / 10%);
+  --dock-shadow: 0 2px 6px #153d3f0b, 0 15px 34px -9px #0e393e44, 0 3px 12px -5px #0f332d24;
+  --ambient-a: #98e3cf47;
+  --ambient-b: #a7cde638;
+  --ambient-c: #ffdaaa24;
+  --shine: #fff9;
+}
+:root[data-theme="dark"],
+.reader-shell[data-page="book"] {
+  --rim: rgb(218 255 248 / 22%);
+  --sheen: rgb(216 255 253 / 12%);
+  --surface-track: rgb(3 14 18 / 40%);
+  --sheet: color-mix(in srgb, var(--paper) 96%, transparent);
+  --prism: rgb(16 34 39 / 75%);
+  --prism-ink: #e0f2f1;
+  --lens-tint: rgb(80 217 183 / 21%);
+  --lens-line: rgb(175 255 227 / 15%);
+  --ambient-a: #129e8360;
+  --ambient-b: #38769142;
+  --ambient-c: #e4974824;
+  --dock-shadow: 0 2px 8px #0002, 0 12px 32px -6px #0009;
+  --shine: #c9fcf236;
+}
+
+.optical-maps {
+  position: absolute;
+  overflow: hidden;
+  pointer-events: none;
+}
+html {
+  font-optical-sizing: auto;
+  text-rendering: optimizeLegibility;
+}
+.site-shell {
+  background:
+    radial-gradient(52rem 36rem at 0 -12rem, var(--ambient-a), transparent 84%) no-repeat,
+    radial-gradient(46rem 30rem at 100% -8rem, var(--ambient-b), transparent 86%) no-repeat;
+}
+.site-shell .site-bar {
+  box-shadow: inset 0 -1px 0 var(--sheen);
+}
+.glass-surface,
+.glass-surface-strong {
+  background-image: linear-gradient(132deg, var(--sheen), transparent 14rem);
+  background-repeat: no-repeat;
+}
+.glass-button:not(.button-ghost, .auth-submit) {
+  background-image: linear-gradient(180deg, var(--sheen), transparent 65%);
+  box-shadow:
+    inset 0 1px 0 var(--rim),
+    0 2px 3px #15333408;
+}
+.glass-button.button-tinted:not(.auth-submit) {
+  background-image: linear-gradient(167deg, #ffffff17, transparent 70%);
+  box-shadow:
+    inset 0 1px 1px #ffffff42,
+    inset 0 -1px 0 #002e2e29,
+    0 4px 12px -4px #00685655;
+  text-shadow: 0 1px 2px #00453522;
+}
+.glass-button.button-icon:not(.button-ghost) {
+  border-radius: 50%;
+}
+.glass-switch .switch-thumb {
+  box-shadow:
+    0 1px 4px #0d242c42,
+    inset 0 -1px 2px #102f330e;
+}
+.glass-tabs,
+.site-shell .desktop-nav {
+  position: relative;
+  box-shadow:
+    inset 0 1px 3px #173a390c,
+    inset 0 0 0 1px var(--glass-border);
+  background: var(--surface-track);
+  border-radius: 1.15rem;
+}
+.site-shell .desktop-nav {
+  border-radius: 99px;
+  border: none;
+}
+.selection-lens {
+  position: absolute;
+  top: 0;
+  left: 0;
+  border-radius: 99px;
+  background: var(--lens-tint);
+  pointer-events: none;
+  transition: none;
+  box-shadow:
+    inset 0 1px 1px var(--rim),
+    inset 0 -1px 1px var(--sheen),
+    inset 0 0 0 1px var(--lens-line);
+}
+.selection-lens.tabs-lens {
+  border-radius: 0.93rem;
+  background: var(--sheet);
+  box-shadow:
+    inset 0 1px 1px var(--rim),
+    0 1px 3px #122e3620,
+    0 3px 7px -2px #203f3714;
+}
+.glass-tabs > button {
+  border-radius: 0.9rem;
+  outline-offset: -2px;
+}
+.account-lens {
+  border-radius: 1rem;
+}
+.selection-lens.nav-lens {
+  background: linear-gradient(165deg, #ffffff1a, transparent 70%), var(--button-bg);
+  box-shadow:
+    inset 0 1px 2px #ffffff52,
+    0 3px 8px #073e382d;
+}
+.site-shell .desktop-nav a[aria-current] {
+  transition: color 120ms 45ms;
+}
+.site-shell .desktop-nav a:not([aria-current]) {
+  transition: color 105ms;
+}
+.liquid-dock-fixed .liquid-dock-shell {
+  position: relative;
+  background: var(--frosted-surface);
+  border: 1px solid var(--rim);
+  box-shadow:
+    var(--dock-shadow),
+    inset 0 1px 2px var(--sheen),
+    inset 0 -1px 2px var(--sheen),
+    0 0 0 0.5px var(--glass-border);
+}
+.liquid-dock-shell .dock-track,
+.liquid-dock-shell .dock-track :is(a, button) {
+  touch-action: pan-y pinch-zoom;
+  -webkit-touch-callout: none;
+}
+.liquid-dock-shell .dock-track :is(a, button) {
+  color: var(--prism-ink);
+}
+.liquid-dock-shell .dock-track [aria-current] {
+  color: var(--accent-strong);
+}
+.dock-track .liquid-lens {
+  background: linear-gradient(135deg, var(--sheen), transparent 60%), var(--lens-tint);
+  box-shadow:
+    inset 0 0.5px 1px var(--rim),
+    inset 0 0 0 1px var(--lens-line),
+    inset 0 -0.5px 1px var(--sheen),
+    0 1.5px 5px -2px #103d3c24;
+  transition:
+    scale 200ms var(--ease-out),
+    box-shadow 180ms;
+}
+.dock-track[data-dragging] .liquid-lens {
+  scale: 1.05 1.09;
+  box-shadow:
+    inset 0 1px 2px var(--rim),
+    inset 0 -1px 1px var(--rim),
+    0 5px 14px #14393633;
+}
+.dock-track[data-dragging] :is(button, a) {
+  transform: none;
+  cursor: grabbing;
+}
+
+/* The tint and specular highlight are separate from the displaced background.
+   Keep the content outside the filter to avoid warping labels and icons. */
+@supports (backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px)) {
+  .liquid-dock-fixed .liquid-dock-shell {
+    background:
+      linear-gradient(154deg, var(--sheen), transparent 24%, transparent 77%, var(--sheen)), var(--prism);
+    -webkit-backdrop-filter: saturate(165%) blur(16px);
+    backdrop-filter: saturate(165%) blur(16px);
+  }
+  .dialog-panel {
+    -webkit-backdrop-filter: saturate(145%) blur(24px);
+    backdrop-filter: saturate(145%) blur(24px);
+  }
+  .player-dock .player-strip {
+    background: linear-gradient(145deg, #46767445, transparent 65%), rgb(7 42 39 / 89%);
+    -webkit-backdrop-filter: saturate(135%) blur(18px);
+    backdrop-filter: saturate(135%) blur(18px);
+    box-shadow:
+      var(--dock-shadow),
+      inset 0 1px 0 #ffffff17;
+  }
+}
+:root[data-optics] .liquid-dock-shell,
+:root[data-optics] .player-strip {
+  backdrop-filter: url(#lens-dock) saturate(165%) blur(10px);
+}
+:root[data-optics] .dock-track .liquid-lens,
+:root[data-optics] .tabs-lens {
+  backdrop-filter: url(#lens-control) saturate(145%) blur(2px);
+}
+:root[data-optics] .switch-thumb:active,
+:root[data-optics] .auth-emblem,
+:root[data-optics] .button-glass.button-icon:not(:disabled):hover {
+  backdrop-filter: url(#lens-round) saturate(135%) blur(2px);
+}
+
+/* Scope pointer glints to small interactive surfaces, including touch-down. */
+:is(
+  .liquid-dock-shell,
+  .glass-button:not(.button-ghost),
+  .switch-track,
+  .desktop-nav,
+  .glass-tabs,
+  .player-strip,
+  .auth-emblem,
+  [data-glint]
+)::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background: radial-gradient(
+    6rem 3.4rem at var(--light-x, 30%) var(--light-y, 0%),
+    var(--shine),
+    transparent
+  );
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 230ms;
+}
+:is(
+    .liquid-dock-shell,
+    .glass-button,
+    .switch-track,
+    .desktop-nav,
+    .glass-tabs,
+    .player-strip,
+    .auth-emblem,
+    [data-glint]
+  )[data-lit]::after {
+  opacity: 0.46;
+  transition-duration: 70ms;
+}
+.glass-button.button-tinted[data-lit]::after,
+.player-strip[data-lit]::after {
+  opacity: 0.16;
+}
+.liquid-dock-shell,
+.desktop-nav,
+.glass-tabs {
+  isolation: isolate;
+}
+:is(.liquid-dock-shell, .desktop-nav, .glass-tabs)::after {
+  z-index: 0;
+}
+.liquid-dock-shell .dock-track,
+.glass-tabs button,
+.desktop-nav a {
+  position: relative;
+  z-index: 1;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .dock-track[data-dragging] .liquid-lens {
+    scale: none;
+  }
+}
+@media (prefers-reduced-transparency: reduce), (prefers-contrast: more), (forced-colors: active) {
+  :root,
+  :root[data-theme] {
+    --sheet: var(--paper);
+    --surface-track: var(--canvas-bg-2);
+    --input-border: var(--ink-secondary);
+    --glass-border: var(--ink-muted);
+    --glass-border-subtle: var(--ink-muted);
+    --ink-muted: var(--ink-secondary);
+  }
+  .site-shell,
+  .glass-surface,
+  .glass-surface-strong {
+    background-image: none;
+  }
+  .site-shell .site-bar,
+  .liquid-dock-fixed .liquid-dock-shell,
+  .liquid-popup,
+  .dialog-panel {
+    background: var(--paper) !important;
+    -webkit-backdrop-filter: none !important;
+    backdrop-filter: none !important;
+  }
+  .player-dock .player-strip {
+    background: #10372f;
+    backdrop-filter: none;
+  }
+  .audnext-dialog::backdrop {
+    backdrop-filter: none;
+    background: #051819a3;
+  }
+  .selection-lens {
+    border: 1px solid var(--accent);
+  }
+}
+@media (forced-colors: active) {
+  [aria-current="page"],
+  [aria-pressed="true"],
+  [aria-checked="true"] {
+    outline: 2px solid Highlight;
+    outline-offset: -3px;
+  }
+  .selection-lens,
+  .optical-maps {
+    display: none;
+  }
+}

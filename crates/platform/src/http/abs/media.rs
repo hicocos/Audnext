@@ -9,17 +9,21 @@ use axum::{
     routing::{get, post},
 };
 use chrono::{DateTime, TimeDelta, Utc};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::{Connection, PgConnection};
 use uuid::Uuid;
 
-use super::catalog::book_for_user;
+use super::{
+    catalog::{book_details, book_for_user},
+    detail::{Chapter, Detail},
+};
 use crate::{
     http::{
         Problem, RequestId,
         auth::{Api, check_encoding, uuid},
-        books::{BodyBudget, path_id},
+        books::path_id,
+        input::{self, BodyBudget},
         listening::batches,
         media::SourceTrack,
         playback::{self, INVALID_POSITION, MEDIA_UNAVAILABLE},
@@ -118,17 +122,7 @@ async fn optional_body<T: serde::de::DeserializeOwned>(
         .extensions()
         .get::<BodyBudget>()
         .map_or(32 * 1024, |budget| budget.0.min(32 * 1024));
-    let bytes = axum::body::to_bytes(request.into_body(), limit)
-        .await
-        .map_err(|error| {
-            if std::error::Error::source(&error)
-                .is_some_and(|source| source.is::<http_body_util::LengthLimitError>())
-            {
-                Problem::TooLarge
-            } else {
-                Problem::Invalid
-            }
-        })?;
+    let bytes = input::bytes(request.into_body(), limit).await?;
     if bytes.is_empty() {
         return Ok(None);
     }
@@ -146,7 +140,7 @@ async fn play(
     Extension(principal): Extension<Principal>,
     path: Result<Path<String>, PathRejection>,
     request: Request,
-) -> Result<Json<Value>, Problem> {
+) -> Result<Json<SessionReply>, Problem> {
     let item = path_id(path)?;
     let request_id = request.extensions().get::<RequestId>().copied();
     let headers = request.headers().clone();
@@ -181,7 +175,7 @@ async fn play(
         .is_some_and(|row| row.finished);
     let start = if finished { None } else { progress.position };
     let position = playback::resume_position(&mut tx, item, &layout, start).await?;
-    let book = book_for_user(&mut tx, principal.user_id, item, true).await?;
+    let book = book_for_user(&mut tx, principal.user_id, item, true, Some(&layout)).await?;
     let session = store::create_session(
         &mut tx,
         &principal,
@@ -197,6 +191,7 @@ async fn play(
     )
     .await?;
     tx.commit().await.map_err(pg::Error::from)?;
+    drop(conn);
     Ok(Json(session_json(
         &session,
         &layout,
@@ -213,12 +208,19 @@ async fn session(
     Extension(principal): Extension<Principal>,
     path: Result<Path<String>, PathRejection>,
     request_id: Option<Extension<RequestId>>,
-) -> Result<Json<Value>, Problem> {
+) -> Result<Json<SessionReply>, Problem> {
     let mut conn = api.runtime.pg().acquire().await?;
     let session = playback::load(&mut conn, &principal, path_id(path)?, false).await?;
     playback::active(&session)?;
     let layout = store::timeline(&mut conn, session.item_id, session.version_id).await?;
-    let book = book_for_user(&mut conn, principal.user_id, session.item_id, true).await?;
+    let book = book_for_user(
+        &mut conn,
+        principal.user_id,
+        session.item_id,
+        true,
+        Some(&layout),
+    )
+    .await?;
     let (book_ms, updated_at, listened_seconds) = sqlx::query_as(
         "SELECT (p.last_position->>'book_ms')::bigint,
                 COALESCE(max(e.committed_at),s.sync_deadline_at-interval '30 days'),
@@ -244,7 +246,7 @@ async fn session(
     )))
 }
 
-fn seconds(ms: i64) -> f64 {
+pub(super) fn seconds(ms: i64) -> f64 {
     ms as f64 / 1000.0
 }
 
@@ -252,60 +254,86 @@ fn session_started_at(session: &Session) -> DateTime<Utc> {
     session.sync_deadline_at - TimeDelta::days(30)
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SessionReply {
+    #[serde(flatten)]
+    fields: Value,
+    audio_tracks: Vec<AudioTrack>,
+    chapters: Vec<Chapter>,
+    library_item: Detail,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AudioTrack {
+    index: i32,
+    start_offset: f64,
+    duration: f64,
+    title: String,
+    mime_type: Option<String>,
+    content_url: String,
+    metadata: (),
+    is_local: bool,
+}
+
 fn session_json(
     session: &Session,
     layout: &Timeline,
-    book: Value,
+    book: Detail,
     book_ms: i64,
     media_player: Option<&str>,
     updated_at: DateTime<Utc>,
     listened_seconds: i64,
-) -> Value {
+) -> SessionReply {
     let id = session.session_id;
     let item = session.item_id;
-    let tracks: Vec<_> = layout
+    let audio_tracks = layout
         .tracks
         .iter()
         .map(|track| {
             let index = track.ordinal;
-            json!({
-                "index": index,
-                "startOffset": seconds(track.offset_ms),
-                "duration": seconds(track.duration_ms),
-                "title": track.label.clone().unwrap_or_else(|| format!("Track {index}")),
-                "mimeType": track.content_type,
-                "contentUrl": format!("/api/session/{id}/track/{index}"),
-            "metadata": null,
-                "isLocal": false,
-            })
+            AudioTrack {
+                index,
+                start_offset: seconds(track.offset_ms),
+                duration: seconds(track.duration_ms),
+                title: track
+                    .label
+                    .clone()
+                    .unwrap_or_else(|| format!("Track {index}")),
+                mime_type: track.content_type.clone(),
+                content_url: format!("/api/session/{id}/track/{index}"),
+                metadata: (),
+                is_local: false,
+            }
         })
         .collect();
-    let chapters: Vec<_> = layout
+    // Library chapters are zero-based, session chapters are one-based.
+    let chapters = layout
         .chapters
         .iter()
         .enumerate()
-        .map(|(index, chapter)| {
-            json!({
-                "id": index + 1,
-                "start": seconds(chapter.start_ms),
-                "end": seconds(chapter.end_ms),
-                "title": chapter.title,
-            })
-        })
+        .map(|(index, chapter)| Chapter::from_tracklist(index + 1, chapter))
         .collect();
-    let metadata = &book["media"]["metadata"];
-    json!({
-        "id": id, "userId": session.user_id, "libraryId": book["libraryId"],
+    let metadata = &book.media.fields["metadata"];
+    let fields = json!({
+        "id": id, "userId": session.user_id, "libraryId": book.fields["libraryId"],
         "libraryItemId": item, "bookId": item, "mediaId": item, "episodeId": null,
-        "mediaType": "book", "mediaMetadata": metadata, "chapters": chapters,
+        "mediaType": "book", "mediaMetadata": metadata,
         "displayTitle": metadata["title"], "displayAuthor": metadata["authorName"],
-        "coverPath": book["media"]["coverPath"], "duration": seconds(layout.duration_ms),
+        "coverPath": book.media.fields["coverPath"], "duration": seconds(layout.duration_ms),
         "playMethod": 0, "mediaPlayer": media_player,
         "deviceInfo": {"deviceId": session.device_id, "manufacturer": "", "model": "", "sdkVersion": 0, "clientVersion": ""},
         "timeListening": listened_seconds, "startTime": seconds(session.start_position.book_ms),
         "currentTime": seconds(book_ms), "startedAt": session_started_at(session).timestamp_millis(),
-        "updatedAt": updated_at.timestamp_millis(), "audioTracks": tracks, "libraryItem": book,
-    })
+        "updatedAt": updated_at.timestamp_millis(),
+    });
+    SessionReply {
+        fields,
+        chapters,
+        audio_tracks,
+        library_item: book,
+    }
 }
 
 async fn track(
@@ -418,9 +446,10 @@ async fn report(
     if let Some((report, time)) = report
         && session.state != "closed"
     {
-        let layout = store::position_layout(&mut tx, session.item_id, session.version_id).await?;
-        let position = layout
-            .at(book_ms(time, layout.duration_ms)?)
+        let duration_ms = store::duration(&mut tx, session.item_id, session.version_id).await?;
+        let ms = book_ms(time, duration_ms)?;
+        let position = store::position_at(&mut tx, session.item_id, session.version_id, ms)
+            .await?
             .ok_or(INVALID_POSITION)?;
         let cursor = store::lock_branch_progress(&mut tx, id).await?;
         let listened = report
@@ -439,12 +468,10 @@ async fn report(
             if receipt["outcome"] == "applied" {
                 let position: store::Position = serde_json::from_value(receipt["position"].clone())
                     .map_err(|_| Problem::Unavailable("playback_position"))?;
-                let duration = if position.media_version_id == layout.media_version_id {
-                    layout.duration_ms
+                let duration = if position.media_version_id == session.version_id {
+                    duration_ms
                 } else {
-                    store::position_layout(&mut tx, session.item_id, position.media_version_id)
-                        .await?
-                        .duration_ms
+                    store::duration(&mut tx, session.item_id, position.media_version_id).await?
                 };
                 set_completed(
                     &mut tx,
@@ -556,18 +583,25 @@ async fn progress_rows(
     item: Option<Uuid>,
     in_progress_limit: Option<i64>,
 ) -> Result<Vec<Progress>, Problem> {
+    // History is usually much smaller than the catalog. Keep completion-only
+    // entries, as well as positions which refer to an older edition.
     let rows = sqlx::query_as(
-        "WITH recorded AS (
-            SELECT i.item_id,COALESCE((p.position->>'book_ms')::bigint,0) AS book_ms,
-                   COALESCE(m.duration_ms,0) AS duration_ms,COALESCE(c.completed,false) AS completed,
-                   p.last_confirmed_at AS updated_at,COALESCE(g.can_play,true) AS can_play
-            FROM catalog_items i JOIN library_grants g ON g.library_id=i.library_id AND g.user_id=$1 AND g.can_read
-            LEFT JOIN user_progress p ON p.user_id=$1 AND p.item_id=i.item_id
-            LEFT JOIN user_completion c ON c.user_id=$1 AND c.item_id=i.item_id
+        "WITH activity AS (
+            SELECT item_id,p.position,p.last_confirmed_at,COALESCE(c.completed,false) AS completed
+            FROM (SELECT item_id,position,last_confirmed_at FROM user_progress
+                  WHERE user_id=$1 AND ($2::uuid IS NULL OR item_id=$2)) p
+            FULL JOIN (SELECT item_id,completed FROM user_completion
+                       WHERE user_id=$1 AND completed AND ($2::uuid IS NULL OR item_id=$2)) c USING(item_id)
+            WHERE p.position IS NOT NULL OR c.completed
+         ), recorded AS (
+            SELECT i.item_id,COALESCE((a.position->>'book_ms')::bigint,0) AS book_ms,
+                   COALESCE(m.duration_ms,0) AS duration_ms,a.completed,
+                   a.last_confirmed_at AS updated_at,COALESCE(g.can_play,true) AS can_play
+            FROM activity a JOIN catalog_items i USING(item_id)
+            JOIN library_grants g ON g.library_id=i.library_id AND g.user_id=$1 AND g.can_read
             LEFT JOIN media_versions m ON m.item_id=i.item_id
-                AND m.version_id=COALESCE((p.position->>'media_version_id')::uuid,i.version_id)
-            WHERE NOT i.hidden AND (p.position IS NOT NULL OR c.completed)
-                AND ($2::uuid IS NULL OR i.item_id=$2)
+                AND m.version_id=COALESCE((a.position->>'media_version_id')::uuid,i.version_id)
+            WHERE NOT i.hidden
          ), projected AS (
             SELECT *,completed OR (duration_ms>0 AND book_ms>=duration_ms) AS finished FROM recorded
          )
@@ -635,11 +669,17 @@ struct ItemsQuery {
     limit: Option<u16>,
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct InProgress {
+    library_items: Vec<Detail>,
+}
+
 async fn items_in_progress(
     State(api): State<Api>,
     Extension(principal): Extension<Principal>,
     query: Result<Query<ItemsQuery>, QueryRejection>,
-) -> Result<Json<Value>, Problem> {
+) -> Result<Json<InProgress>, Problem> {
     let Query(query) = query.map_err(|_| Problem::Invalid)?;
     let limit = query
         .limit
@@ -647,20 +687,22 @@ async fn items_in_progress(
         .unwrap_or(25)
         .min(100);
     let mut conn = api.runtime.pg().acquire().await?;
-    let rows = progress_rows(&mut conn, principal.user_id, None, Some(limit.into())).await?;
+    let mut tx = pg::catalog::read_snapshot(&mut conn).await?;
+    let rows = progress_rows(&mut tx, principal.user_id, None, Some(limit.into())).await?;
+    let ids = rows.iter().map(|row| row.item_id).collect::<Vec<_>>();
+    let mut books = book_details(&mut tx, principal.user_id, &ids, false, None).await?;
+    tx.commit().await.map_err(pg::Error::from)?;
     let mut items = Vec::with_capacity(rows.len());
     for row in rows {
-        match book_for_user(&mut conn, principal.user_id, row.item_id, false).await {
-            Ok(mut book) => {
-                book["progressLastUpdate"] =
-                    json!(row.updated_at.map_or(0, |time| time.timestamp_millis()));
-                items.push(book);
-            }
-            Err(Problem::Missing) => {}
-            Err(error) => return Err(error),
+        if let Some(mut book) = books.remove(&row.item_id) {
+            book.fields["progressLastUpdate"] =
+                json!(row.updated_at.map_or(0, |time| time.timestamp_millis()));
+            items.push(book);
         }
     }
-    Ok(Json(json!({"libraryItems": items})))
+    Ok(Json(InProgress {
+        library_items: items,
+    }))
 }
 
 #[derive(Deserialize)]

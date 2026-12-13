@@ -12,6 +12,7 @@ use tokio::{
     net::{TcpListener, UnixListener},
     signal::unix::{SignalKind, signal},
     sync::watch,
+    task::JoinSet,
     time::{Instant, sleep, timeout_at},
 };
 
@@ -50,33 +51,46 @@ pub async fn serve(runtime: Runtime, listener: TcpListener, origin: Option<Strin
     let mut sigterm = signal(SignalKind::terminate()).context("register SIGTERM handler")?;
     let mut sigint = signal(SignalKind::interrupt()).context("register SIGINT handler")?;
     let (stop, shutdown) = watch::channel(false);
-    let worker = (service == "worker").then(|| {
-        let runtime = runtime.clone();
-        let scan_stop = stop.subscribe();
-        let derived_stop = stop.subscribe();
-        let notification_stop = stop.subscribe();
-        let reader_email_stop = stop.subscribe();
-        let export_stop = stop.subscribe();
-        tokio::spawn(async move {
-            tokio::try_join!(
-                crate::scan::run(runtime.clone(), scan_stop),
-                crate::derived::run(runtime.clone(), derived_stop),
-                crate::pg::accounts::exports(runtime.clone(), export_stop),
-                crate::pg::reader_email::run(runtime.clone(), reader_email_stop),
-                crate::pg::notifications::run(runtime, notification_stop),
-            )?;
-            Ok::<(), anyhow::Error>(())
-        })
-    });
-    let edge_task = runtime.download_edge().is_some().then(|| {
+    let mut tasks = JoinSet::new();
+    if service == "worker" {
+        supervise(
+            &mut tasks,
+            "scanner",
+            crate::scan::run(runtime.clone(), stop.subscribe()),
+        );
+        supervise(
+            &mut tasks,
+            "derived media",
+            crate::derived::run(runtime.clone(), stop.subscribe()),
+        );
+        supervise(
+            &mut tasks,
+            "account exports",
+            crate::pg::accounts::exports(runtime.clone(), stop.subscribe()),
+        );
+        supervise(
+            &mut tasks,
+            "reader mail",
+            crate::pg::reader_email::run(runtime.clone(), stop.subscribe()),
+        );
+        if runtime.notification_relay().is_some() {
+            supervise(
+                &mut tasks,
+                "notification relay",
+                crate::pg::notifications::run(runtime.clone(), stop.subscribe()),
+            );
+        }
+    }
+    if runtime.download_edge().is_some() {
         let runtime = runtime.clone();
         let closing = stop.subscribe();
-        tokio::spawn(async move {
+        supervise(&mut tasks, "download observer", async move {
             if let Some(edge) = runtime.download_edge() {
                 edge.run(runtime.pg(), closing).await;
             }
-        })
-    });
+            Ok(())
+        });
+    }
     let notice = runtime.config().drain_notice;
     let app_routes = app
         .as_ref()
@@ -97,11 +111,19 @@ pub async fn serve(runtime: Runtime, listener: TcpListener, origin: Option<Strin
     };
     tokio::pin!(server);
     tracing::info!(event = "listening", service);
-    tokio::select! {
-        result = &mut server => return result.context("HTTP listener stopped"),
-        _ = sigterm.recv() => {},
-        _ = sigint.recv() => {},
-    }
+    // A listener must not keep reporting healthy after an essential loop
+    // returns or panics. Drain the remaining tasks, then fail the process so
+    // the service manager can restart it. An API may have no background tasks.
+    let mut listener_done = false;
+    let outcome = tokio::select! {
+        result = &mut server => {
+            listener_done = true;
+            result.context("HTTP listener stopped").and_then(|_| anyhow::bail!("HTTP listener exited unexpectedly"))
+        },
+        failure = unexpected_exit(&mut tasks) => Err(failure),
+        _ = sigterm.recv() => Ok(()),
+        _ = sigint.recv() => Ok(()),
+    };
     runtime.begin_drain();
     let deadline = Instant::now() + runtime.config().drain;
     tracing::info!(
@@ -111,16 +133,11 @@ pub async fn serve(runtime: Runtime, listener: TcpListener, origin: Option<Strin
     );
     stop.send_replace(true);
     match timeout_at(deadline, async {
-        server.await?;
-        if let Some(worker) = worker {
-            worker
-                .await
-                .context("scan worker terminated unexpectedly")??;
+        if !listener_done {
+            server.await?;
         }
-        if let Some(observer) = edge_task {
-            observer
-                .await
-                .context("download observer terminated unexpectedly")?;
+        while let Some(task) = tasks.join_next().await {
+            task.context("background task failed during shutdown")??;
         }
         runtime.pg().close().await;
         Ok::<(), anyhow::Error>(())
@@ -133,7 +150,29 @@ pub async fn serve(runtime: Runtime, listener: TcpListener, origin: Option<Strin
         }
         Err(_) => tracing::warn!(event = "drain_deadline_reached", service),
     }
-    Ok(())
+    outcome
+}
+
+fn supervise(
+    tasks: &mut JoinSet<Result<&'static str>>,
+    name: &'static str,
+    task: impl Future<Output = Result<()>> + Send + 'static,
+) {
+    tasks.spawn(async move {
+        task.await.with_context(|| format!("{name} task failed"))?;
+        Ok(name)
+    });
+}
+
+async fn unexpected_exit(tasks: &mut JoinSet<Result<&'static str>>) -> anyhow::Error {
+    match tasks.join_next().await {
+        None => std::future::pending().await,
+        Some(Ok(Ok(name))) => anyhow::anyhow!("{name} exited unexpectedly"),
+        Some(Ok(Err(error))) => error,
+        Some(Err(error)) => {
+            anyhow::Error::new(error).context("background task terminated unexpectedly")
+        }
+    }
 }
 
 async fn drain(mut shutdown: watch::Receiver<bool>, notice: Duration) {
@@ -184,5 +223,36 @@ impl AppSocket {
 impl Drop for AppSocket {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.path);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn early_background_exit_is_observed_without_a_shutdown_signal() {
+        let mut tasks = JoinSet::new();
+        supervise(&mut tasks, "keep running", std::future::pending());
+        supervise(&mut tasks, "scanner", async { Ok(()) });
+        assert_eq!(
+            unexpected_exit(&mut tasks).await.to_string(),
+            "scanner exited unexpectedly"
+        );
+        assert_eq!(tasks.len(), 1);
+        supervise(&mut tasks, "exports", async {
+            anyhow::bail!("test failure")
+        });
+        let error = unexpected_exit(&mut tasks).await;
+        assert_eq!(error.to_string(), "exports task failed");
+        assert_eq!(error.root_cause().to_string(), "test failure");
+        supervise(&mut tasks, "failed task", async { panic!("test panic") });
+        let error = unexpected_exit(&mut tasks).await;
+        assert!(
+            error
+                .downcast_ref::<tokio::task::JoinError>()
+                .unwrap()
+                .is_panic()
+        );
     }
 }

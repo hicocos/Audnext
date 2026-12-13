@@ -1,6 +1,12 @@
 -- Run as the migration owner after applying the embedded migrations.
 -- psql -v ON_ERROR_STOP=1 -v api_role=ab_api -v worker_role=ab_worker -f deploy/grants.sql
 BEGIN;
+-- Imports made with pg_restore --no-privileges must also preserve the
+-- owner-only boundary on this invoker helper (schema 31 and newer).
+SELECT to_regprocedure('public.erase_reader_account(uuid)') IS NOT NULL AS have_erase_reader \gset
+\if :have_erase_reader
+REVOKE ALL ON FUNCTION public.erase_reader_account(uuid) FROM PUBLIC, :"api_role", :"worker_role";
+\endif
 GRANT USAGE ON SCHEMA public TO :"api_role", :"worker_role";
 GRANT SELECT ON _sqlx_migrations TO :"api_role", :"worker_role";
 GRANT SELECT ON users, libraries, library_grants TO :"api_role";
@@ -95,12 +101,28 @@ GRANT UPDATE (result_artifact_ids) ON scan_jobs TO :"worker_role";
 -- Account operations are present from migration 15.
 SELECT to_regclass('public.site_rules') IS NOT NULL AS account_operations \gset
 \if :account_operations
-GRANT INSERT (username,password_hash), UPDATE (password_hash,disabled_at,preferences,closure_requested_at,closure_decided_at,totp_key,totp_step) ON users TO :"api_role";
+GRANT INSERT (username,password_hash), UPDATE (password_hash,disabled_at,preferences,closure_requested_at,closure_decided_at) ON users TO :"api_role";
 GRANT INSERT, UPDATE ON library_grants TO :"api_role";
 GRANT UPDATE (hidden) ON catalog_items TO :"api_role";
-GRANT SELECT, UPDATE (version,name,announcement,help,contact,registration,maintenance,default_library,default_download,
-    device_limit,playback_limit,download_limit,download_seconds,scan_queue,transcode_queue,sync_batch,admin_batch)
+GRANT SELECT, UPDATE (version,name,announcement,help,contact,registration,maintenance)
     ON site_rules TO :"api_role";
+SELECT EXISTS (SELECT FROM pg_attribute WHERE attrelid='public.site_rules'::regclass
+    AND attname='default_group_id' AND NOT attisdropped) AS have_default_group \gset
+\if :have_default_group
+GRANT UPDATE (default_group_id) ON site_rules TO :"api_role";
+\else
+GRANT UPDATE (default_library,default_download) ON site_rules TO :"api_role";
+\endif
+SELECT to_regclass('public.access_group_limits') IS NOT NULL AS have_group_limits \gset
+\if :have_group_limits
+GRANT SELECT, UPDATE (revision,device_limit,playback_limit,download_limit,download_seconds,
+    scan_queue,transcode_queue,sync_batch,admin_batch) ON access_group_limits TO :"api_role";
+GRANT EXECUTE ON FUNCTION account_limits(uuid) TO :"api_role";
+GRANT SELECT ON automatic_scan_limits TO :"worker_role";
+\else
+GRANT UPDATE (device_limit,playback_limit,download_limit,download_seconds,scan_queue,transcode_queue,
+    sync_batch,admin_batch) ON site_rules TO :"api_role";
+\endif
 GRANT SELECT, INSERT ON account_events, feedback TO :"api_role";
 GRANT SELECT, INSERT, UPDATE (uses,revoked_at) ON invitations TO :"api_role";
 GRANT SELECT, INSERT, DELETE ON account_tokens, download_leases TO :"api_role";
@@ -160,7 +182,6 @@ GRANT SELECT, INSERT ON catalog_batch_results TO :"worker_role";
 GRANT INSERT ON account_events TO :"worker_role";
 GRANT UPDATE (overrides) ON catalog_items TO :"worker_role";
 GRANT EXECUTE ON FUNCTION lock_catalog_batch_actor(uuid,uuid),expire_catalog_batch_previews() TO :"worker_role";
-GRANT SELECT, INSERT, UPDATE, DELETE ON featured_books TO :"api_role";
 GRANT UPDATE (review_new_items) ON libraries TO :"api_role";
 GRANT UPDATE (publication) ON catalog_items TO :"api_role";
 GRANT SELECT, UPDATE (paused) ON operations_queue TO :"api_role";
@@ -239,5 +260,72 @@ SELECT to_regclass('public.plugin_packages') IS NOT NULL AS have_plugin_packages
 \if :have_plugin_packages
 GRANT SELECT, INSERT (id,manifest,digest,revision),
     UPDATE (manifest,digest,revision,enabled,updated_at), DELETE ON plugin_packages TO :"api_role";
+\endif
+SELECT to_regclass('public.access_groups') IS NOT NULL AS library_administration \gset
+\if :library_administration
+GRANT SELECT, INSERT, UPDATE (name,description,revision,updated_at,retired_at) ON access_groups TO :"api_role";
+GRANT SELECT, INSERT, DELETE ON access_group_members, access_group_rights TO :"api_role";
+GRANT SELECT, UPDATE (assigned,can_read,can_play,can_download,can_edit,can_manage,can_publish) ON individual_grants TO :"api_role";
+GRANT EXECUTE ON FUNCTION apply_access_groups(uuid[]) TO :"api_role";
+GRANT UPDATE (removed_at,name) ON devices TO :"api_role";
+GRANT UPDATE (hidden_from_subject,hidden_from_audit) ON account_events TO :"api_role";
+GRANT SELECT, UPDATE (routine_days,revision) ON audit_policy TO :"api_role";
+GRANT UPDATE (quiet) ON scan_jobs TO :"worker_role";
+GRANT EXECUTE ON FUNCTION routine_account_event(text) TO :"api_role";
+GRANT EXECUTE ON FUNCTION expire_routine_events() TO :"worker_role";
+GRANT EXECUTE ON FUNCTION bind_scan_directory(uuid,uuid,text,text,text,text,uuid,text),
+    detach_scan_directory(uuid,uuid,uuid) TO :"api_role";
+\endif
+SELECT to_regclass('public.invite_batches') IS NOT NULL AS have_invite_batches \gset
+\if :have_invite_batches
+GRANT SELECT, INSERT, UPDATE (generated,cancelled_at) ON invite_batches TO :"api_role";
+GRANT SELECT ON invite_state TO :"api_role";
+GRANT SELECT, INSERT, UPDATE (avatar_id,jpeg), DELETE ON account_avatars TO :"api_role";
+\endif
+SELECT to_regclass('public.registration_codes') IS NOT NULL AS have_registration_codes \gset
+\if :have_registration_codes
+GRANT SELECT, INSERT, UPDATE, DELETE ON registration_codes TO :"api_role";
+GRANT UPDATE (registration_email_required) ON smtp_settings TO :"api_role";
+\endif
+SELECT EXISTS (SELECT FROM information_schema.columns WHERE table_schema='public'
+    AND table_name='smtp_settings' AND column_name='email_filter') AS have_email_filter \gset
+\if :have_email_filter
+GRANT UPDATE (email_filter) ON smtp_settings TO :"api_role";
+GRANT SELECT (email_filter) ON smtp_settings TO :"worker_role";
+\endif
+SELECT to_regclass('public.hidden_job_records') IS NOT NULL AS have_record_cleanup \gset
+\if :have_record_cleanup
+REVOKE ALL ON FUNCTION public.remove_invitation_records(uuid,uuid[]), public.forget_job_records() FROM PUBLIC, :"worker_role";
+GRANT EXECUTE ON FUNCTION public.remove_invitation_records(uuid,uuid[]) TO :"api_role";
+GRANT SELECT, INSERT ON hidden_job_records TO :"api_role";
+GRANT UPDATE (dismissed) ON feedback_notifications TO :"api_role";
+GRANT UPDATE (reader_hidden_revision,admin_hidden_revision) ON feedback TO :"api_role";
+GRANT UPDATE (hidden_from_history) ON playback_events TO :"api_role";
+\endif
+SELECT EXISTS (SELECT FROM information_schema.columns WHERE table_schema='public'
+    AND table_name='libraries' AND column_name='metadata_precedence') AS audiobook_recognition \gset
+\if :audiobook_recognition
+GRANT UPDATE (metadata_precedence) ON libraries TO :"api_role";
+SELECT EXISTS (SELECT FROM information_schema.columns WHERE table_schema='public'
+    AND table_name='site_rules' AND column_name='scanner_parse_subtitle') AS global_scanner_subtitle \gset
+\if :global_scanner_subtitle
+GRANT UPDATE (scanner_parse_subtitle) ON site_rules TO :"api_role";
+REVOKE UPDATE (parse_subtitle) ON libraries FROM :"api_role";
+\else
+GRANT UPDATE (parse_subtitle) ON libraries TO :"api_role";
+\endif
+GRANT UPDATE (volume_manual) ON item_entities TO :"api_role";
+GRANT UPDATE (volume) ON item_entities TO :"worker_role";
+\endif
+SELECT EXISTS (SELECT FROM information_schema.columns WHERE table_schema='public'
+    AND table_name='site_rules' AND column_name='checkin_points') AS membership_rewards \gset
+\if :membership_rewards
+GRANT UPDATE (checkin_points,streak_bonus,listen_minutes,listen_points,weekly_bonus,
+    week_discount,month_discount,year_discount) ON site_rules TO :"api_role";
+\endif
+SELECT to_regclass('public.geetest_settings') IS NOT NULL AS have_geetest \gset
+\if :have_geetest
+GRANT SELECT, UPDATE (revision,enabled,policy,profiles) ON geetest_settings TO :"api_role";
+GRANT SELECT, INSERT (digest,upload_hash,upload_until), UPDATE (upload_hash), DELETE ON geetest_receipts TO :"api_role";
 \endif
 COMMIT;

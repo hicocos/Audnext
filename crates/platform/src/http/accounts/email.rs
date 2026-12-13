@@ -47,7 +47,7 @@ async fn update(
     request: Request,
 ) -> Result<Json<reader_email::Status>, Problem> {
     let headers = request.headers().clone();
-    let (input, _) = typed_input::<Update>(request).await?;
+    let input = typed_input::<Update>(request).await?;
     let address = input.email.as_deref().map(address).transpose()?;
     let (mut conn, principal, _) = api.authenticate(&headers, true, false).await?;
     let user = reader(&principal)?;
@@ -76,7 +76,7 @@ struct Verification {
 
 async fn verify(State(api): State<Api>, request: Request) -> Result<StatusCode, Problem> {
     let headers = request.headers().clone();
-    let (input, _) = typed_input::<Verification>(request).await?;
+    let input = typed_input::<Verification>(request).await?;
     if input.code.len() != 6 || !input.code.bytes().all(|byte| byte.is_ascii_digit()) {
         return Err(Problem::InvalidFields);
     }

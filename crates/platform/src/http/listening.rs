@@ -1,6 +1,7 @@
 pub(super) mod batches;
 mod bookmarks;
 mod conflicts;
+mod removal;
 
 use axum::{
     Json, Router,
@@ -32,6 +33,7 @@ use crate::pg::{
 
 pub(super) fn routes() -> Router<Api> {
     Router::new()
+        .merge(removal::routes())
         .route("/api/v1/items/{item_id}/progress", get(progress))
         .route("/api/v1/items/{item_id}/history", get(history))
         .route(
@@ -82,7 +84,7 @@ async fn history(
     store::book(&mut conn, principal.user_id, item, false).await?;
     let rows: Vec<(DateTime<Utc>, Uuid, SqlJson<Value>)> = sqlx::query_as(
         "SELECT committed_at,event_id,entry FROM playback_events
-         WHERE user_id=$1 AND item_id=$2 AND entry IS NOT NULL AND ($3::timestamptz IS NULL OR (committed_at,event_id)<($3,$4))
+         WHERE user_id=$1 AND item_id=$2 AND entry IS NOT NULL AND NOT hidden_from_history AND ($3::timestamptz IS NULL OR (committed_at,event_id)<($3,$4))
          ORDER BY committed_at DESC,event_id DESC LIMIT $5",
     ).bind(principal.user_id).bind(item).bind(after.map(|v| v.0)).bind(after.map(|v| v.1))
         .bind((limit + 1) as i64).fetch_all(&mut *conn).await.map_err(pg::Error::from)?;
@@ -216,12 +218,8 @@ async fn verify_position(
     item: Uuid,
     position: Position,
 ) -> Result<(), Problem> {
-    let layout = match store::timeline(conn, item, position.media_version_id).await {
-        Ok(layout) => layout,
-        Err(pg::Error::Missing) => return Err(INVALID_POSITION),
-        Err(error) => return Err(error.into()),
-    };
-    layout
+    store::PositionIndex::load(conn, item, position.media_version_id, &[position.track_id])
+        .await?
         .includes(position)
         .then_some(())
         .ok_or(INVALID_POSITION)

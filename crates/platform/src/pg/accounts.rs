@@ -1,15 +1,12 @@
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::{Connection, PgConnection};
 use uuid::Uuid;
 
-use super::{
-    Error,
-    identity::{self, Account},
-    mfa, reader_email,
-};
+use super::{Error, identity};
 
+pub(crate) mod groups;
+pub(crate) mod invites;
 pub(crate) mod membership;
 
 #[derive(Deserialize, Serialize, sqlx::FromRow)]
@@ -22,17 +19,10 @@ pub struct Rules {
     pub contact: String,
     pub registration: String,
     pub maintenance: bool,
-    pub default_library: Option<Uuid>,
-    #[serde(default)]
-    pub default_download: bool,
-    pub device_limit: i32,
-    pub playback_limit: i32,
-    pub download_limit: i32,
-    pub download_seconds: i32,
-    pub scan_queue: i32,
-    pub transcode_queue: i32,
-    pub sync_batch: i32,
-    pub admin_batch: i32,
+    // Optional on writes so older clients can edit other settings. The
+    // non-null site_rules column always supplies a boolean on reads.
+    pub scanner_parse_subtitle: Option<bool>,
+    pub default_group_id: Uuid,
 }
 
 impl Rules {
@@ -48,15 +38,7 @@ impl Rules {
             .into_iter()
             .all(|(value, max)| value.chars().count() <= max && !value.contains('\0'))
             && matches!(self.registration.as_str(), "closed" | "invite" | "open")
-            && !self.default_download
-            && (1..=100).contains(&self.device_limit)
-            && (1..=100).contains(&self.playback_limit)
-            && (1..=20).contains(&self.download_limit)
-            && (10..=1800).contains(&self.download_seconds)
-            && (1..=1000).contains(&self.scan_queue)
-            && (1..=1000).contains(&self.transcode_queue)
-            && (1..=100).contains(&self.sync_batch)
-            && (1..=50).contains(&self.admin_batch)
+            && !self.default_group_id.is_nil()
     }
 
     pub fn public(&self) -> Value {
@@ -73,38 +55,31 @@ pub async fn rules(conn: &mut PgConnection) -> Result<Rules, Error> {
 }
 
 pub async fn update_rules(
-    conn: &mut PgConnection,
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     actor: Uuid,
     input: Rules,
     request_id: Option<Uuid>,
 ) -> Result<Rules, Error> {
-    let mut tx = conn.begin().await?;
-    if let Some(id) = input.default_library {
-        require_library(&mut tx, id).await?;
-    }
     let previous: Value =
         sqlx::query_scalar("SELECT to_jsonb(s)-'singleton' FROM site_rules s FOR NO KEY UPDATE")
-            .fetch_one(&mut *tx)
+            .fetch_one(&mut **tx)
             .await?;
+    groups::require_reader_group(tx, input.default_group_id, None).await?;
     let result: Rules = sqlx::query_as(
         "UPDATE site_rules SET version=version+1,name=$2,announcement=$3,help=$4,contact=$5,registration=$6,
-           maintenance=$7,default_library=$8,device_limit=$9,playback_limit=$10,
-           download_limit=$11,download_seconds=$12,scan_queue=$13,transcode_queue=$14,sync_batch=$15,
-           admin_batch=$16 WHERE version=$1 RETURNING *",
+           maintenance=$7,default_group_id=$8,scanner_parse_subtitle=coalesce($9,scanner_parse_subtitle)
+           WHERE version=$1 RETURNING *",
     ).bind(input.version).bind(input.name).bind(input.announcement).bind(input.help).bind(input.contact)
-        .bind(input.registration).bind(input.maintenance).bind(input.default_library)
-        .bind(input.device_limit).bind(input.playback_limit).bind(input.download_limit).bind(input.download_seconds)
-        .bind(input.scan_queue).bind(input.transcode_queue).bind(input.sync_batch).bind(input.admin_batch)
-        .fetch_optional(&mut *tx).await?.ok_or(Error::Conflict)?;
+        .bind(input.registration).bind(input.maintenance).bind(input.default_group_id).bind(input.scanner_parse_subtitle)
+        .fetch_optional(&mut **tx).await?.ok_or(Error::Conflict)?;
     audit(
-        &mut tx,
+        tx,
         None,
         Some(actor),
         "site_rules_updated",
         json!({"before": previous, "after": result, "request_id":request_id}),
     )
     .await?;
-    tx.commit().await?;
     Ok(result)
 }
 
@@ -134,12 +109,40 @@ pub async fn lock_user(conn: &mut PgConnection, user: Uuid) -> Result<(), Error>
     Ok(())
 }
 
-pub async fn auth_budget(conn: &mut PgConnection, lane: &str, identity: &str) -> Result<(), Error> {
+#[derive(sqlx::FromRow)]
+pub(crate) struct LockedAccount {
+    pub operator: bool,
+    pub disabled: bool,
+    pub erased: bool,
+}
+
+/// Evaluate administrator actions against the row we actually locked.
+pub(crate) async fn lock_account(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    user: Uuid,
+) -> Result<LockedAccount, Error> {
+    sqlx::query_as(
+        "SELECT is_operator AS operator,disabled_at IS NOT NULL AS disabled,erased_at IS NOT NULL AS erased
+         FROM users WHERE user_id=$1 FOR NO KEY UPDATE",
+    )
+    .bind(user)
+    .fetch_optional(&mut **tx)
+    .await?
+    .ok_or(Error::Missing)
+}
+
+pub async fn auth_budget(
+    conn: &mut PgConnection,
+    lane: &str,
+    identity: &str,
+) -> Result<i32, Error> {
     let digest = identity::digest(&identity.to_lowercase());
     let bucket = i32::from(u16::from_be_bytes([digest[0], digest[1]]));
     let limits = match lane {
         "login" => [20, 600],
-        "join" | "recover" | "enroll" => [10, 120],
+        "invite" => [30, 240],
+        "signup_email" => [4, 30],
+        "join" | "recover" => [10, 120],
         _ => return Err(Error::Schema),
     };
     let (index, attempts): (i32, i32) = sqlx::query_as(
@@ -158,129 +161,7 @@ pub async fn auth_budget(conn: &mut PgConnection, lane: &str, identity: &str) ->
     if attempts > limit {
         return Err(Error::Quota("authentication_rate", i64::from(limit), 60));
     }
-    Ok(())
-}
-
-pub async fn join(
-    conn: &mut PgConnection,
-    username: &str,
-    hash: &str,
-    invite: Option<&[u8]>,
-    email: Option<&str>,
-) -> Result<Uuid, Error> {
-    let mut tx = conn.begin().await?;
-    let site: Rules = sqlx::query_as("SELECT * FROM site_rules FOR SHARE")
-        .fetch_one(&mut *tx)
-        .await?;
-    if site.maintenance {
-        return Err(Error::Maintenance);
-    }
-    if site.registration == "closed" || (site.registration == "invite" && invite.is_none()) {
-        return Err(Error::Forbidden);
-    }
-    let (invite_id, library, membership_days) = if let Some(code) = invite {
-        let id: Uuid = sqlx::query_scalar(
-            "SELECT invite_id FROM invitations WHERE token_hash=$1 FOR NO KEY UPDATE",
-        )
-        .bind(code)
-        .fetch_optional(&mut *tx)
-        .await?
-        .ok_or(Error::Credentials)?;
-        let (library, days): (Option<Uuid>, Option<i32>) = sqlx::query_as(
-            "UPDATE invitations SET uses=uses+1 WHERE invite_id=$1 AND revoked_at IS NULL
-              AND expires_at>clock_timestamp() AND uses<max_uses RETURNING library_id,membership_days",
-        )
-        .bind(id)
-        .fetch_optional(&mut *tx)
-        .await?
-        .ok_or(Error::Credentials)?;
-        (Some(id), library, days)
-    } else {
-        (None, site.default_library, None)
-    };
-    let user = identity::create_user(&mut tx, username, hash, false).await?;
-    if let Some(library) = library {
-        sqlx::query("INSERT INTO library_grants(user_id,library_id,can_read) VALUES($1,$2,true)")
-            .bind(user)
-            .bind(library)
-            .execute(&mut *tx)
-            .await?;
-    }
-    audit(
-        &mut tx,
-        Some(user),
-        Some(user),
-        "account_joined",
-        json!({"invite_id": invite_id, "library_id": library, "rules_version": site.version}),
-    )
-    .await?;
-    if let Some(days) = membership_days {
-        sqlx::query(
-            "UPDATE users SET membership_expires_at=clock_timestamp()+make_interval(hours=>$2*24)
-             WHERE user_id=$1",
-        )
-        .bind(user)
-        .bind(days)
-        .execute(&mut *tx)
-        .await?;
-    }
-    if let Some(address) = email {
-        reader_email::register(&mut tx, user, address).await?;
-    }
-    tx.commit().await?;
-    Ok(user)
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Invitation {
-    pub library_id: Option<Uuid>,
-    #[serde(default)]
-    pub can_download: bool,
-    pub uses: i32,
-    pub hours: i32,
-    pub quantity: i32,
-    pub membership_days: Option<i32>,
-}
-
-pub async fn create_invites(
-    conn: &mut PgConnection,
-    actor: Uuid,
-    input: Invitation,
-) -> Result<Vec<Value>, Error> {
-    let mut tx = conn.begin().await?;
-    let cap = rules(&mut tx).await?.admin_batch;
-    if input.quantity > cap {
-        return Err(Error::Quota("admin_batch", cap.into(), 1));
-    }
-    if let Some(library) = input.library_id {
-        require_library(&mut tx, library).await?;
-    }
-    let mut rows = Vec::new();
-    for _ in 0..input.quantity {
-        let code = identity::token()?;
-        let (id, expiry): (Uuid, DateTime<Utc>) = sqlx::query_as(
-            "INSERT INTO invitations(token_hash,created_by,expires_at,library_id,can_download,max_uses,membership_days)
-             VALUES($1,$2,statement_timestamp()+make_interval(hours=>$3),$4,false,$5,$6) RETURNING invite_id,expires_at",
-        ).bind(identity::digest(&code).as_slice()).bind(actor).bind(input.hours).bind(input.library_id)
-            .bind(input.uses).bind(input.membership_days).fetch_one(&mut *tx).await?;
-        audit(
-            &mut tx,
-            None,
-            Some(actor),
-            "invite_created",
-            json!({"invite_id": id, "library_id": input.library_id, "max_uses": input.uses,
-                "expires_at": expiry, "membership_days": input.membership_days}),
-        )
-        .await?;
-        let mut issued = json!({"invite_id": id, "expires_at": expiry, "code": code});
-        if let Some(days) = input.membership_days {
-            issued["membership_days"] = json!(days);
-        }
-        rows.push(issued);
-    }
-    tx.commit().await?;
-    Ok(rows)
+    Ok(attempts)
 }
 
 pub async fn require_library(conn: &mut PgConnection, id: Uuid) -> Result<(), Error> {
@@ -320,131 +201,41 @@ pub async fn invalidate(
     Ok(())
 }
 
-pub async fn mint(
+pub async fn mint_password_reset(
     conn: &mut PgConnection,
     user: Uuid,
     actor: Option<Uuid>,
-    purpose: &str,
 ) -> Result<String, Error> {
     let mut tx = conn.begin().await?;
-    lock_user(&mut tx, user).await?;
-    let (operator, active): (bool, bool) = sqlx::query_as(
-        "SELECT is_operator, disabled_at IS NULL AND erased_at IS NULL FROM users WHERE user_id=$1",
-    )
-    .bind(user)
-    .fetch_one(&mut *tx)
-    .await?;
-    if !active || (actor.is_some() && operator) || (purpose == "enrollment" && !operator) {
+    let secret = mint_password_reset_in(&mut tx, user, actor).await?;
+    tx.commit().await?;
+    Ok(secret)
+}
+
+pub(crate) async fn mint_password_reset_in(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    user: Uuid,
+    actor: Option<Uuid>,
+) -> Result<String, Error> {
+    let account = lock_account(tx, user).await?;
+    if account.disabled || account.erased || (actor.is_some() && account.operator) {
         return Err(Error::Forbidden);
     }
-    sqlx::query("DELETE FROM account_tokens WHERE user_id=$1 AND purpose=$2")
+    sqlx::query("DELETE FROM account_tokens WHERE user_id=$1 AND purpose='password'")
         .bind(user)
-        .bind(purpose)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
-    let secret = store_token(
-        &mut tx,
-        user,
-        purpose,
-        if purpose == "enrollment" {
-            "15 minutes"
-        } else {
-            "30 minutes"
-        },
-    )
-    .await?;
-    if purpose == "enrollment" {
-        invalidate(&mut tx, user, None).await?;
-        sqlx::query("UPDATE users SET totp_key=NULL,totp_step=-1 WHERE user_id=$1")
-            .bind(user)
-            .execute(&mut *tx)
-            .await?;
-        sqlx::query("DELETE FROM account_tokens WHERE user_id=$1 AND purpose='recovery'")
-            .bind(user)
-            .execute(&mut *tx)
-            .await?;
-    }
-    audit(
-        &mut tx,
-        Some(user),
-        actor,
-        if purpose == "enrollment" {
-            "enrollment_issued"
-        } else {
-            "password_reset_issued"
-        },
-        json!({}),
-    )
-    .await?;
-    tx.commit().await?;
-    Ok(secret)
-}
-
-async fn store_token(
-    conn: &mut PgConnection,
-    user: Uuid,
-    purpose: &str,
-    lifetime: &str,
-) -> Result<String, Error> {
     let secret = identity::token()?;
-    sqlx::query("INSERT INTO account_tokens(token_hash,user_id,purpose,expires_at) VALUES($1,$2,$3,clock_timestamp()+$4::text::interval)")
-        .bind(identity::digest(&secret).as_slice()).bind(user).bind(purpose).bind(lifetime).execute(conn).await?;
-    Ok(secret)
-}
-
-pub async fn enroll(
-    conn: &mut PgConnection,
-    account: &Account,
-    secret: &[u8],
-    key: &mfa::Key,
-) -> Result<Value, Error> {
-    let mut tx = conn.begin().await?;
-    let user = account.user_id;
-    lock_user(&mut tx, user).await?;
-    let operator: bool = sqlx::query_scalar(
-        "SELECT is_operator FROM users WHERE user_id=$1 AND disabled_at IS NULL AND password_hash=$2",
-    ).bind(user).bind(&account.password_hash).fetch_optional(&mut *tx).await?.ok_or(Error::Credentials)?;
-    if !operator {
-        return Err(Error::Credentials);
-    }
-    let consumed: String = sqlx::query_scalar(
-        "DELETE FROM account_tokens WHERE user_id=$1 AND token_hash=$2 AND purpose IN ('enrollment','recovery')
-           AND expires_at>clock_timestamp() RETURNING purpose",
-    ).bind(user).bind(secret).fetch_optional(&mut *tx).await?.ok_or(Error::Credentials)?;
-    let (seed, sealed) = key.enroll(user)?;
-    sqlx::query("UPDATE users SET totp_key=$2,totp_step=-1 WHERE user_id=$1")
-        .bind(user)
-        .bind(sealed)
-        .execute(&mut *tx)
-        .await?;
     sqlx::query(
-        "DELETE FROM account_tokens WHERE user_id=$1 AND purpose IN ('enrollment','recovery')",
+        "INSERT INTO account_tokens(token_hash,user_id,purpose,expires_at)
+         VALUES($1,$2,'password',clock_timestamp()+interval '30 minutes')",
     )
+    .bind(identity::digest(&secret).as_slice())
     .bind(user)
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await?;
-    let mut recovery = Vec::new();
-    for _ in 0..8 {
-        recovery.push(store_token(&mut tx, user, "recovery", "365 days").await?);
-    }
-    invalidate(&mut tx, user, None).await?;
-    let retired_devices = sqlx::query(
-        "UPDATE devices SET revoked_at=clock_timestamp() WHERE user_id=$1 AND revoked_at IS NULL",
-    )
-    .bind(user)
-    .execute(&mut *tx)
-    .await?
-    .rows_affected();
-    audit(
-        &mut tx,
-        Some(user),
-        Some(user),
-        "second_factor_enrolled",
-        json!({"recovered": consumed == "recovery", "retired_devices": retired_devices}),
-    )
-    .await?;
-    tx.commit().await?;
-    Ok(json!({"seed": seed, "recovery_codes": recovery, "period_seconds": 30, "digits": 6}))
+    audit(tx, Some(user), actor, "password_reset_issued", json!({})).await?;
+    Ok(secret)
 }
 
 // The caller holds the account transaction lock and has checked the session or reset subject.
@@ -551,6 +342,9 @@ pub(crate) async fn exports(
             _ = stop.changed() => return Ok(()),
             _ = ticks.tick() => {}
         }
+        if !runtime.worker_database_ready() {
+            continue;
+        }
         let expiry = pg
             .measure("expire_membership", async {
                 let mut conn = pg.acquire().await?;
@@ -574,7 +368,7 @@ pub(crate) async fn exports(
                 .execute(&mut *conn)
                 .await?;
             if cleanup == 0 {
-                sqlx::query("SELECT expire_account_resources()")
+                sqlx::query("SELECT expire_account_resources(),expire_routine_events()")
                     .execute(&mut *conn)
                     .await?;
                 if runtime.config().operations_retention {
@@ -607,7 +401,7 @@ pub(crate) async fn exports(
 pub async fn playback_admission(conn: &mut PgConnection, user: Uuid) -> Result<(), Error> {
     let (count, limit, maintenance): (i64, i32, bool) = sqlx::query_as(
         "SELECT (SELECT count(*) FROM playback_sessions WHERE user_id=$1 AND NOT closed
-            AND least(active_until,sync_deadline_at)>statement_timestamp()),playback_limit,maintenance FROM site_rules",
+            AND least(active_until,sync_deadline_at)>statement_timestamp()),playback_limit,maintenance FROM account_limits($1) CROSS JOIN site_rules",
     ).bind(user).fetch_one(conn).await?;
     if maintenance {
         return Err(Error::Maintenance);

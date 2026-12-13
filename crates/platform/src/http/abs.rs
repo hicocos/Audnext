@@ -1,4 +1,5 @@
 mod catalog;
+mod detail;
 mod media;
 
 use axum::{
@@ -115,6 +116,7 @@ async fn status() -> Json<Value> {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Login {
+    geetest: Option<crate::http::geetest::Proof>,
     username: String,
     password: String,
 }
@@ -132,7 +134,13 @@ async fn login(State(api): State<Api>, request: Request) -> Result<Response, Pro
     if !length(&input.username, 128) || !length(&input.password, 1024) {
         return Err(Problem::InvalidFields);
     }
-    api.budget("login", &input.username).await?;
+    api.guard(
+        crate::http::geetest::Scene::Login,
+        "login",
+        &input.username,
+        input.geetest,
+    )
+    .await?;
     let account = api.verify(&input.username, input.password).await?;
     let pg = api.runtime.pg();
     let ttl = api.runtime.config();
@@ -150,9 +158,6 @@ async fn login(State(api): State<Api>, request: Request) -> Result<Response, Pro
                     channel: SignInChannel::Audiobookshelf,
                     access_ttl: ttl.access_ttl,
                     family_ttl: ttl.refresh_ttl,
-                    second_factor: None,
-                    mfa: None,
-                    web_password_only: None,
                 },
             ),
         )

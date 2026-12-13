@@ -27,13 +27,32 @@ struct Remove {
     expected_revision: i64,
 }
 
-async fn list(State(api): State<Api>, headers: HeaderMap) -> Result<Json<Value>, Problem> {
+#[derive(Deserialize)]
+struct CollectionQuery {
+    #[serde(default)]
+    preview: bool,
+}
+
+async fn list(
+    State(api): State<Api>,
+    headers: HeaderMap,
+    query: Result<Query<CollectionQuery>, QueryRejection>,
+) -> Result<Json<Value>, Problem> {
     let (mut conn, principal, _) = api.authenticate(&headers, false, false).await?;
-    let result: Value = sqlx::query_scalar(
+    let Query(query) = query.map_err(|_| Problem::Invalid)?;
+    let (join, preview) = if query.preview {
+        (
+            format!("LEFT JOIN ({ITEM_VIEW}) s ON s.item_id=i.item_id"),
+            format!(",'preview',{LIST_PREVIEW}"),
+        )
+    } else {
+        (String::new(), String::new())
+    };
+    let statement = format!(
         "WITH collections AS (
             SELECT collection_id,name,item_ids,revision FROM user_collections WHERE user_id=$1
             UNION ALL
-            SELECT uuid_nil.collection_id,NULL,'{}',0
+            SELECT uuid_nil.collection_id,NULL,'{{}}',0
             FROM (VALUES ('00000000-0000-0000-0000-000000000000'::uuid)) uuid_nil(collection_id)
             WHERE NOT EXISTS (SELECT 1 FROM user_collections WHERE user_id=$1 AND collection_id=uuid_nil.collection_id)
          )
@@ -41,12 +60,17 @@ async fn list(State(api): State<Api>, headers: HeaderMap) -> Result<Json<Value>,
             'collection_id',c.collection_id,'name',c.name,'revision',c.revision,'items', coalesce(books.items,'[]'))
             ORDER BY c.name NULLS FIRST,c.collection_id))
          FROM collections c LEFT JOIN LATERAL (
-            SELECT jsonb_agg(jsonb_build_object('item_id',i.item_id,'title',i.title) ORDER BY a.ord) AS items
+            SELECT jsonb_agg(jsonb_build_object('item_id',i.item_id,'title',i.title{preview}) ORDER BY a.ord) AS items
             FROM unnest(c.item_ids) WITH ORDINALITY a(id,ord)
-            JOIN catalog_items i ON i.item_id=a.id JOIN library_grants g USING(library_id)
+            JOIN catalog_items i ON i.item_id=a.id JOIN library_grants g USING(library_id) {join}
             WHERE NOT i.hidden AND g.user_id=$1 AND g.can_read
          ) books ON true"
-    ).bind(principal.user_id).fetch_one(&mut *conn).await.map_err(pg::Error::from)?;
+    );
+    let result: Value = sqlx::query_scalar(&statement)
+        .bind(principal.user_id)
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(pg::Error::from)?;
     Ok(Json(result))
 }
 

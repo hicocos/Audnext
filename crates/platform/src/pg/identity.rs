@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 use sqlx::{Connection, PgConnection};
 use uuid::Uuid;
 
-use super::{Error, accounts, mfa, plugins};
+use super::{Error, accounts, plugins};
 use serde_json::json;
 
 #[derive(Clone, Copy, PartialEq, Deserialize, Serialize, sqlx::Type)]
@@ -19,21 +19,8 @@ pub enum Transport {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct WebPasswordOnly {
-    pub operator: Uuid,
-    pub activation: Uuid,
-}
-
-impl WebPasswordOnly {
-    pub fn cookie_prefix(self) -> String {
-        format!("admin-password.{}.", self.activation)
-    }
-}
-
-#[derive(Clone, Copy)]
 pub(crate) enum CredentialKind {
     Standard(Transport),
-    WebPasswordOnly(WebPasswordOnly),
     Audiobookshelf,
 }
 
@@ -43,7 +30,6 @@ impl CredentialKind {
     pub fn transport(self) -> Transport {
         match self {
             Self::Standard(transport) => transport,
-            Self::WebPasswordOnly(_) => Transport::Web,
             Self::Audiobookshelf => Transport::Bearer,
         }
     }
@@ -55,19 +41,14 @@ impl CredentialKind {
         }
     }
 
-    fn allows(self, user: Uuid, operator: bool, second_factor: bool) -> bool {
-        match self {
-            Self::Standard(_) => !operator || second_factor,
-            Self::WebPasswordOnly(policy) => user == policy.operator && operator && !second_factor,
-            Self::Audiobookshelf => !operator && !second_factor,
-        }
+    fn allows(self, operator: bool) -> bool {
+        !operator || !matches!(self, Self::Audiobookshelf)
     }
 
     fn token(self) -> Result<String, Error> {
         let value = token()?;
         match self {
             Self::Standard(_) => Ok(value),
-            Self::WebPasswordOnly(policy) => Ok(policy.cookie_prefix() + &value),
             Self::Audiobookshelf => Ok(format!("{ABS_TOKEN_PREFIX}{value}")),
         }
     }
@@ -97,6 +78,7 @@ pub struct Library {
 
 #[derive(sqlx::FromRow)]
 pub struct Account {
+    pub is_operator: bool,
     pub user_id: Uuid,
     pub active: bool,
     pub password_hash: String,
@@ -109,13 +91,6 @@ pub struct Principal {
     pub device_id: Uuid,
     pub is_operator: bool,
     pub membership_expires_at: Option<DateTime<Utc>>,
-}
-
-#[derive(sqlx::FromRow)]
-struct AccessSession {
-    #[sqlx(flatten)]
-    principal: Principal,
-    second_factor: bool,
 }
 
 #[derive(Serialize)]
@@ -203,7 +178,7 @@ pub(crate) async fn create_user(
         "INSERT INTO users (username,password_hash) VALUES($1,$2)"
     };
     sqlx::query_scalar(&format!(
-        "{statement} ON CONFLICT (username) DO NOTHING RETURNING user_id"
+        "{statement} ON CONFLICT DO NOTHING RETURNING user_id"
     ))
     .bind(username)
     .bind(hash)
@@ -214,7 +189,13 @@ pub(crate) async fn create_user(
 
 pub async fn account(conn: &mut PgConnection, username: &str) -> Result<Option<Account>, Error> {
     Ok(
-        sqlx::query_as("SELECT user_id, password_hash, disabled_at IS NULL AND erased_at IS NULL AS active FROM users WHERE username = $1")
+        sqlx::query_as(
+            "SELECT user_id,password_hash,active,is_operator FROM (
+                 SELECT user_id,username,password_hash,is_operator,disabled_at IS NULL AND erased_at IS NULL AS active,
+                        count(*) OVER () AS matches
+                 FROM users WHERE username COLLATE library_name_order=$1
+             ) candidates WHERE matches=1 OR username=$1"
+        )
             .bind(username)
             .fetch_optional(conn)
             .await?,
@@ -225,8 +206,8 @@ pub(crate) async fn authenticate(
     conn: &mut PgConnection,
     access: &Credential,
 ) -> Result<Principal, Error> {
-    sqlx::query_as::<_, AccessSession>(
-        "SELECT u.user_id, f.family_id, d.device_id, u.is_operator, u.membership_expires_at, f.second_factor
+    sqlx::query_as::<_, Principal>(
+        "SELECT u.user_id, f.family_id, d.device_id, u.is_operator, u.membership_expires_at
          FROM credentials c JOIN credential_families f USING (family_id)
          JOIN devices d USING (device_id) JOIN users u USING (user_id)
          WHERE c.access_hash = $1 AND c.consumed_at IS NULL
@@ -242,14 +223,7 @@ pub(crate) async fn authenticate(
     .bind(access.kind.plugin())
     .fetch_optional(conn)
     .await?
-    .filter(|session| {
-        access.kind.allows(
-            session.principal.user_id,
-            session.principal.is_operator,
-            session.second_factor,
-        )
-    })
-    .map(|session| session.principal)
+    .filter(|principal| access.kind.allows(principal.is_operator))
     .ok_or(Error::Credentials)
 }
 
@@ -265,9 +239,6 @@ pub(crate) struct SignIn<'a> {
     pub channel: SignInChannel,
     pub access_ttl: u32,
     pub family_ttl: u32,
-    pub second_factor: Option<&'a str>,
-    pub mfa: Option<&'a mfa::Key>,
-    pub web_password_only: Option<WebPasswordOnly>,
 }
 
 pub(crate) async fn login(conn: &mut PgConnection, input: SignIn<'_>) -> Result<Issued, Error> {
@@ -278,22 +249,21 @@ pub(crate) async fn login(conn: &mut PgConnection, input: SignIn<'_>) -> Result<
         channel,
         access_ttl,
         family_ttl,
-        second_factor,
-        mfa,
-        web_password_only,
     } = input;
     let user = account.user_id;
     let mut tx = conn.begin().await?;
-    let (transport, plugin) = match channel {
-        SignInChannel::Native(transport) => (transport, None),
-        SignInChannel::Audiobookshelf => (Transport::Bearer, Some(plugins::AUDIOBOOKSHELF)),
+    let kind = match channel {
+        SignInChannel::Native(transport) => CredentialKind::Standard(transport),
+        SignInChannel::Audiobookshelf => CredentialKind::Audiobookshelf,
     };
+    let transport = kind.transport();
+    let plugin = kind.plugin();
     if let Some(plugin) = plugin {
         plugins::lock_enabled(&mut tx, plugin).await?;
     }
     accounts::lock_user(&mut tx, user).await?;
-    let (operator, sealed, last, now, expired): (bool, Option<Vec<u8>>, i64, i64, bool) = sqlx::query_as(
-        "SELECT is_operator,totp_key,totp_step,floor(extract(epoch FROM clock_timestamp()))::bigint,
+    let (operator, expired): (bool, bool) = sqlx::query_as(
+        "SELECT is_operator,
                 NOT is_operator AND COALESCE(membership_expires_at<=clock_timestamp(),false)
          FROM users WHERE user_id=$1 AND password_hash=$2 AND disabled_at IS NULL AND erased_at IS NULL",
     )
@@ -302,34 +272,14 @@ pub(crate) async fn login(conn: &mut PgConnection, input: SignIn<'_>) -> Result<
     .fetch_optional(&mut *tx)
     .await?
     .ok_or(Error::Credentials)?;
-    if plugin.is_some() && operator {
+    if operator != account.is_operator || !kind.allows(operator) {
         return Err(Error::Credentials);
     }
     if expired {
         return Err(Error::MembershipExpired);
     }
-    let password_only = web_password_only.filter(|policy| {
-        operator
-            && user == policy.operator
-            && transport == Transport::Web
-            && second_factor.is_none()
-    });
-    let verified_factor = operator && password_only.is_none();
-    if verified_factor {
-        let key = mfa.ok_or(Error::MfaKey)?;
-        let (sealed, code) = sealed
-            .as_deref()
-            .zip(second_factor)
-            .ok_or(Error::SecondFactor)?;
-        let step = key.step(user, sealed, code, now, last)?;
-        sqlx::query("UPDATE users SET totp_step=$2 WHERE user_id=$1")
-            .bind(user)
-            .bind(step)
-            .execute(&mut *tx)
-            .await?;
-    }
     let device: Device = if let Some(id) = device_id {
-        sqlx::query_as(
+        let mut existing: Device = sqlx::query_as(
             "SELECT device_id, name, created_at, revoked_at FROM devices
              WHERE device_id = $1 AND user_id = $2 AND revoked_at IS NULL
                 AND plugin_id IS NOT DISTINCT FROM $3 FOR UPDATE",
@@ -339,10 +289,24 @@ pub(crate) async fn login(conn: &mut PgConnection, input: SignIn<'_>) -> Result<
         .bind(plugin)
         .fetch_optional(&mut *tx)
         .await?
-        .ok_or(Error::Conflict)?
+        .ok_or(Error::Conflict)?;
+        // Upgrade the old web placeholder in-place. Keep any custom label
+        // and the device ID shared by sessions, receipts and playback.
+        if transport == Transport::Web
+            && existing.name == "网页浏览器"
+            && existing.name != device_name
+        {
+            sqlx::query("UPDATE devices SET name=$2 WHERE device_id=$1")
+                .bind(id)
+                .bind(device_name)
+                .execute(&mut *tx)
+                .await?;
+            existing.name = device_name.to_owned();
+        }
+        existing
     } else {
         let (count, limit): (i64, i32) = sqlx::query_as(
-            "SELECT (SELECT count(*) FROM devices WHERE user_id=$1 AND revoked_at IS NULL), device_limit FROM site_rules",
+            "SELECT (SELECT count(*) FROM devices WHERE user_id=$1 AND revoked_at IS NULL), device_limit FROM account_limits($1)",
         ).bind(user).fetch_one(&mut *tx).await?;
         if count >= i64::from(limit) {
             return Err(Error::Quota("devices", limit.into(), 1));
@@ -358,26 +322,23 @@ pub(crate) async fn login(conn: &mut PgConnection, input: SignIn<'_>) -> Result<
         .await?
     };
     let (family, expiry): (Uuid, DateTime<Utc>) = sqlx::query_as(
-        "INSERT INTO credential_families (device_id, transport, expires_at,second_factor)
-         VALUES ($1, $2, now() + make_interval(secs => $3),$4) RETURNING family_id, expires_at",
+        "INSERT INTO credential_families (device_id, transport, expires_at)
+         VALUES ($1, $2, now() + make_interval(secs => $3)) RETURNING family_id, expires_at",
     )
     .bind(device.device_id)
     .bind(transport)
     .bind(f64::from(family_ttl))
-    .bind(verified_factor)
     .fetch_one(&mut *tx)
     .await?;
-    let kind = if plugin.is_some() {
-        CredentialKind::Audiobookshelf
-    } else {
-        password_only.map_or(
-            CredentialKind::Standard(transport),
-            CredentialKind::WebPasswordOnly,
-        )
-    };
     let issued = issue(&mut tx, family, expiry, user, device, kind, access_ttl).await?;
-    accounts::audit(&mut tx, Some(user), Some(user), "signed_in",
-        json!({"device_id": issued.auth.device.device_id, "transport": transport, "second_factor": verified_factor})).await?;
+    accounts::audit(
+        &mut tx,
+        Some(user),
+        Some(user),
+        "signed_in",
+        json!({"device_id": issued.auth.device.device_id, "transport": transport}),
+    )
+    .await?;
     tx.commit().await?;
     Ok(issued)
 }
@@ -401,8 +362,8 @@ pub(crate) async fn refresh(
     .bind(refresh.hash.as_slice()).bind(refresh.kind.transport()).bind(refresh.kind.plugin())
     .fetch_optional(&mut *tx).await?.ok_or(Error::Credentials)?;
     accounts::lock_user(&mut tx, user).await?;
-    let (expiry, operator, second_factor): (DateTime<Utc>, bool, bool) = sqlx::query_as(
-        "SELECT f.expires_at, u.is_operator, f.second_factor
+    let (expiry, operator): (DateTime<Utc>, bool) = sqlx::query_as(
+        "SELECT f.expires_at, u.is_operator
          FROM credential_families f JOIN devices d USING(device_id) JOIN users u USING(user_id)
          WHERE family_id=$1 AND f.revoked_at IS NULL AND f.expires_at>clock_timestamp()
            AND d.revoked_at IS NULL AND u.disabled_at IS NULL AND u.erased_at IS NULL
@@ -412,7 +373,7 @@ pub(crate) async fn refresh(
     .fetch_optional(&mut *tx)
     .await?
     .ok_or(Error::Credentials)?;
-    if !refresh.kind.allows(user, operator, second_factor) {
+    if !refresh.kind.allows(operator) {
         return Err(Error::Credentials);
     }
     let consumed = sqlx::query(
@@ -456,7 +417,7 @@ pub(crate) async fn abs_refresh_device(
          JOIN devices d USING (device_id) JOIN users u USING (user_id)
          JOIN builtin_plugins p ON p.id=d.plugin_id
          WHERE c.refresh_hash=$1 AND c.consumed_at IS NULL
-           AND f.transport='bearer' AND NOT f.second_factor AND f.revoked_at IS NULL
+           AND f.transport='bearer' AND f.revoked_at IS NULL
            AND f.expires_at>statement_timestamp() AND d.revoked_at IS NULL
            AND p.id=$2 AND p.enabled AND NOT u.is_operator
            AND u.disabled_at IS NULL AND u.erased_at IS NULL
@@ -547,7 +508,7 @@ pub async fn revoke(conn: &mut PgConnection, user: Uuid, id: Uuid) -> Result<Dev
     accounts::lock_user(&mut tx, user).await?;
     let device = sqlx::query_as(
         "UPDATE devices SET revoked_at = COALESCE(revoked_at, clock_timestamp())
-         WHERE device_id = $1 AND user_id = $2 RETURNING device_id, name, created_at, revoked_at",
+         WHERE device_id = $1 AND user_id = $2 AND removed_at IS NULL RETURNING device_id, name, created_at, revoked_at",
     )
     .bind(id)
     .bind(user)
@@ -579,21 +540,52 @@ async fn release_device_media(conn: &mut PgConnection, device: Uuid) -> Result<(
     Ok(())
 }
 
+pub(crate) async fn remove_device(
+    conn: &mut PgConnection,
+    user: Uuid,
+    id: Uuid,
+) -> Result<(), Error> {
+    // Called with the account locked. Keep the opaque FK for progress receipts,
+    // but strip the name and revoke every credential for this device.
+    let active:bool=sqlx::query_scalar(
+        "SELECT revoked_at IS NULL FROM devices WHERE user_id=$1 AND device_id=$2 AND removed_at IS NULL FOR NO KEY UPDATE"
+    ).bind(user).bind(id).fetch_optional(&mut *conn).await?.ok_or(Error::Missing)?;
+    sqlx::query("UPDATE devices SET name='已删除设备',revoked_at=COALESCE(revoked_at,clock_timestamp()),removed_at=clock_timestamp()
+        WHERE user_id=$1 AND device_id=$2").bind(user).bind(id).execute(&mut *conn).await?;
+    sqlx::query("UPDATE credential_families SET revoked_at=clock_timestamp() WHERE device_id=$1 AND revoked_at IS NULL")
+        .bind(id).execute(&mut *conn).await?;
+    release_device_media(conn, id).await?;
+    if active {
+        accounts::audit(
+            conn,
+            Some(user),
+            Some(user),
+            "device_revoked",
+            json!({"device_id":id,"removed":true}),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
 pub async fn devices(
     conn: &mut PgConnection,
     user: Uuid,
     after: Option<(DateTime<Utc>, Uuid)>,
     limit: i64,
+    revoked: Option<bool>,
 ) -> Result<Vec<Device>, Error> {
     Ok(sqlx::query_as(
         "SELECT device_id, name, created_at, revoked_at FROM devices
-         WHERE user_id = $1 AND ($2::timestamptz IS NULL OR (created_at, device_id) > ($2, $3::uuid))
+         WHERE user_id = $1 AND removed_at IS NULL AND ($2::timestamptz IS NULL OR (created_at, device_id) > ($2, $3::uuid))
+          AND ($5::boolean IS NULL OR (revoked_at IS NOT NULL)=$5)
          ORDER BY created_at, device_id LIMIT $4",
     )
     .bind(user)
     .bind(after.map(|(created_at, _)| created_at))
     .bind(after.map(|(_, id)| id))
     .bind(limit)
+    .bind(revoked)
     .fetch_all(conn)
     .await?)
 }
@@ -623,6 +615,36 @@ pub async fn library(conn: &mut PgConnection, user: Uuid, id: Uuid) -> Result<Li
     .bind(user).bind(id).fetch_optional(conn).await?.ok_or(Error::Missing)
 }
 
+// A short, manually typed registration credential. This alphabet has exactly
+// 32 symbols so each character carries five unbiased bits. Other credentials
+// still use the full-length, case-sensitive token format.
+const INVITE_ALPHABET: &[u8; 32] = b"23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
+
+// A fresh random ID and a server-only key let administrators re-copy
+// active codes. The database, audit log and public links never contain the key.
+pub(crate) fn invitation_code(key: &ring::hmac::Key, id: Uuid) -> String {
+    let mut mac = ring::hmac::Context::with_key(key);
+    mac.update(b"audnext:invitation:v1:");
+    mac.update(id.as_bytes());
+    mac.sign().as_ref()[..12]
+        .iter()
+        .map(|n| INVITE_ALPHABET[(n & 31) as usize] as char)
+        .collect()
+}
+
+pub(crate) fn short_invitation_digest(raw: &str) -> Option<[u8; 32]> {
+    if raw.len() > 32 {
+        return None;
+    }
+    let code: String = raw
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace() && *b != b'-')
+        .map(|b| b.to_ascii_uppercase() as char)
+        .collect();
+    (matches!(code.len(), 10 | 12) && code.bytes().all(|c| INVITE_ALPHABET.contains(&c)))
+        .then(|| digest(&code))
+}
+
 pub(crate) fn token() -> Result<String, Error> {
     let mut bytes = [0; 32];
     OsRng
@@ -646,5 +668,42 @@ fn utc_optional<S: serde::Serializer>(
     match stamp {
         Some(stamp) => utc(stamp, serializer),
         None => serializer.serialize_none(),
+    }
+}
+
+#[cfg(test)]
+mod invitation_tests {
+    use super::*;
+    #[test]
+    fn short_codes_are_human_readable_and_isolated() {
+        let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &[7; 32]);
+        let other = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &[8; 32]);
+        assert_eq!(
+            short_invitation_digest("AJK34-65mbn"),
+            Some(digest("AJK3465MBN"))
+        );
+        for _ in 0..64 {
+            let id = Uuid::new_v4();
+            let code = invitation_code(&key, id);
+            assert_eq!(invitation_code(&key, id), code);
+            assert_ne!(invitation_code(&other, id), code);
+            assert_eq!(code.len(), 12);
+            let display = format!(" {}-{}-{} ", &code[..4], &code[4..8], &code[8..]);
+            assert_eq!(
+                short_invitation_digest(&display.to_ascii_lowercase()),
+                Some(digest(&code))
+            );
+        }
+        for bad in [
+            "AAAAAAAAA",
+            "0000000000",
+            "IIIIIIIIII",
+            "O23456ABCD",
+            "中文",
+            "22222222222",
+        ] {
+            assert!(short_invitation_digest(bad).is_none());
+        }
+        assert!(short_invitation_digest(&token().unwrap()).is_none());
     }
 }

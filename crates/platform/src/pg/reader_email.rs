@@ -8,7 +8,9 @@ use uuid::Uuid;
 use super::Error;
 
 mod delivery;
+mod filter;
 pub(crate) use delivery::run;
+pub(crate) use filter::{EmailFilter, Policy};
 
 const RESEND_SECONDS: u32 = 60;
 const MAX_GUESSES: i32 = 5;
@@ -38,7 +40,19 @@ pub(crate) async fn register(
     conn: &mut PgConnection,
     user: Uuid,
     address: &str,
+    verified: bool,
 ) -> Result<(), Error> {
+    if verified {
+        sqlx::query(
+            "INSERT INTO reader_email(user_id,enabled,email,binding_id,welcome_until)
+             VALUES($1,true,$2,gen_random_uuid(),statement_timestamp()+interval '24 hours')",
+        )
+        .bind(user)
+        .bind(address)
+        .execute(&mut *conn)
+        .await?;
+        return enqueue_welcome(conn, user).await;
+    }
     sqlx::query(
         "INSERT INTO reader_email(user_id,enabled,welcome_until)
          VALUES($1,true,statement_timestamp()+interval '24 hours')",
@@ -80,6 +94,7 @@ pub(crate) async fn update(
             clear_challenge(conn, user).await?;
         }
         Some(address) if Some(address) != before.pending_email.as_deref() => {
+            Policy::lock(conn).await?.email_filter.check(address)?;
             issue(conn, user, address).await?;
         }
         Some(_) => (),
@@ -100,7 +115,9 @@ pub(crate) async fn resend(conn: &mut PgConnection, user: Uuid) -> Result<(), Er
             .fetch_optional(&mut *conn)
             .await?
             .flatten();
-    issue(conn, user, &address.ok_or(Error::Conflict)?).await
+    let address = address.ok_or(Error::Conflict)?;
+    Policy::lock(conn).await?.email_filter.check(&address)?;
+    issue(conn, user, &address).await
 }
 
 fn challenge_key(challenge: Uuid) -> hmac::Key {
@@ -142,6 +159,7 @@ async fn issue(conn: &mut PgConnection, user: Uuid, address: &str) -> Result<(),
 
 #[derive(sqlx::FromRow)]
 struct Challenge {
+    pending_email: String,
     challenge_id: Uuid,
     challenge_hash: Vec<u8>,
     guesses: i32,
@@ -149,7 +167,7 @@ struct Challenge {
 
 pub(crate) async fn verify(conn: &mut PgConnection, user: Uuid, code: &str) -> Result<bool, Error> {
     let challenge: Option<Challenge> = sqlx::query_as(
-        "SELECT challenge_id,challenge_hash,guesses FROM reader_email
+        "SELECT pending_email,challenge_id,challenge_hash,guesses FROM reader_email
          WHERE user_id=$1 AND challenge_expires_at>statement_timestamp() AND guesses<$2",
     )
     .bind(user)
@@ -159,6 +177,10 @@ pub(crate) async fn verify(conn: &mut PgConnection, user: Uuid, code: &str) -> R
     let Some(challenge) = challenge else {
         return Ok(false);
     };
+    Policy::lock(conn)
+        .await?
+        .email_filter
+        .check(&challenge.pending_email)?;
     if hmac::verify(
         &challenge_key(challenge.challenge_id),
         code.as_bytes(),

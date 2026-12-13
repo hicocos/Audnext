@@ -8,8 +8,10 @@ pub(crate) mod media;
 mod object_claims;
 pub(crate) mod objects;
 pub(crate) mod process;
+mod recognition;
 pub(crate) mod store;
 pub(crate) mod track_health;
+mod warm;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -34,21 +36,30 @@ use uuid::Uuid;
 use crate::{
     config::{millis, number},
     http::{Runtime, next_backoff},
-    pg::{
-        self, Error, Pg,
-        catalog::{self, Fields, MAX_SAFE, Metadata},
-        jobs,
-    },
+    pg::{self, Error, Pg, jobs},
 };
 
 use execution::{Execution, Policy};
 use files::{Inventory, Root, Stamp};
 use inventory::Checkpoint;
-use media::{Chapter, Probe, ProbeFailure};
-use store::{Counts, FileDiagnostic, FileDiagnostics, Prepared, Publication, RootCoverage, Track};
+use media::{Probe, ProbeFailure};
+use recognition::Sidecars;
+use store::{Counts, FileDiagnostic, FileDiagnostics, Prepared, Publication, RootCoverage};
+
+const MAX_ENTRIES_PER_BOOK: u32 = 10_000;
+
+pub(crate) const METADATA_SOURCES: [&str; 6] = [
+    "folderStructure",
+    "audioMetatags",
+    "nfoFile",
+    "txtFiles",
+    "opfFile",
+    "absMetadata",
+];
 
 pub(crate) struct Settings {
     ffprobe: PathBuf,
+    ffmpeg: PathBuf,
     media_dir: PathBuf,
     scan_entries: usize,
     enumeration_slice: usize,
@@ -99,11 +110,12 @@ impl Settings {
     pub(crate) fn from_env() -> Result<Self> {
         Ok(Self {
             ffprobe: PathBuf::from(env::var_os("AB_FFPROBE").unwrap_or_else(|| "ffprobe".into())),
+            ffmpeg: PathBuf::from(env::var_os("AB_FFMPEG").unwrap_or_else(|| "ffmpeg".into())),
             media_dir: media_dir(),
             scan_entries: number("AB_SCAN_MAX_ENTRIES", 40_000, 1, 200_000)? as usize,
             enumeration_slice: number("AB_SCAN_ENUMERATION_SLICE", 512, 16, 4096)? as usize,
-            max_tracks: number("AB_SCAN_MAX_TRACKS", 256, 1, 1024)? as usize,
-            max_chapters: number("AB_SCAN_MAX_CHAPTERS", 512, 1, 4096)? as usize,
+            max_tracks: number("AB_SCAN_MAX_TRACKS", 4096, 1, MAX_ENTRIES_PER_BOOK)? as usize,
+            max_chapters: number("AB_SCAN_MAX_CHAPTERS", 4096, 1, MAX_ENTRIES_PER_BOOK)? as usize,
             max_cover_bytes: number("AB_SCAN_COVER_BYTES", 2_097_152, 1024, 8_388_608)? as usize,
             max_cover_side: number("AB_SCAN_COVER_SIDE", 2500, 64, 4096)?,
             max_file_bytes: u64::from(number("AB_SCAN_FILE_MIB", 8192, 1, 65_536)?) * 1024 * 1024,
@@ -155,7 +167,7 @@ pub async fn register(
         .execute(&mut *tx)
         .await?;
     let seen: Vec<(Uuid, String, String, String, Uuid, bool)> = sqlx::query_as(
-        "SELECT library_id,absolute_path,device,inode,marker,trust_local_moves FROM library_roots",
+        "SELECT library_id,absolute_path,device,inode,marker,trust_local_moves FROM library_roots WHERE detached_at IS NULL",
     )
     .fetch_all(&mut *tx)
     .await?;
@@ -189,10 +201,18 @@ pub async fn register(
                 );
                 *id
             } else {
-                sqlx::query_scalar("INSERT INTO libraries(name) VALUES ($1) RETURNING library_id")
-                    .bind(name)
-                    .fetch_one(&mut *tx)
-                    .await?
+                let created = sqlx::query_scalar(
+                    "INSERT INTO libraries(name) VALUES ($1) RETURNING library_id",
+                )
+                .bind(name)
+                .fetch_one(&mut *tx)
+                .await?;
+                pg::accounts::groups::share_new_library(&mut tx, created)
+                    .await
+                    .map_err(|e| {
+                        anyhow::anyhow!("grant default library access: {}", e.category())
+                    })?;
+                created
             };
             sqlx::query(
                 "INSERT INTO library_grants (user_id,library_id,can_read,can_play,can_manage)
@@ -239,7 +259,7 @@ pub async fn register(
     .await?;
     sqlx::query(
         "UPDATE libraries SET availability=CASE
-        WHEN EXISTS(SELECT 1 FROM library_roots WHERE library_id=$1 AND availability<>'unknown')
+        WHEN EXISTS(SELECT 1 FROM library_roots WHERE library_id=$1 AND detached_at IS NULL AND availability<>'unknown')
         THEN 'degraded' ELSE 'unknown' END WHERE library_id=$1",
     )
     .bind(library)
@@ -277,33 +297,41 @@ pub async fn run(runtime: Runtime, mut stop: watch::Receiver<bool>) -> Result<()
         }
         let started = Instant::now();
         let result = async {
-            pg.ready().await?;
+            runtime.probe_worker_database().await?;
             if !track_store_ready(true).await {
                 return Err(Error::MediaStore);
             }
             let id = match storage_id {
-                Some(id) => id,
+                Some(id) if process::volume_matches(&settings.media_dir, id).await => id,
+                Some(_) => return Err(Error::MediaStore),
                 None => {
-                    let id = process::prepare(&settings.media_dir).map_err(|error| {
-                        tracing::warn!(event="scan_store_prepare_failed", error_kind=?error.kind());
-                        Error::MediaStore
-                    })?;
-                    storage_id = Some(id);
-                    id
+                    let media = settings.media_dir.clone();
+                    tokio::task::spawn_blocking(move || process::prepare(&media))
+                        .await
+                        .map_err(|_| Error::MediaStore)?
+                        .map_err(|error| {
+                            tracing::warn!(event="scan_store_prepare_failed", error_kind=?error.kind());
+                            Error::MediaStore
+                        })?
                 }
             };
             execution::bind_storage(pg, id).await?;
+            storage_id = Some(id);
             if !storage_prepared {
                 storage_prepared = reap_objects(pg, &settings.media_dir).await;
                 cleanup_after = Instant::now() + CLEANUP_INTERVAL;
             }
-            store::heartbeat(pg, worker, true, ttl).await
+            store::heartbeat(pg, worker, true, ttl).await?;
+            Ok(id)
         }
         .await;
         let ready = result.is_ok();
         runtime.set_worker_ready(ready);
         delay = next_backoff(interval, runtime.config().probe_backoff_max, !ready, delay);
-        if let Err(error) = result {
+        if let Err(ref error) = result {
+            if matches!(error, Error::MediaStore) {
+                storage_prepared = false;
+            }
             if last_ready {
                 let _ = store::heartbeat(pg, worker, false, ttl).await;
             }
@@ -317,7 +345,9 @@ pub async fn run(runtime: Runtime, mut stop: watch::Receiver<bool>) -> Result<()
             tracing::info!(event = "worker_ready");
         }
         last_ready = ready;
-        if ready && !runtime.is_draining() {
+        if let Ok(volume) = result
+            && !runtime.is_draining()
+        {
             if settings.reconcile_seconds > 0 {
                 changes
                     .refresh(pg, settings.watch_dirs, settings.scan_entries)
@@ -380,10 +410,19 @@ pub async fn run(runtime: Runtime, mut stop: watch::Receiver<bool>) -> Result<()
                                     let _ = store::heartbeat(pg, worker, false, ttl).await;
                                 },
                                 _ = finished => {},
-                                _ = monitor(&runtime, job, settings.policy, &cancel, &renewed, ttl) => {},
+                                _ = monitor(&runtime, job, &settings, volume, &cancel, &renewed, ttl) => {},
                             }
                         }
                     );
+                    // Never settle using the supervisor locks of a replacement
+                    // volume. Recovery will take the original slot after expiry.
+                    if !process::volume_matches(&settings.media_dir, volume).await {
+                        runtime.set_worker_ready(false);
+                        storage_prepared = false;
+                        let _ = store::heartbeat(pg, worker, false, ttl).await;
+                        tracing::warn!(event="scan_volume_changed", job_id=%job.job_id);
+                        continue;
+                    }
                     let ScanOutcome {
                         code,
                         stopped,
@@ -465,12 +504,14 @@ async fn reap_objects(pg: &Pg, media_dir: &Path) -> bool {
 async fn monitor(
     runtime: &Runtime,
     job: Execution,
-    policy: Policy,
+    settings: &Settings,
+    volume: Uuid,
     cancel: &watch::Sender<bool>,
     lease: &watch::Sender<u64>,
     ttl: i64,
 ) {
     let pg = runtime.pg();
+    let policy = settings.policy;
     let mut last_beat = Instant::now();
     loop {
         sleep(media::POLL_CANCEL.min(policy.lease / 6)).await;
@@ -504,8 +545,17 @@ async fn monitor(
         if last_beat.elapsed() >= runtime.config().probe_interval {
             // Keep liveness distinct from the execution lease and within its remaining budget.
             let budget = Duration::from_millis(lease.borrow().saturating_sub(process::clock_ms()));
-            let _ =
-                tokio::time::timeout(budget, store::heartbeat(pg, job.worker_id, true, ttl)).await;
+            let beat = tokio::time::timeout(budget, async {
+                if !process::volume_matches(&settings.media_dir, volume).await {
+                    return Err(Error::MediaStore);
+                }
+                store::heartbeat(pg, job.worker_id, true, ttl).await
+            })
+            .await;
+            if matches!(beat, Ok(Err(Error::MediaStore))) {
+                runtime.set_worker_ready(false);
+                break;
+            }
             last_beat = Instant::now();
         }
     }
@@ -663,6 +713,9 @@ async fn scan_library(
             "NO_SCAN_ROOT"
         }));
     }
+    // Freeze the library priority for the entire scan, including any
+    // relocation pass and all roots in the job.
+    let policy = store::recognition(pg, job.library_id).await?;
     let mut issue = None;
     for root in roots {
         if *stop.borrow() {
@@ -679,6 +732,7 @@ async fn scan_library(
             Ok(Ok(pin)) => {
                 let input = ScanInput {
                     settings,
+                    policy: &policy,
                     job,
                     lease,
                     root: &root,
@@ -767,12 +821,16 @@ async fn scan_target(
     counts: &mut Counts,
 ) -> Result<Option<&'static str>, Error> {
     let mut diagnostics = FileDiagnostics::new();
-    let Some((path, paths)) = inventory.paths.first_key_value() else {
+    if inventory.paths.is_empty() {
         store::finish_target(pg, input.job, input.root, "interrupted", &diagnostics).await?;
         return Ok(Some("SCAN_TARGET_MOVED"));
     };
-    counts.enumerated += paths.len() as i64;
-    let prepared = prepare(pg, input, path, paths, stop, counts, &mut diagnostics).await?;
+    if !inventory.book_boundary() {
+        store::finish_target(pg, input.job, input.root, "interrupted", &diagnostics).await?;
+        return Ok(Some("SCAN_TARGET_NEEDS_FULL_RECONCILIATION"));
+    }
+    counts.enumerated += inventory.total;
+    let prepared = prepare(pg, input, inventory, stop, counts, &mut diagnostics).await?;
     if *stop.borrow() {
         return Ok(None);
     }
@@ -780,7 +838,7 @@ async fn scan_target(
         None => Some("SIDECAR_UNREADABLE"),
         Some(mut data) => {
             if input.root.trust_local_moves
-                && stage_group(pg, input.root, path, &mut data)
+                && stage_group(pg, input.root, inventory, &mut data)
                     .await?
                     .is_some()
             {
@@ -789,18 +847,13 @@ async fn scan_target(
                 return Ok(Some("SCAN_TARGET_NEEDS_FULL_RECONCILIATION"));
             }
             let code = data.diagnostic;
-            if publish_observed(pg, input, path, paths, data, counts, |pin| {
-                inventory.group_current(pin, path, paths)
-            })
-            .await?
-            {
+            if publish_observed(pg, input, inventory, data, counts).await? {
                 code
             } else {
                 Some("SOURCE_SET_CHANGED")
             }
         }
     };
-    counts.processed += paths.len() as i64;
     store::finish_target(
         pg,
         input.job,
@@ -820,7 +873,8 @@ async fn scan_target(
 struct MoveEvidence {
     origin: store::Location,
     stamps: Vec<Stamp>,
-    sidecar: Option<(PathBuf, Option<Stamp>)>,
+    sidecars: Vec<(PathBuf, Option<Stamp>)>,
+    directories: Vec<(String, String)>,
 }
 
 struct StagedGroup {
@@ -857,18 +911,9 @@ async fn scan_inventory(
         }
         for group in groups {
             after = group.group_id;
-            let paths = checkpoint.tracks(&group, settings.max_tracks + 1).await?;
+            let inventory = checkpoint.book(&group, settings.max_tracks).await?;
             let mut diagnostics = FileDiagnostics::new();
-            let prepared = prepare(
-                pg,
-                input,
-                &group.group_path,
-                &paths,
-                stop,
-                counts,
-                &mut diagnostics,
-            )
-            .await?;
+            let prepared = prepare(pg, input, &inventory, stop, counts, &mut diagnostics).await?;
             if *stop.borrow() {
                 return Ok(None);
             }
@@ -877,22 +922,12 @@ async fn scan_inventory(
             }
             if let Some(mut prepared) = prepared {
                 unresolved |= prepared.state == "pending";
-                if let Some(staged) =
-                    stage_group(pg, root, &group.group_path, &mut prepared).await?
-                {
-                    checkpoint.stage(&group, &staged, &paths).await?;
+                if let Some(staged) = stage_group(pg, root, &inventory, &mut prepared).await? {
+                    checkpoint.stage(&group, &staged, &prepared.files).await?;
                     has_staged = true;
                 } else {
-                    coverage_changed |= !publish_observed(
-                        pg,
-                        input,
-                        &group.group_path,
-                        &paths,
-                        prepared,
-                        counts,
-                        |pin| files::directory_matches(pin, &group.directory, &group.stamp),
-                    )
-                    .await?;
+                    coverage_changed |=
+                        !publish_observed(pg, input, &inventory, prepared, counts).await?;
                 }
             } else {
                 unresolved = true;
@@ -902,9 +937,6 @@ async fn scan_inventory(
                         .await?;
             }
             checkpoint.diagnostics(&diagnostics).await?;
-            counts.processed += checkpoint
-                .track_count(&group, paths.len(), settings.max_tracks)
-                .await?;
             if counts.processed - progress.0 >= 16 || progress.1.elapsed() >= Duration::from_secs(1)
             {
                 store::progress(pg, job, counts, false).await?;
@@ -934,10 +966,10 @@ async fn scan_inventory(
                 }
                 for group in groups {
                     after = group.group_id;
-                    let paths = checkpoint.tracks(&group, settings.max_tracks + 1).await?;
+                    let inventory = checkpoint.book(&group, settings.max_tracks).await?;
                     let mut diagnostics = FileDiagnostics::new();
                     if moved.is_none() && group.has_origin {
-                        for path in paths {
+                        for path in inventory.paths {
                             diagnostics.insert(
                                 path,
                                 FileDiagnostic {
@@ -947,16 +979,8 @@ async fn scan_inventory(
                             );
                         }
                     } else {
-                        let prepared = prepare(
-                            pg,
-                            input,
-                            &group.group_path,
-                            &paths,
-                            stop,
-                            counts,
-                            &mut diagnostics,
-                        )
-                        .await?;
+                        let prepared =
+                            prepare(pg, input, &inventory, stop, counts, &mut diagnostics).await?;
                         if *stop.borrow() {
                             return Ok(None);
                         }
@@ -975,22 +999,9 @@ async fn scan_inventory(
                                 )
                                 .await?
                             {
-                                coverage_changed |= !publish_observed(
-                                    pg,
-                                    input,
-                                    &group.group_path,
-                                    &paths,
-                                    prepared,
-                                    counts,
-                                    |pin| {
-                                        files::directory_matches(
-                                            pin,
-                                            &group.directory,
-                                            &group.stamp,
-                                        )
-                                    },
-                                )
-                                .await?;
+                                coverage_changed |=
+                                    !publish_observed(pg, input, &inventory, prepared, counts)
+                                        .await?;
                             }
                         } else {
                             unresolved = true;
@@ -1044,9 +1055,10 @@ async fn finish_inventory(
 async fn stage_group(
     pg: &Pg,
     root: &Root,
-    path: &str,
+    inventory: &Inventory,
     prepared: &mut Prepared,
 ) -> Result<Option<StagedGroup>, Error> {
+    let path = &inventory.group;
     if !root.trust_local_moves || prepared.state == "pending" {
         return Ok(None);
     }
@@ -1071,7 +1083,8 @@ async fn stage_group(
         Some(MoveEvidence {
             origin: candidates.into_iter().next().unwrap(),
             stamps: std::mem::take(&mut prepared.source_stamps),
-            sidecar: prepared.sidecar.take(),
+            sidecars: std::mem::take(&mut prepared.sidecars),
+            directories: inventory.directories.clone(),
         })
     } else {
         None
@@ -1108,33 +1121,33 @@ fn sources_match(
     pin: &File,
     paths: &[String],
     stamps: &[Stamp],
-    sidecar: Option<&(PathBuf, Option<Stamp>)>,
+    sidecars: &[(PathBuf, Option<Stamp>)],
 ) -> bool {
     stamps
         .iter()
         .zip(paths)
         .all(|(expected, path)| files::path_matches(pin, Path::new(path), false, Some(expected)))
-        && sidecar
-            .is_none_or(|(path, expected)| files::path_matches(pin, path, false, expected.as_ref()))
+        && sidecars
+            .iter()
+            .all(|(path, expected)| files::path_matches(pin, path, false, expected.as_ref()))
 }
 
 async fn publish_observed(
     pg: &Pg,
     input: ScanInput<'_>,
-    path: &str,
-    paths: &[String],
+    inventory: &Inventory,
     prepared: Prepared,
     counts: &mut Counts,
-    directory_current: impl FnOnce(&File) -> bool,
 ) -> Result<bool, Error> {
+    let path = &inventory.group;
     let publication = store::publish(pg, input.job, input.root, path, prepared, |data| {
         input.root.open().is_ok_and(|pin| {
-            sources_match(&pin, paths, &data.source_stamps, data.sidecar.as_ref())
+            sources_match(&pin, &data.files, &data.source_stamps, &data.sidecars)
                 && data
                     .cover_source
                     .as_ref()
                     .is_none_or(|(path, stamp)| files::path_matches(&pin, path, false, Some(stamp)))
-                && directory_current(&pin)
+                && inventory.current(&pin)
         })
     })
     .await?;
@@ -1151,14 +1164,6 @@ async fn publish_observed(
     Ok(true)
 }
 
-#[derive(Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Sidecar {
-    #[serde(default)]
-    metadata: Fields,
-    chapters: Option<Vec<Chapter>>,
-}
-
 struct Verified {
     stamp: Stamp,
     snapshot: objects::Verification,
@@ -1170,6 +1175,7 @@ struct Verified {
 #[derive(Clone, Copy)]
 struct ScanInput<'a> {
     settings: &'a Settings,
+    policy: &'a store::RecognitionPolicy,
     job: Execution,
     lease: &'a watch::Receiver<u64>,
     root: &'a Root,
@@ -1186,6 +1192,15 @@ impl From<Error> for VerifyError {
     fn from(error: Error) -> Self {
         Self::Abort(error)
     }
+}
+
+fn probe_key(stamp: &Stamp, settings: &Settings) -> String {
+    format!(
+        "{}:probe-v4:{}:{}",
+        stamp.key(),
+        settings.max_chapters,
+        settings.probe_bytes
+    )
 }
 
 async fn verify(
@@ -1207,30 +1222,25 @@ async fn verify(
     if !stamp.old_enough(settings.stability) {
         return Err(VerifyError::Pending("SOURCE_PENDING"));
     }
-    let key = stamp.key();
-    let fingerprint = format!(
-        "{key}:probe-v3:{}:{}",
-        settings.max_chapters, settings.probe_bytes
-    );
-    let legacy = format!(
-        "{key}:probe-v2:{}:{}",
-        settings.max_chapters, settings.probe_bytes
-    );
+    if stamp.size() > settings.max_file_bytes {
+        return Ok(Verified {
+            stamp,
+            snapshot: objects::Verification::Unchecked,
+            hash: Vec::new(),
+            size: 0,
+            probe: Probe::Invalid("FILE_SIZE_LIMIT".into()),
+        });
+    }
+    let fingerprint = probe_key(&stamp, settings);
     let (hash, size, mut probe) = if let Some((hash, size, cached)) =
-        store::cached(pg, input.root.root_id, &fingerprint, &legacy).await?
+        store::cached(pg, input.root.root_id, &fingerprint).await?
     {
-        counts.cache_hits += 1;
+        // A staged move can re-open an already counted source for validation.
+        if counts.processed < counts.enumerated {
+            counts.cache_hits += 1;
+        }
         (hash, size, cached.0)
     } else {
-        if stamp.size() > settings.max_file_bytes {
-            return Ok(Verified {
-                stamp,
-                snapshot: objects::Verification::Unchecked,
-                hash: Vec::new(),
-                size: 0,
-                probe: Probe::Invalid("FILE_SIZE_LIMIT".into()),
-            });
-        }
         let Ok(clone) = file.try_clone() else {
             return Err(VerifyError::Pending("SOURCE_PENDING"));
         };
@@ -1373,8 +1383,7 @@ fn matches_stamp(file: &File, stamp: &Stamp) -> bool {
 async fn prepare(
     pg: &Pg,
     input: ScanInput<'_>,
-    group: &str,
-    paths: &[String],
+    inventory: &Inventory,
     stop: &mut watch::Receiver<bool>,
     counts: &mut Counts,
     diagnostics: &mut FileDiagnostics,
@@ -1385,50 +1394,89 @@ async fn prepare(
         directory,
         ..
     } = input;
-    let group_path = Path::new(group);
-    let single = paths.len() == 1 && paths[0] == group;
-    let fallback = if single {
-        group_path.file_stem()
-    } else {
-        group_path.file_name()
-    };
-    let title = fallback
-        .and_then(|s| s.to_str())
-        .map(|s| media::clean(s, 512))
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "未命名书目".into());
-    let mut metadata = Metadata::default();
-    metadata.overlay(
-        Fields {
-            title: Some(title),
-            ..Fields::default()
-        },
-        "directory",
-    );
+    let paths = &inventory.paths;
     let mut prepared = Prepared {
         files: paths.to_vec(),
         source_stamps: Vec::new(),
-        sidecar: None,
+        sidecars: Vec::new(),
         cover_source: None,
         tracks: Vec::new(),
         duration: None,
         chapters: Vec::new(),
         move_identity: None,
-        metadata,
+        metadata: recognition::book_metadata(
+            &inventory.group,
+            inventory.single(),
+            input.policy.parse_subtitle,
+        ),
         cover: None,
         state: "pending",
         diagnostic: Some("SOURCE_PENDING"),
     };
+    // A staged move may be re-verified later in this root. Only the first
+    // pass advances the file count; books with thousands of tracks still
+    // report progress while probing, before the atomic catalog publication.
+    let first_pass = counts.processed < counts.enumerated;
     if paths.len() > settings.max_tracks {
+        if first_pass {
+            counts.processed += inventory.total;
+        }
         prepared.state = "invalid";
         prepared.diagnostic = Some("TRACK_LIMIT");
         return Ok(Some(prepared));
     }
-    let mut known = Vec::new();
+    let mut known = Vec::with_capacity(paths.len());
     let mut pending = None;
-    for path in paths {
-        match verify(pg, input, path, stop, counts).await {
-            Ok(file) => {
+    let mut last_update = Instant::now();
+    let mut chapter_table = None;
+    let mut chapter_count = 0;
+    let mut warm = Vec::new().into_iter();
+    for (index, path) in paths.iter().enumerate() {
+        if index % warm::WINDOW == 0 {
+            let end = (index + warm::WINDOW).min(paths.len());
+            warm = warm::lookup(pg, input, &paths[index..end])
+                .await?
+                .into_iter();
+        }
+        let result = if let Some(Some(file)) = warm.next() {
+            if first_pass {
+                counts.cache_hits += 1;
+            }
+            Ok(file)
+        } else {
+            verify(pg, input, path, stop, counts).await
+        };
+        match result {
+            Ok(mut file) => {
+                if let Probe::Valid(audio) = &mut file.probe {
+                    // Book tags are consumed only from the winning track.
+                    // Thousands of copies of an embedded synopsis can be large.
+                    if !known.is_empty() {
+                        audio.tags = Default::default();
+                    }
+                    // Some multipart files repeat one complete chapter table.
+                    // Retain a single copy and bound distinct raw chapter data
+                    // before merging track-local chapters into the timeline.
+                    if !audio.chapters.is_empty() {
+                        if let Some(first) = &chapter_table
+                            && *first == audio.chapters
+                        {
+                            audio.chapters.clone_from(first);
+                        } else {
+                            chapter_count += audio.chapters.len();
+                            chapter_table.get_or_insert_with(|| audio.chapters.clone());
+                        }
+                    }
+                    chapter_count += audio.markers.as_ref().map_or(0, Vec::len);
+                    if chapter_count > 2 * MAX_ENTRIES_PER_BOOK as usize {
+                        if first_pass {
+                            counts.processed += inventory.total - known.len() as i64;
+                        }
+                        prepared.state = "invalid";
+                        prepared.diagnostic = Some("CHAPTER_LIMIT");
+                        return Ok(Some(prepared));
+                    }
+                }
                 if let Probe::Invalid(code) = &file.probe {
                     diagnostics.insert(
                         path.clone(),
@@ -1438,7 +1486,7 @@ async fn prepare(
                         },
                     );
                 }
-                known.push(file);
+                known.push((path, file));
             }
             Err(VerifyError::Pending(code)) => {
                 let state = if code == "SOURCE_PENDING" {
@@ -1451,6 +1499,13 @@ async fn prepare(
             }
             Err(VerifyError::Abort(error)) => return Err(error),
         }
+        if first_pass {
+            counts.processed += 1;
+            if last_update.elapsed() >= Duration::from_secs(1) {
+                store::progress(pg, input.job, counts, false).await?;
+                last_update = Instant::now();
+            }
+        }
         if *stop.borrow() {
             return Ok(Some(prepared));
         }
@@ -1459,205 +1514,132 @@ async fn prepare(
         prepared.diagnostic = Some(code);
         return Ok(Some(prepared));
     }
-    let auxiliary = |name: &str| {
-        if single {
-            group_path.with_extension(name.trim_start_matches("cover."))
-        } else {
-            group_path.join(name)
+    recognition::order_tracks(&prepared.metadata, &mut known);
+    if let Some((path, file)) = known
+        .iter_mut()
+        .find(|(_, file)| matches!(file.probe, Probe::Valid(_)))
+        && Some(*path) != paths.first()
+        && let Probe::Valid(audio) = &mut file.probe
+    {
+        // Sorting changed the winner. Reload just this immutable probe;
+        // never run FFprobe twice or count a second cache hit for one file.
+        let key = probe_key(&file.stamp, settings);
+        let Some((hash, size, cached)) = store::cached(pg, root.root_id, &key).await? else {
+            return Err(Error::Scan("SOURCE_SET_CHANGED"));
+        };
+        let Probe::Valid(winner) = cached.0 else {
+            return Err(Error::Schema);
+        };
+        if hash != file.hash || size != file.size {
+            return Err(Error::Scan("SOURCE_SET_CHANGED"));
         }
-    };
-    // Top-level audio uses <stem>.book.json and <stem>.jpg/png. Folder books use book.json and cover.jpg/png.
-    let side_path = auxiliary("book.json");
-    let side = match files::read_small(directory, &side_path, 65_536) {
+        audio.tags = winner.tags;
+    }
+    prepared.files = known.iter().map(|(path, _)| (*path).clone()).collect();
+    let mut diagnostic = known.iter().find_map(|(_, file)| match &file.probe {
+        Probe::Invalid(code) => Some(invalid_diagnostic(code)),
+        _ => None,
+    });
+    let mut invalid = diagnostic.is_some();
+    let side = match Sidecars::read(directory, inventory, settings, stop).await {
         Ok(side) => side,
         Err(_) => return Ok(None),
     };
-    let (side, stamp) = match side {
-        Some(file) => (
-            Some(serde_json::from_slice::<Sidecar>(&file.bytes)),
-            Some(file.stamp),
-        ),
-        None => (None, None),
+    let (metadata, duration, candidates) = match side.apply(
+        &mut prepared,
+        &known,
+        &mut diagnostic,
+        settings.max_chapters,
+        &input.policy.metadata_precedence,
+    ) {
+        Ok(result) => result,
+        Err(code) => {
+            prepared.state = "invalid";
+            prepared.diagnostic = Some(code);
+            return Ok(Some(prepared));
+        }
     };
-    let mut diagnostic = None;
-    let mut audio_tags = Metadata::default();
-    for file in known.iter().rev() {
-        if let Probe::Valid(audio) = &file.probe
-            && audio.tags.valid()
-        {
-            audio_tags.overlay(audio.tags.clone(), "audio_tag");
-        }
-    }
-    let mut duration = 0i64;
-    let mut invalid = false;
-    for file in &known {
-        match &file.probe {
-            Probe::Invalid(code) => {
-                diagnostic = Some(invalid_diagnostic(code));
-                invalid = true;
-            }
-            Probe::Valid(audio) => {
-                let next = duration
-                    .checked_add(audio.duration_ms)
-                    .filter(|ms| *ms <= MAX_SAFE);
-                let Some(next) = next else {
-                    diagnostic = Some("DURATION_LIMIT");
-                    invalid = true;
-                    break;
-                };
-                prepared.tracks.push(Track {
-                    sha: file.hash.clone(),
-                    size: file.size,
-                    snapshot: file.snapshot.clone(),
-                    stream: audio.stream,
-                    offset_ms: duration,
-                    duration_ms: audio.duration_ms,
-                    label: audio.label.clone(),
-                });
-                prepared
-                    .chapters
-                    .extend(audio.chapters.iter().map(|chapter| Chapter {
-                        title: chapter.title.clone(),
-                        start_ms: chapter.start_ms + duration,
-                        end_ms: chapter.end_ms + duration,
-                    }));
-                duration = next;
-            }
-        }
-    }
-    let mut metadata = prepared.metadata.clone();
-    metadata.overlay(audio_tags.fields, "audio_tag");
-    if let Some(side) = side {
-        match side {
-            Ok(side) if side.metadata.valid() => {
-                metadata.overlay(side.metadata, "sidecar");
-                if let Some(chapters) = side.chapters {
-                    if chapters.len() <= settings.max_chapters
-                        && chapters.iter().all(|chapter| {
-                            catalog::valid_text(&chapter.title, 256)
-                                && chapter.start_ms >= 0
-                                && chapter.start_ms < chapter.end_ms
-                                && chapter.end_ms <= duration
-                        })
-                    {
-                        prepared.chapters = chapters;
-                    } else {
-                        diagnostic.get_or_insert("INVALID_SIDECAR_CHAPTERS");
-                    }
-                }
-            }
-            _ => {
-                diagnostic.get_or_insert("INVALID_SIDECAR");
-            }
-        }
-    }
     if prepared.chapters.len() > settings.max_chapters {
         diagnostic = Some("CHAPTER_LIMIT");
         invalid = true;
     }
     if !invalid {
-        let keys = [("cover.jpg", "jpg"), ("cover.png", "png")];
-        let media_dir = settings.media_dir.clone();
-        let max_side = settings.max_cover_side;
-        let max_bytes = settings.max_cover_bytes;
-        let candidates = keys.map(|(name, ext)| (auxiliary(name), ext));
-        if let Ok(directory) = directory.try_clone() {
-            match tokio::task::spawn_blocking(move || {
-                for (path, extension) in candidates {
-                    match files::read_small(&directory, &path, max_bytes) {
-                        Ok(Some(file)) => {
-                            let cover =
-                                cover::validate(&media_dir, &file.bytes, extension, max_side)?;
-                            return Ok(Some((cover, file, path)));
-                        }
-                        Ok(None) => {}
-                        Err(error)
-                            if error
-                                .downcast_ref::<io::Error>()
-                                .and_then(io::Error::raw_os_error)
-                                == Some(libc::ELOOP) => {}
-                        Err(error) => return Err(error),
+        match cover::find(pg, input, candidates, &known, stop).await {
+            Ok(Some((cover, file, path))) => {
+                let attempt = format!("{}-{}", input.job.job_id, input.job.generation);
+                let dest = cover::path(&settings.media_dir, &cover);
+                let result = async {
+                    objects::publish(
+                        objects::Snapshot {
+                            destination: dest.clone(),
+                            hash: &cover.hash,
+                            size: i64::from(cover.size),
+                            budget: settings.cover_budget,
+                            timeout: settings.probe_timeout,
+                            attempt: &attempt,
+                            verify_existing: false,
+                        },
+                        io::Cursor::new(&file.bytes),
+                        stop.clone(),
+                        async || {
+                            object_claims::pin(
+                                pg,
+                                input.job,
+                                cover.extension,
+                                &cover.hash,
+                                i64::from(cover.size),
+                            )
+                            .await
+                        },
+                        async |_| Ok(()),
+                        async |dir| object_claims::reap_locked(pg, dir, false).await,
+                    )
+                    .await?;
+                    if crate::local_file::read_async(dest, file.bytes.len()).await? != file.bytes {
+                        return Err(io::ErrorKind::InvalidData.into());
                     }
-                }
-                Ok::<_, anyhow::Error>(None)
-            })
-            .await
-            {
-                Ok(Ok(Some((cover, file, path)))) => {
-                    let attempt = format!("{}-{}", input.job.job_id, input.job.generation);
-                    let dest = cover::path(&settings.media_dir, &cover);
-                    let result = async {
-                        objects::publish(
-                            objects::Snapshot {
-                                destination: dest.clone(),
-                                hash: &cover.hash,
-                                size: i64::from(cover.size),
-                                budget: settings.cover_budget,
-                                timeout: settings.probe_timeout,
-                                attempt: &attempt,
-                                verify_existing: false,
-                            },
-                            io::Cursor::new(&file.bytes),
-                            stop.clone(),
-                            async || {
-                                object_claims::pin(
-                                    pg,
-                                    input.job,
-                                    cover.extension,
-                                    &cover.hash,
-                                    i64::from(cover.size),
-                                )
-                                .await
-                            },
-                            async |_| Ok(()),
-                            async |dir| object_claims::reap_locked(pg, dir, false).await,
-                        )
-                        .await?;
-                        if tokio::fs::read(dest).await? != file.bytes {
-                            return Err(io::ErrorKind::InvalidData.into());
-                        }
-                        Ok::<_, io::Error>(())
-                    };
-                    let issue = match result.await {
-                        Ok(())
-                            if files::path_matches(
-                                input.directory,
-                                &path,
-                                false,
-                                Some(&file.stamp),
-                            ) =>
-                        {
-                            prepared.cover = Some(cover);
-                            prepared.cover_source = Some((path, file.stamp));
-                            None
-                        }
-                        Ok(()) => Some("SOURCE_PENDING"),
-                        Err(error) if error.raw_os_error() == Some(libc::ENOSPC) => {
-                            Some("COVER_WRITE_ENOSPC")
-                        }
-                        Err(error) if error.kind() == io::ErrorKind::StorageFull => {
-                            Some("COVER_SPACE_EXHAUSTED")
-                        }
-                        _ => Some("COVER_STORE_IO"),
-                    };
-                    if let Some(issue) = issue {
-                        prepared.diagnostic = Some(issue);
-                        if issue != "SOURCE_PENDING" {
-                            counts.storage_issue.get_or_insert(issue);
-                        }
-                        // Preserve the last verified projection until the requested cover is available.
-                        return Ok(Some(prepared));
+                    Ok::<_, io::Error>(())
+                };
+                let issue = match result.await {
+                    Ok(())
+                        if files::path_matches(
+                            input.directory,
+                            &path,
+                            false,
+                            Some(&file.stamp),
+                        ) =>
+                    {
+                        prepared.cover = Some(cover);
+                        prepared.cover_source = Some((path, file.stamp));
+                        None
                     }
-                }
-                Ok(Ok(None)) => {}
-                _ => {
-                    diagnostic.get_or_insert("INVALID_COVER");
+                    Ok(()) => Some("SOURCE_PENDING"),
+                    Err(error) if error.raw_os_error() == Some(libc::ENOSPC) => {
+                        Some("COVER_WRITE_ENOSPC")
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::StorageFull => {
+                        Some("COVER_SPACE_EXHAUSTED")
+                    }
+                    _ => Some("COVER_STORE_IO"),
+                };
+                if let Some(issue) = issue {
+                    prepared.diagnostic = Some(issue);
+                    if issue != "SOURCE_PENDING" {
+                        counts.storage_issue.get_or_insert(issue);
+                    }
+                    // Preserve the last verified projection until the requested cover is available.
+                    return Ok(Some(prepared));
                 }
             }
+            Ok(None) => {}
+            Err(Error::Scan("INVALID_COVER")) => {
+                diagnostic.get_or_insert("INVALID_COVER");
+            }
+            Err(error) => return Err(error),
         }
     }
     let mut source_changed = false;
-    for (path, file) in paths.iter().zip(&known) {
+    for &(path, ref file) in &known {
         if !files::path_matches(directory, Path::new(path), false, Some(&file.stamp)) {
             diagnostics.insert(
                 path.clone(),
@@ -1684,11 +1666,10 @@ async fn prepare(
     prepared
         .chapters
         .sort_by(|a, b| (a.start_ms, a.end_ms, &a.title).cmp(&(b.start_ms, b.end_ms, &b.title)));
-    prepared.source_stamps = known.into_iter().map(|file| file.stamp).collect();
+    prepared.source_stamps = known.into_iter().map(|(_, file)| file.stamp).collect();
     if root.trust_local_moves && !invalid {
         prepared.move_identity = prepared.ordered_move_identity();
     }
-    prepared.sidecar = Some((side_path, stamp));
     Ok(Some(prepared))
 }
 

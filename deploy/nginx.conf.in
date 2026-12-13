@@ -50,6 +50,7 @@ http {
     }
     map $status $log_result {
         ~^2 success;
+        304 success;
         429 rejected;
         ~^4 client_error;
         default error;
@@ -68,6 +69,7 @@ http {
         OK true;
     }
     log_format download_end '{"id":"$edge_request_id","status":"$status","complete":$download_complete,"bytes":$body_bytes_sent}';
+    limit_req_zone $binary_remote_addr zone=ab_avatar:1m rate=2r/s;
     limit_req_zone $binary_remote_addr zone=ab_login:1m rate=@LOGIN_RATE@r/s;
     limit_conn_zone $server_name zone=ab_edge:1m;
     limit_conn_zone $server_name zone=ab_media:1m;
@@ -81,6 +83,13 @@ http {
     map $arg_ranges $media_ranges {
         none none;
         default bytes;
+    }
+    # An explicit identity coding makes some media elements treat an otherwise
+    # seekable representation as encoded. Keep the bytes and Range contract.
+    map "$arg_delivery:$http_sec_fetch_dest" $media_encoding {
+        default identity;
+        "playback:audio" "";
+        "playback:video" "";
     }
     map $arg_delivery $media_cache {
         default "private, no-cache";
@@ -171,6 +180,7 @@ http {
         location = /extensions { return 404; }
 
         location = /abs/login {
+            proxy_read_timeout 7s;
             limit_req zone=ab_abs_login burst=@LOGIN_BURST@ nodelay;
             limit_conn ab_plugins @HTTP_CONNECTIONS@;
             proxy_pass http://@API_UPSTREAM@;
@@ -191,7 +201,15 @@ http {
             proxy_pass http://@API_UPSTREAM@;
         }
 
-        location ~ ^/api/v1/auth/(login|join|recover|membership-points|renew-membership|enroll)$ {
+        location = /api/v1/auth/registration-code {
+            limit_req zone=ab_login burst=@LOGIN_BURST@ nodelay;
+            limit_conn ab_edge @HTTP_CONNECTIONS@;
+            proxy_read_timeout 18s;
+            proxy_pass http://@API_UPSTREAM@;
+        }
+
+        location ~ ^/api/v1/auth/(login|invite|join|recover|membership-points|renew-membership)$ {
+            proxy_read_timeout 7s;
             limit_req zone=ab_login burst=@LOGIN_BURST@ nodelay;
             limit_conn ab_edge @HTTP_CONNECTIONS@;
             proxy_pass http://@API_UPSTREAM@;
@@ -202,6 +220,48 @@ http {
             # internal media redirect can replace $uri.
             set $original_download_request $download_request;
             limit_conn ab_media @MEDIA_CONNECTIONS@;
+            proxy_pass http://@API_UPSTREAM@;
+        }
+
+        location = /api/v1/me/avatar {
+            # Never spool an unverified image into the Nginx temporary directory.
+            limit_req zone=ab_avatar burst=6 nodelay;
+            limit_conn ab_edge @HTTP_CONNECTIONS@;
+            client_body_buffer_size 128k;
+            client_max_body_size @AVATAR_BYTES@;
+            proxy_request_buffering off;
+            proxy_pass http://@API_UPSTREAM@;
+        }
+
+        location = /api/v1/me/avatar/authorize {
+            limit_req zone=ab_avatar burst=6 nodelay;
+            limit_conn ab_edge @HTTP_CONNECTIONS@;
+            client_body_buffer_size 24k;
+            client_max_body_size @PROOF_BYTES@;
+            proxy_request_buffering off;
+            proxy_read_timeout 7s;
+            proxy_pass http://@API_UPSTREAM@;
+        }
+
+        location = /api/v1/geetest/challenge {
+            limit_req zone=ab_login burst=@LOGIN_BURST@ nodelay;
+            limit_conn ab_edge @HTTP_CONNECTIONS@;
+            client_max_body_size 1024;
+            proxy_pass http://@API_UPSTREAM@;
+        }
+
+        location ~ ^/api/v1/(admin/geetest/credential|me/membership-points/claim)$ {
+            limit_conn ab_edge @HTTP_CONNECTIONS@;
+            client_body_buffer_size 24k;
+            client_max_body_size @PROOF_BYTES@;
+            proxy_request_buffering off;
+            proxy_read_timeout 7s;
+            proxy_pass http://@API_UPSTREAM@;
+        }
+
+        location = /api/v1/admin/geetest/test {
+            limit_conn ab_edge @HTTP_CONNECTIONS@;
+            proxy_read_timeout 7s;
             proxy_pass http://@API_UPSTREAM@;
         }
 
@@ -252,7 +312,8 @@ http {
             proxy_buffering off;
             proxy_read_timeout 10s;
             add_header Content-Type $arg_mime;
-            add_header Content-Encoding identity;
+            gzip off;
+            add_header Content-Encoding $media_encoding;
             add_header ETag '"$arg_digest"';
             add_header Accept-Ranges $media_ranges;
             add_header Cache-Control $media_cache;

@@ -19,7 +19,7 @@ use super::{
     Problem, RequestId,
     accounts::{admin, lock_admin_write},
     auth::{Api, single_header, uuid},
-    books::typed_input,
+    input::with_body,
 };
 use crate::{
     pg::{
@@ -299,7 +299,7 @@ async fn uninstall(
 }
 
 async fn command<T: serde::de::DeserializeOwned>(request: Request) -> Result<T, Problem> {
-    let (input, body) = typed_input(request).await?;
+    let (input, body) = with_body(request).await?;
     if !body.is_object() {
         return Err(Problem::InvalidFields);
     }

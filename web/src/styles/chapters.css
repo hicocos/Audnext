@@ -1,0 +1,138 @@
+.chapters {
+  container: chapters / inline-size;
+  min-width: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 0.875rem;
+}
+.chapter-scroll {
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  max-height: min(45dvh, 30rem);
+  margin-inline: -0.5rem;
+  scroll-padding-block: 0.4rem;
+}
+.chapter {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  gap: 0.875rem;
+  min-height: max(44px, 3.125rem);
+  padding: 0.6rem 0.65rem;
+  border-radius: 0.7rem;
+  font-size: 0.9rem;
+  text-align: left;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  transition:
+    color 140ms,
+    background-color 140ms;
+}
+.chapter:focus-visible {
+  outline-offset: -2px;
+}
+.chapter-no,
+.chapter-clock {
+  color: var(--ink-muted);
+  font-weight: 400;
+  font-size: 0.8rem;
+}
+.chapter-no {
+  min-width: 1rem;
+  text-align: center;
+}
+.chapter-play {
+  color: var(--accent);
+}
+@media (hover: hover) and (pointer: fine) {
+  button.chapter:hover {
+    color: var(--accent);
+    background: var(--glass-bg-hover);
+  }
+}
+.chapter[aria-current] {
+  color: var(--accent-strong);
+  background: var(--accent-soft);
+}
+.chapter[aria-current] .chapter-clock {
+  color: var(--accent);
+}
+
+@container chapters (width < 16rem) {
+  .chapter {
+    gap: 0.5rem;
+    padding-inline: 0.35rem;
+    min-height: max(44px, 2.6rem);
+  }
+  .chapter-play {
+    display: none;
+  }
+  .chapter-no,
+  .chapter-clock {
+    font-size: 0.75rem;
+  }
+}
+
+.chapter-jump,
+.chapter-filter,
+.chapter-clear {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+}
+.chapter-jump {
+  position: relative;
+  min-height: 44px;
+  padding-inline: 0.5rem;
+  border-radius: 0.75rem;
+  font-size: 0.79rem;
+  font-weight: 550;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink-secondary);
+}
+.chapter-jump:focus-within {
+  outline: 2px solid var(--accent);
+}
+.chapter-jump select {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  opacity: 0;
+  cursor: pointer;
+  font-size: 16px;
+}
+.chapter-filter input::-webkit-search-cancel-button {
+  display: none;
+}
+.chapter-clear {
+  position: absolute;
+  top: 0;
+  right: 0;
+  height: 100%;
+  width: 44px;
+  justify-content: center;
+  color: var(--ink-secondary);
+  border-radius: 0.75rem;
+}
+.chapter-scroll:focus-visible {
+  outline-offset: -2px;
+  border-radius: 0.6rem;
+}
+.chapter-scroll .chapter-clock {
+  white-space: nowrap;
+}
+.chapters > div:first-child .glass-button {
+  min-width: 44px;
+  min-height: 44px;
+  border-radius: 50%;
+}
+.chapters .chapter-no {
+  font-size: 0.75rem;
+}
+@media (hover: hover) {
+  .chapter-jump:hover {
+    color: var(--accent);
+    background: var(--accent-soft);
+  }
+}

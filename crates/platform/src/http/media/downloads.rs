@@ -1,5 +1,5 @@
 use axum::{Json, http::StatusCode};
-use serde_json::{Value, json};
+use serde::Serialize;
 use sqlx::{Connection, PgConnection};
 
 use super::*;
@@ -55,21 +55,55 @@ struct Download {
     snapshot_unavailable: bool,
 }
 
-impl Download {
-    fn source(track: &playback::Track) -> Option<Self> {
-        Some(Self {
-            resource_id: track.track_id,
-            track_id: track.track_id,
-            sha256: track.sha256.clone(),
-            size_bytes: track.size_bytes,
-            mime: track.content_type.clone()?,
-            job_id: None,
-            generation: None,
-            snapshot_cache_key: track.snapshot_cache_key,
-            snapshot_unavailable: track.snapshot_unavailable,
+#[derive(Serialize)]
+pub(in crate::http) struct Manifest {
+    item_id: Uuid,
+    media_version_id: Uuid,
+    timeline: playback::Timeline,
+    offline_valid_until: chrono::DateTime<chrono::Utc>,
+    files: Vec<ManifestFile>,
+}
+
+#[derive(Serialize)]
+struct ManifestFile {
+    resource_id: Uuid,
+    track_ids: [Uuid; 1],
+    url: String,
+    content_type: String,
+    length_bytes: i64,
+    etag: String,
+    sha256: String,
+}
+
+impl ManifestFile {
+    fn source(version: Uuid, track: &playback::Track) -> Result<Self, Problem> {
+        let id = track.track_id;
+        Ok(Self {
+            resource_id: id,
+            track_ids: [id],
+            url: format!("/api/v1/media/{version}/downloads/{id}"),
+            content_type: track.content_type.clone().ok_or(NOT_READY)?,
+            length_bytes: track.size_bytes,
+            etag: source_etag(id, &track.sha256, track.snapshot_cache_key),
+            sha256: cover::path_hash(&track.sha256),
         })
     }
 
+    fn archive(version: Uuid, file: Download) -> Self {
+        let id = file.resource_id;
+        Self {
+            resource_id: id,
+            track_ids: [file.track_id],
+            url: format!("/api/v1/media/{version}/downloads/{id}"),
+            etag: file.etag(),
+            content_type: file.mime,
+            length_bytes: file.size_bytes,
+            sha256: cover::path_hash(&file.sha256),
+        }
+    }
+}
+
+impl Download {
     fn etag(&self) -> String {
         if self.job_id.is_some() {
             etag(self.resource_id, &self.sha256)
@@ -117,50 +151,41 @@ impl Download {
             derived,
         })
     }
-
-    fn value(&self, version: Uuid) -> Value {
-        let id = self.resource_id;
-        json!({
-            "resource_id": id, "track_ids": [self.track_id],
-            "url": format!("/api/v1/media/{version}/downloads/{id}"),
-            "content_type": self.mime, "length_bytes": self.size_bytes,
-            "etag": self.etag(), "sha256": cover::path_hash(&self.sha256),
-        })
-    }
 }
 
 async fn source_available(
     pg: &Pg,
     timeline: &playback::Timeline,
     request_id: Option<Uuid>,
-) -> bool {
-    let dir = media_dir();
-    let mut ready = true;
-    for track in &timeline.tracks {
-        if track.snapshot_unavailable
-            || track.content_type.is_none()
-            || !(1..=MAX_SAFE).contains(&track.size_bytes)
-            || track.sha256.len() != 32
-        {
-            ready = false;
-            continue;
-        }
-        let path = objects::path(&dir, &track.sha256, track.size_bytes);
-        if !objects::available(&path, track.size_bytes).await {
-            // Report one newly observed missing object per manifest request.
-            track_health::report_unavailable(
-                pg,
-                timeline.media_version_id,
-                &track.sha256,
-                track.size_bytes,
-                request_id,
-                "MEDIA_GONE",
-            )
-            .await;
-            return false;
-        }
+) -> Result<bool, Problem> {
+    let eligible = |track: &playback::Track| {
+        !track.snapshot_unavailable
+            && track.content_type.is_some()
+            && (1..=MAX_SAFE).contains(&track.size_bytes)
+            && track.sha256.len() == 32
+    };
+    let tracks = timeline
+        .tracks
+        .iter()
+        .filter(|t| eligible(t))
+        .map(|t| (t.sha256.as_slice(), t.size_bytes));
+    if let Some((hash, size)) = objects::first_missing(&media_dir(), tracks)
+        .await
+        .map_err(|_| Problem::Unavailable("track_store"))?
+    {
+        // Report one newly observed missing object per manifest request.
+        track_health::report_unavailable(
+            pg,
+            timeline.media_version_id,
+            hash,
+            size,
+            request_id,
+            "MEDIA_GONE",
+        )
+        .await;
+        return Ok(false);
     }
-    ready
+    Ok(timeline.tracks.iter().all(eligible))
 }
 
 pub(in crate::http) async fn manifest(
@@ -168,7 +193,7 @@ pub(in crate::http) async fn manifest(
     headers: HeaderMap,
     request_id: Option<Extension<RequestId>>,
     path: Result<Path<(String, String)>, PathRejection>,
-) -> Result<Json<Value>, Problem> {
+) -> Result<Json<Manifest>, Problem> {
     let Path((item, version)) = path.map_err(|_| Problem::Invalid)?;
     let (item, version) = (uuid(&item)?, uuid(&version)?);
     let (mut conn, principal, _) = api.authenticate(&headers, false, false).await?;
@@ -177,25 +202,19 @@ pub(in crate::http) async fn manifest(
     if !timeline.complete() {
         return Err(NOT_READY);
     }
-    let source = timeline
-        .tracks
-        .iter()
-        .map(Download::source)
-        .collect::<Option<Vec<_>>>();
     drop(conn);
     let available_source = source_available(
         api.runtime.pg(),
         &timeline,
         request_id.map(|Extension(id)| id.0),
     )
-    .await;
-    let files = if let Some(files) = &source
-        && available_source
-    {
-        files
+    .await?;
+    let files = if available_source {
+        timeline
+            .tracks
             .iter()
-            .map(|file| file.value(version))
-            .collect::<Vec<_>>()
+            .map(|track| ManifestFile::source(version, track))
+            .collect::<Result<Vec<_>, _>>()?
     } else {
         let (mut conn, principal, _) = api.authenticate(&headers, false, false).await?;
         authorize(&mut conn, principal.user_id, version, Some(item), false).await?;
@@ -213,55 +232,74 @@ pub(in crate::http) async fn manifest(
              WHERE f.kind='artifacts' AND f.generation=a.generation AND f.file_id=ANY(a.result_artifact_ids)
              ORDER BY t.ordinal",
         ).bind(version).fetch_all(&mut *conn).await.map_err(pg::Error::from)?;
-        let published: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT FROM scan_jobs WHERE version_id=$1 AND state='succeeded'
-               AND mode='mp4' AND cardinality(result_artifact_ids)>0)",
-        )
-        .bind(version)
-        .fetch_one(&mut *conn)
-        .await
-        .map_err(pg::Error::from)?;
-        drop(conn);
         if archives.len() != timeline.tracks.len()
             || !archives
                 .iter()
                 .zip(&timeline.tracks)
                 .all(|(f, t)| f.track_id == t.track_id)
         {
-            return Err(if source.is_some() || published {
-                Problem::Gone
-            } else {
-                NOT_READY
-            });
-        }
-        let dir = media_dir();
-        for file in &archives {
-            let job = file
-                .job_id
-                .ok_or(Problem::Unavailable("derived_metadata"))?;
-            verify_derived(
-                &api,
-                &derived::object_path(&dir, file.resource_id),
-                &file.verification(job)?,
+            if timeline.tracks.iter().all(|t| t.content_type.is_some()) {
+                return Err(Problem::Gone);
+            }
+            let published: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT FROM scan_jobs WHERE version_id=$1 AND state='succeeded'
+                   AND mode='mp4' AND cardinality(result_artifact_ids)>0)",
             )
-            .await?;
+            .bind(version)
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(pg::Error::from)?;
+            return Err(if published { Problem::Gone } else { NOT_READY });
         }
-        archives.iter().map(|file| file.value(version)).collect()
+        drop(conn);
+        let dir = media_dir();
+        for page in archives.chunks(128) {
+            let files = page
+                .iter()
+                .map(|file| (file.resource_id, file.size_bytes, file.sha256.as_slice()));
+            if api
+                .runtime
+                .0
+                .derived_integrity
+                .verified_page(&dir, files)
+                .await
+            {
+                continue;
+            }
+            for file in page {
+                let job = file
+                    .job_id
+                    .ok_or(Problem::Unavailable("derived_metadata"))?;
+                verify_derived(
+                    &api,
+                    &derived::object_path(&dir, file.resource_id),
+                    &file.verification(job)?,
+                )
+                .await?;
+            }
+        }
+        archives
+            .into_iter()
+            .map(|file| ManifestFile::archive(version, file))
+            .collect()
     };
-    // Validate the credential again after checking the files. A manifest is a
-    // portable offline authorization, so it must end at the reader's deadline.
-    let (conn, principal, _) = api.authenticate(&headers, false, false).await?;
+    // File checks can outlive a permission change. Check the credential and
+    // download grant again before issuing a portable offline authorization.
+    let (mut conn, principal, _) = api.authenticate(&headers, false, false).await?;
+    authorize(&mut conn, principal.user_id, version, Some(item), false).await?;
     drop(conn);
     let window = chrono::Utc::now() + chrono::TimeDelta::days(30);
     let offline_valid_until = principal
         .membership_expires_at
         .filter(|_| !principal.is_operator)
         .map_or(window, |expiry| expiry.min(window));
-    Ok(Json(json!({
-        "item_id": item, "media_version_id": version, "timeline": timeline,
-        "offline_valid_until": offline_valid_until,
-        "files": files,
-    })))
+    Ok(Json(Manifest {
+        item_id: item,
+        media_version_id: version,
+        timeline,
+        offline_valid_until,
+        files,
+    }))
 }
 
 pub(super) async fn resource(
@@ -343,7 +381,7 @@ pub(super) async fn admit(
     let (limit, seconds, maintenance, occupied, existing): (i32,i32,bool,i64,bool) = sqlx::query_as(
         "SELECT download_limit,download_seconds,maintenance,
             (SELECT count(*) FROM active_account_downloads WHERE user_id=$1),
-            EXISTS(SELECT FROM active_account_downloads WHERE user_id=$1 AND device_id=$2 AND version_id=$3) FROM site_rules",
+            EXISTS(SELECT FROM active_account_downloads WHERE user_id=$1 AND device_id=$2 AND version_id=$3) FROM account_limits($1) CROSS JOIN site_rules",
     ).bind(principal.user_id).bind(principal.device_id).bind(version)
         .fetch_one(&mut *tx).await.map_err(pg::Error::from)?;
     if !existing {

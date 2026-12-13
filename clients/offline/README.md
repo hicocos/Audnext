@@ -19,7 +19,7 @@ ref sync
 
 用书目详情的 `media_version_id` 下载，用 `prepare` 返回的 `branch_id` 离线听书。自签名测试环境应在子命令前传 `--ca ca.pem`。设备 B 使用单独的私有目录和设备身份。交互登录从终端读取密码。需要重新登录时可恢复同一设备的凭据与队列。已撤销的设备需要新身份和新目录，原草稿保留供查阅。
 
-正式服务通过独立 App mTLS 端口播放。运维为设备签发证书后，每次联网命令传入 `--app-origin https://audiobook.example:8444 --app-cert /path/device.pem --app-key /path/device.key`。私钥文件仅设备用户可读。登录命令中的站点地址仍使用公开 origin，现有 profile 可沿用相同目录、设备与队列。下载前由管理员将账号加入对应书库的下载组。[App 入口与运维](../../deploy/stage8/README.md#app-播放入口与下载组)
+正式服务通过独立 App mTLS 端口播放。运维为设备签发证书后，每次联网命令传入 `--app-origin https://audiobook.example:8444 --app-cert /path/device.pem --app-key /path/device.key`。私钥文件仅设备用户可读。登录命令中的站点地址仍使用公开 origin，现有 profile 可沿用相同目录、设备与队列。下载前由管理员将账号加入对应书库的下载组。[App 入口与运维](../../deploy/ops/README.md#app-播放入口与下载组)
 
 `listen` 接受 1–30,000 毫秒的 1× 播放区间，可跨相邻音轨。解码正常结束后自动跨过轨尾的编码填充，续播位置使用清单时间轴，听时按实际输出的 PCM 计。Ctrl+C 结束收听并保存已输出的区间。意外进程终止会丢失本次尚未落盘的区间，之前保存的区间和批次仍可恢复。未完成的下载可用同一 `download` 命令续传。`status` 显示部分文件的字节数、验证器和 SHA-256。每个 profile 同时运行一个命令，默认缓存最多 2 GiB、512 个文件，下载缓冲最多 64 KiB，未确认队列最多 3,500 个事件。已验证版本保留至本地删除。空间需要释放时，退出客户端后可按 `status` 显示的版本和资源 ID 删除 `audio/` 下对应媒体或部分文件。保留 `state.json` 以继续同步。
 

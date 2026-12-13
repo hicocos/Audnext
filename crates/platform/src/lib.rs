@@ -1,6 +1,7 @@
 pub mod config;
 mod derived;
 pub mod http;
+mod local_file;
 pub(crate) mod mail_templates;
 pub mod metrics;
 pub mod pg;

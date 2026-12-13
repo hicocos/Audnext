@@ -1,0 +1,432 @@
+/* The field and its results share a single frosted surface. It grows over
+   the shelf, so the titles under it never move while requests resolve. */
+.library-search.search-explorer {
+  --field-size: 3rem;
+  --field-radius: 1.65rem;
+  --drop-size: 44px;
+  --drop-gap: 6px;
+  --drop-space: calc(4 * var(--drop-size) + 4 * var(--drop-gap));
+  min-height: var(--field-size);
+  border-radius: var(--field-radius);
+  box-shadow: none;
+  background: transparent;
+  border-color: transparent;
+  isolation: isolate;
+}
+.search-explorer:is(:focus-within, [data-showing]) {
+  z-index: 15;
+}
+/* The moving rim is separate from the real field. Typing, selecting text,
+   or opening an IME never changes the caret's scale or screen position. */
+.search-glass {
+  position: absolute;
+  inset: -1px;
+  z-index: -1;
+  pointer-events: none;
+  filter: drop-shadow(0 3px 4px #1229230c) drop-shadow(0 14px 12px #0e29201c);
+}
+.search-glass::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: var(--frosted-surface);
+  border-radius: var(--field-radius);
+  box-shadow: inset 0 1px 3px #153d3010;
+  clip-path: inset(0 0 0 0 round var(--field-radius));
+  transition: clip-path 225ms var(--ease-out);
+}
+.search-explorer:focus-within .search-glass {
+  filter: drop-shadow(0 0 1px var(--accent-border)) drop-shadow(0 14px 12px #0e29201f);
+}
+.search-explorer[data-droplets] .search-glass::before {
+  clip-path: inset(0 var(--drop-space) 0 0 round var(--field-radius));
+}
+.search-explorer[data-droplets] [data-library-search] {
+  margin-right: var(--drop-space);
+}
+.search-explorer[data-showing] .search-glass {
+  filter: none;
+}
+.search-explorer[data-showing] .search-glass::before {
+  background: var(--input-bg);
+  border-color: transparent;
+  box-shadow: none;
+  border-radius: var(--field-radius) var(--field-radius) 0 0;
+  clip-path: inset(0);
+}
+.search-explorer .search-clear {
+  color: var(--ink-secondary);
+}
+.search-explorer kbd {
+  color: var(--ink-muted);
+}
+.search-explorer[data-droplets] kbd {
+  display: none;
+}
+.search-explorer .search-drops,
+.search-explorer .search-scopes {
+  display: flex;
+  align-items: center;
+  gap: 0.3rem;
+  color: var(--ink-secondary);
+}
+.search-explorer .search-drops {
+  position: absolute;
+  gap: var(--drop-gap);
+  inset: 0 0 0 auto;
+}
+.search-explorer:not([data-droplets]) .search-drops {
+  pointer-events: none;
+  visibility: hidden;
+  transition: visibility 0s 200ms;
+}
+.search-explorer:not([data-droplets]) .search-drops button {
+  opacity: 0;
+  transform: translateX(calc(-1 * var(--travel))) scale(0.94);
+  transition-delay: 0s;
+  transition-duration: 150ms;
+}
+.search-explorer .search-drops button,
+.search-explorer .search-scopes button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.35rem;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--ink-primary) 6%, transparent);
+  color: var(--ink-secondary);
+  font-size: 0.8125rem;
+  font-weight: 540;
+  line-height: 1.4;
+  transition:
+    transform 200ms var(--ease-out),
+    opacity 150ms ease,
+    background-color 140ms ease;
+}
+.search-explorer .search-drops button {
+  --travel: 38%;
+  width: var(--drop-size);
+  height: var(--drop-size);
+  flex: none;
+  background-color: var(--frosted-surface);
+  box-shadow: var(--liquid-depth);
+  border: 1px solid var(--glass-border-subtle);
+}
+.search-drops button:nth-child(2) {
+  --travel: 100%;
+}
+.search-drops button:nth-child(3) {
+  --travel: 165%;
+}
+.search-drops button:nth-child(4) {
+  --travel: 220%;
+}
+@media (width >= 45rem) {
+  .search-explorer[data-droplets] .search-submit {
+    display: none;
+  }
+}
+@container reader (width < 54rem) {
+  .library-search.search-explorer {
+    --drop-size: 38px;
+    --drop-gap: 4px;
+  }
+}
+.search-explorer .search-scopes {
+  gap: 0.35rem;
+  flex-wrap: wrap;
+  padding: 0.55rem 0.35rem;
+}
+.search-explorer .search-scopes button {
+  width: auto;
+  min-height: 2.125rem;
+  height: auto;
+  padding-inline: 0.75rem;
+}
+.search-explorer :is(.search-drops, .search-scopes) button[aria-pressed="true"] {
+  color: #fff;
+  background: var(--button-bg);
+  box-shadow:
+    inset 0 1px 0 #ffffff35,
+    0 1px 3px var(--accent-glow);
+}
+.lookup-sheet {
+  position: absolute;
+  display: flex;
+  flex-direction: column;
+  max-height: var(--lookup-space, 80dvh);
+  top: 100%;
+  inset-inline: -1px;
+  padding: 0 0.55rem 0.55rem;
+  isolation: isolate;
+  transform-origin: top;
+  transition:
+    opacity 160ms ease,
+    transform 200ms var(--ease-out);
+  color: var(--ink-primary);
+}
+.lookup-sheet::before {
+  content: "";
+  position: absolute;
+  z-index: -1;
+  inset: calc(-1 * var(--field-size)) 0 0;
+  pointer-events: none;
+  background: var(--frosted-surface);
+  border: 1px solid var(--glass-border-subtle);
+  box-shadow: var(--liquid-depth);
+  border-radius: var(--field-radius);
+  -webkit-backdrop-filter: blur(26px) saturate(155%);
+  backdrop-filter: blur(26px) saturate(155%);
+}
+.search-explorer[data-showing] :is(input, .search-clear, .search-submit, .search-symbol) {
+  position: relative;
+  z-index: 1;
+}
+.lookup-sheet .search-scopes {
+  border-top: 1px solid var(--glass-border-subtle);
+}
+.lookup-sheet > .search-scopes,
+.lookup-sheet > .lookup-all,
+.lookup-sheet > .lookup-status {
+  flex: none;
+}
+.lookup-sheet[data-compact-height] > .search-scopes {
+  padding-block: 0.2rem;
+}
+.lookup-sheet[data-compact-height]:has(.lookup-row) .lookup-all {
+  display: none;
+}
+.lookup-sheet[data-compact-height] .lookup-row {
+  min-height: max(44px, 2rem);
+  padding-block: 0.2rem;
+}
+@media (width < 64rem) {
+  /* Make room for the keyboard and results without hiding the toolbar when
+     a physical keyboard is in use. */
+  :root[data-dock-keyboard] .reader-shell[data-page="search"]:has(.search-explorer:focus-within) {
+    .site-bar {
+      display: none;
+    }
+    .reader-stage {
+      padding-top: max(0.625rem, env(safe-area-inset-top));
+    }
+    .catalog-heading {
+      display: none;
+    }
+    .lookup-row,
+    .lookup-all {
+      min-height: max(44px, 2.25rem);
+      padding-block: 0.25rem;
+    }
+  }
+}
+.lookup-list {
+  display: grid;
+  min-height: 0;
+  max-height: min(19rem, 37dvh);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scroll-padding: 0.5rem;
+}
+.lookup-row,
+.search-explorer .lookup-all {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 0.675rem;
+  min-width: 0;
+  min-height: max(2.85rem, 44px);
+  padding: 0.5rem 0.75rem;
+  border-radius: 1rem;
+  font-size: 0.875rem;
+  text-align: left;
+  cursor: pointer;
+}
+.lookup-row > svg {
+  color: var(--ink-muted);
+}
+.lookup-row > span,
+.lookup-row > strong {
+  white-space: nowrap;
+  min-width: 0;
+  text-overflow: ellipsis;
+  overflow: hidden;
+}
+.lookup-row > strong {
+  font-weight: 580;
+}
+.lookup-row > span {
+  color: var(--ink-secondary);
+  max-width: 46%;
+  margin-left: auto;
+  font-size: 0.78rem;
+}
+.lookup-row[data-highlighted],
+.lookup-row:active {
+  background: color-mix(in srgb, var(--ink-primary) 8%, transparent);
+  color: var(--accent-strong);
+}
+.search-explorer .lookup-status {
+  color: var(--ink-muted);
+  text-align: center;
+  font-size: 0.82rem;
+}
+.lookup-status:not(:has(.sr-only)) {
+  padding: 0.35rem;
+}
+.search-explorer .lookup-status .lookup-retry {
+  width: auto;
+  display: inline-flex;
+  justify-content: center;
+  min-width: 44px;
+  min-height: 44px;
+  color: var(--accent-strong);
+  font-weight: 600;
+}
+.search-explorer .lookup-all {
+  width: 100%;
+  height: auto;
+  color: var(--accent-strong);
+  background-color: var(--accent-soft);
+  border-radius: 1.25rem;
+  font-weight: 550;
+  margin-top: 0.35rem;
+}
+.lookup-all svg:last-child {
+  margin-left: auto;
+}
+@media (hover: hover) and (pointer: fine) {
+  .search-explorer :is(.search-drops, .search-scopes) button[aria-pressed="false"]:hover,
+  .search-explorer .lookup-all:hover {
+    background-color: color-mix(in srgb, var(--accent) 12%, transparent);
+  }
+  .search-explorer .search-drops button:hover {
+    transform: translateY(-1px);
+  }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .search-explorer[data-droplets] .search-drops button:nth-child(2) {
+    transition-delay: 30ms;
+  }
+  .search-explorer[data-droplets] .search-drops button:nth-child(3) {
+    transition-delay: 50ms;
+  }
+  .search-explorer[data-droplets] .search-drops button:nth-child(4) {
+    transition-delay: 90ms;
+  }
+  @starting-style {
+    .lookup-sheet {
+      opacity: 0;
+      transform: scaleY(0.96);
+    }
+  }
+}
+@container reader (width < 45rem) {
+  .catalog-page[data-search-page] .catalog-tools .search-explorer {
+    flex-basis: calc(100% - 3.5rem);
+    max-width: none;
+    --field-size: 46px;
+  }
+  .catalog-page[data-search-page] .catalog-tools:has(.search-explorer:is([data-showing], [data-droplets])) {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 44px;
+  }
+  .catalog-page[data-search-page] .search-explorer:is([data-showing], [data-droplets]) {
+    grid-area: 1 / 1 / 2 / -1;
+    margin-right: 0;
+  }
+  .catalog-page[data-search-page]
+    .catalog-tools:has(.search-explorer:is([data-showing], [data-droplets]))
+    .catalog-filter {
+    grid-area: 1 / 2;
+    visibility: hidden;
+  }
+  .catalog-page[data-search-page] .catalog-display {
+    grid-column: 1 / -1;
+    display: flex;
+    width: 100%;
+  }
+  .catalog-page[data-search-page] .catalog-display .results-order {
+    order: 0;
+    flex: 1;
+  }
+  .search-explorer .search-scopes {
+    gap: 0.25rem;
+    padding-inline: 0;
+  }
+  .catalog-tools .search-explorer .search-scopes button {
+    flex: 1;
+    width: auto;
+    min-height: 44px;
+    height: auto;
+    padding-inline: min(0.3rem, 4px);
+    white-space: nowrap;
+    font-size: clamp(12px, 0.8125rem, 16px);
+  }
+  .catalog-tools .search-explorer .lookup-all {
+    height: auto;
+    width: 100%;
+  }
+  .catalog-tools .search-explorer[data-droplets] .search-submit {
+    display: grid;
+  }
+  .catalog-tools .search-explorer[data-droplets] [data-library-search] {
+    margin-right: var(--drop-space);
+  }
+  .catalog-tools .search-explorer .search-drops button {
+    position: relative;
+    width: var(--drop-size);
+    height: var(--drop-size);
+  }
+  .catalog-tools .search-explorer .search-drops button::after {
+    content: "";
+    position: absolute;
+    top: 50%;
+    transform: translateY(-50%);
+    height: 44px;
+    inset-inline: -1px;
+  }
+}
+@container reader (width < 24rem) {
+  .catalog-tools .search-explorer {
+    --drop-size: clamp(32px, calc(25cqw - 33px), 42px);
+    --drop-gap: 3px;
+  }
+  .catalog-tools .search-explorer .search-scopes > button svg {
+    display: none;
+  }
+  .catalog-tools .search-explorer .lookup-row {
+    gap: 0.45rem;
+    padding-inline: 0.45rem;
+  }
+  .catalog-tools .search-explorer .lookup-row svg:last-child {
+    display: none;
+  }
+  .catalog-tools .search-explorer .lookup-all {
+    font-size: min(0.85rem, 16px);
+  }
+}
+@media (pointer: coarse) {
+  .site-shell .library-search .search-scopes button {
+    min-height: 44px;
+  }
+  /* Keep the field editable on narrow screens while the four shortcuts are open. */
+  .site-shell .library-search.search-explorer {
+    --drop-size: 44px;
+    --drop-gap: clamp(2px, calc(3cqw - 9px), 6px);
+  }
+  .lookup-list {
+    max-height: min(17rem, 30dvh);
+  }
+}
+@media (height < 32rem) {
+  .lookup-list {
+    max-height: 26dvh;
+  }
+}
+
+@media (forced-colors: active) {
+  .search-glass::before {
+    border: 1px solid FieldText;
+  }
+}

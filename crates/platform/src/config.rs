@@ -1,7 +1,38 @@
-use std::{env, fs, net::SocketAddr, time::Duration};
+use std::{env, fs, net::SocketAddr, os::unix::fs::OpenOptionsExt, time::Duration};
 
 use anyhow::{Context, Result, ensure};
 use url::Url;
+
+pub(crate) fn secret_key(name: &str) -> Result<Option<[u8; 32]>> {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    use std::{fs::OpenOptions, io::Read, os::unix::fs::PermissionsExt};
+
+    let Some(path) = std::env::var_os(name) else {
+        return Ok(None);
+    };
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|_| anyhow::anyhow!("could not open {name}"))?;
+    let metadata = file
+        .metadata()
+        .map_err(|_| anyhow::anyhow!("could not inspect {name}"))?;
+    anyhow::ensure!(
+        metadata.is_file() && metadata.permissions().mode() & 0o037 == 0,
+        "{name} must be a restricted regular file"
+    );
+    let mut contents = String::new();
+    file.take(256)
+        .read_to_string(&mut contents)
+        .map_err(|_| anyhow::anyhow!("could not read {name}"))?;
+    let invalid = || anyhow::anyhow!("{name} must contain a base64url 32-byte key");
+    anyhow::ensure!(contents.len() < 256, "{name} is too large");
+    let raw = URL_SAFE_NO_PAD
+        .decode(contents.trim())
+        .map_err(|_| invalid())?;
+    Ok(Some(raw.try_into().map_err(|_| invalid())?))
+}
 
 #[derive(Clone)]
 pub struct Budget {
@@ -92,10 +123,18 @@ pub fn database_url(role: &str) -> Result<String> {
     let file = format!("{name}_FILE");
     match (optional(&name)?, optional(&file)?) {
         (Some(url), None) => Ok(url),
-        (None, Some(path)) => Ok(fs::read_to_string(path)
-            .map_err(|_| anyhow::anyhow!("could not read {file}"))?
-            .trim_end_matches(['\r', '\n'])
-            .to_owned()),
+        (None, Some(path)) => {
+            // Secret mounts may use symlinks. Check the opened file and do
+            // not wait on pipes or buffer an unbounded file during startup.
+            let bytes = fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(path)
+                .and_then(|input| crate::local_file::read_handle(input, 128 * 1024))
+                .map_err(|_| anyhow::anyhow!("could not read {file}"))?;
+            let url = std::str::from_utf8(&bytes).map_err(|_| anyhow::anyhow!("invalid {file}"))?;
+            Ok(url.trim_end_matches(['\r', '\n']).to_owned())
+        }
         _ => anyhow::bail!("set exactly one of {name} and {file}"),
     }
 }

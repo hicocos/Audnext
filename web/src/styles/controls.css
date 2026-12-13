@@ -1,0 +1,376 @@
+/* Password visibility is an action on the field. Its hit area stays a full
+   44 pixels, including on the compact account and settings forms. */
+.password-toggle {
+  position: absolute;
+  inset-block: 0;
+  right: 0;
+  display: grid;
+  place-items: center;
+  width: max(2.75rem, 44px);
+  border-radius: 0.75rem;
+  color: var(--ink-muted);
+}
+.password-toggle:focus-visible {
+  outline-offset: -4px;
+}
+.eye-open,
+.eye-closed {
+  transform-origin: center;
+  transition:
+    opacity 120ms ease,
+    transform 160ms var(--ease-out);
+}
+.eye-pupil {
+  transition: transform 125ms var(--ease-out);
+}
+.password-toggle:not([data-shown]) .eye-closed,
+.password-toggle[data-shown] .eye-open {
+  opacity: 0;
+  transform: scaleY(0.12);
+}
+.password-toggle[data-shown] {
+  color: var(--accent);
+}
+input[type="password"]::-ms-reveal {
+  display: none;
+}
+
+.glass-switch {
+  display: inline-flex;
+  align-items: center;
+  min-height: max(2.75rem, 44px);
+  min-width: 0;
+  gap: 0.75rem;
+  text-align: left;
+  border-radius: 0.55rem;
+}
+.glass-switch:disabled {
+  opacity: 0.52;
+}
+.switch-track {
+  display: flex;
+  box-sizing: border-box;
+  position: relative;
+  width: 48px;
+  height: 28px;
+  padding: 2px;
+  flex: none;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--ink-muted) 76%, var(--paper));
+  box-shadow:
+    inset 0 1px 3px #0e312425,
+    inset 0 0 0 1px #0e312411;
+  transition: background-color 160ms ease;
+}
+.switch-thumb {
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  background-color: #fff;
+  box-shadow:
+    0 1px 2px #12241d38,
+    0 1px 4px #12241d12;
+  transform-origin: left center;
+  transition:
+    transform 260ms cubic-bezier(0.22, 1.3, 0.42, 1),
+    background-color 140ms;
+}
+.glass-switch[aria-checked="true"] .switch-track {
+  background: var(--button-bg);
+}
+.glass-switch[aria-checked="true"] .switch-thumb {
+  transform: translateX(20px);
+  transform-origin: right center;
+}
+@media (hover: hover) and (pointer: fine) {
+  .password-toggle:enabled:hover {
+    color: var(--accent);
+  }
+  .glass-switch:enabled:hover .switch-track {
+    outline: 3px solid var(--input-focus);
+  }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .glass-switch:enabled[aria-checked="true"]:active .switch-thumb {
+    transform: translateX(20px) scaleX(1.13);
+  }
+  .glass-switch:enabled[aria-checked="false"]:active .switch-thumb {
+    transform: scaleX(1.13);
+  }
+  .password-toggle:active .eye-open,
+  .password-toggle:active .eye-closed {
+    transform: scaleY(0.17);
+  }
+}
+@media (forced-colors: active) {
+  .switch-track {
+    outline: 1px solid ButtonText;
+  }
+  .switch-thumb {
+    background: ButtonText;
+  }
+  .glass-switch[aria-checked="true"] .switch-thumb {
+    background: Highlight;
+  }
+}
+
+/* Keep the action and receipt centered in the same footprint. */
+.glass-button:is(.refresh-action, .copy-action, .favorite-action):not(.button-icon),
+.glass-button:has(.ribbon-mark) {
+  border-radius: 999px;
+}
+.refresh-action .button-face,
+.copy-action .button-face {
+  margin-inline: auto;
+}
+.glass-button.refresh-action[data-action="pending"] .button-face {
+  transition-duration: 55ms;
+}
+.refresh-action[data-action="pending"] .lucide-refresh-cw.animate-spin {
+  animation-duration: 750ms;
+}
+.refresh-action .button-state .lucide-refresh-cw path {
+  stroke-dasharray: 24;
+  animation: refresh-arc 750ms ease-in-out infinite alternate;
+}
+@keyframes refresh-arc {
+  from {
+    stroke-dashoffset: 0;
+  }
+  to {
+    stroke-dashoffset: 12;
+  }
+}
+.glass-button[data-action="success"].button-tinted {
+  background: var(--button-hover);
+}
+.favorite-action[data-saved],
+.player-tools button:has(.ribbon-mark[data-saved]) {
+  color: var(--accent);
+}
+.save-heart {
+  width: 17px;
+  height: 17px;
+  flex: none;
+  display: inline-grid;
+  place-items: center;
+  position: relative;
+}
+.save-heart > svg {
+  grid-area: 1 / 1;
+  fill: transparent;
+  transition: fill 190ms ease;
+}
+.favorite-action[data-saved] .save-heart > svg {
+  fill: currentColor;
+}
+.save-label {
+  display: inline-grid;
+  overflow: hidden;
+  align-items: center;
+}
+.save-label > span {
+  grid-area: 1 / 1;
+  transform: none;
+  opacity: 1;
+  transition:
+    transform 225ms var(--ease-out),
+    opacity 150ms ease;
+}
+.save-label[data-saved] > span:first-child {
+  transform: translateY(-80%);
+  opacity: 0;
+}
+.save-label:not([data-saved]) > span:last-child {
+  transform: translateY(80%);
+  opacity: 0;
+}
+.ribbon-mark {
+  flex: none;
+  overflow: hidden;
+}
+.ribbon-mark .ribbon-plus {
+  transition: opacity 115ms ease;
+}
+.ribbon-mark[data-saved] .ribbon-plus {
+  opacity: 0;
+}
+.ribbon-mark .ribbon-fill {
+  transform: translateY(-102%);
+  transition: transform 210ms var(--ease-out);
+}
+.ribbon-mark[data-saved] .ribbon-fill {
+  transform: none;
+}
+.ribbon-tick {
+  stroke-dasharray: 11;
+  stroke-dashoffset: 11;
+}
+.ribbon-mark[data-saved] .ribbon-tick {
+  stroke-dashoffset: 0;
+  transition: stroke-dashoffset 160ms 110ms var(--ease-out);
+}
+.button-tinted .ribbon-mark {
+  --ribbon-cut: var(--button-bg);
+}
+
+@media (hover: hover) and (pointer: fine) and (prefers-reduced-motion: no-preference) {
+  :is(.refresh-action, .copy-action, .favorite-action) .button-face svg {
+    transition:
+      transform 175ms var(--ease-out),
+      fill 180ms;
+  }
+  .refresh-action:enabled:hover .button-face > svg {
+    transform: rotate(-24deg);
+  }
+  .copy-action:enabled:hover .button-face > svg {
+    transform: translate(1px, -1px);
+  }
+  .favorite-action:enabled:hover .save-heart > svg {
+    transform: scale(1.09);
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .glass-button[data-action="success"] .button-state svg.lucide-check path {
+    stroke-dasharray: 24;
+    stroke-dashoffset: 0;
+    transition: stroke-dashoffset 240ms var(--ease-out);
+    @starting-style {
+      stroke-dashoffset: 24;
+    }
+  }
+  .copy-action[data-action="success"] .button-face,
+  .refresh-action[data-action="success"] .button-face {
+    transform: translateY(-4px) scale(0.95);
+  }
+  .save-heart > i {
+    position: absolute;
+    inset: -0.5rem;
+    pointer-events: none;
+    opacity: 0;
+    background: repeating-conic-gradient(currentColor 0deg 7deg, transparent 7deg 60deg);
+    mask: radial-gradient(transparent 48%, #000 50% 63%, transparent 65%);
+    transform: scale(1.15);
+    transition:
+      opacity 175ms 75ms ease-out,
+      transform 270ms var(--ease-out);
+    @starting-style {
+      opacity: 0.88;
+      transform: scale(0.55);
+    }
+  }
+  .save-heart[data-pop] svg {
+    animation: favorite-pop 260ms var(--ease-out);
+  }
+}
+@keyframes favorite-pop {
+  0% {
+    transform: scale(0.84);
+  }
+  45% {
+    transform: scale(1.22);
+  }
+  100% {
+    transform: scale(1);
+  }
+}
+
+/* Keep the browser's selection, form validation, and keyboard semantics.
+   Engines that expose the picker get the same surface as the header menus. */
+@supports (appearance: base-select) {
+  .glass-select,
+  .glass-select::picker(select) {
+    appearance: base-select;
+  }
+  .glass-select::picker-icon {
+    display: none;
+  }
+  .glass-select {
+    align-items: center;
+    caret-color: transparent;
+  }
+  .glass-select + svg {
+    transition: transform 165ms var(--ease-out);
+  }
+  .glass-select:open + svg {
+    transform: rotate(180deg);
+  }
+  .glass-select::picker(select) {
+    padding: 0.45rem;
+    margin-block: 0.35rem;
+    border-radius: 1.35rem;
+    border: 1px solid var(--glass-border);
+    background-color: var(--frosted-surface);
+    -webkit-backdrop-filter: blur(25px) saturate(155%);
+    backdrop-filter: blur(25px) saturate(155%);
+    box-shadow: var(--liquid-depth);
+    color: var(--ink-primary);
+    scrollbar-width: thin;
+    font: inherit;
+    width: max(anchor-size(width), min(13rem, 100vw - 2rem));
+    max-width: calc(100vw - 1rem);
+    max-height: min(24rem, 55dvh);
+    overflow: auto;
+    overscroll-behavior: contain;
+    opacity: 0;
+    transform: translateY(-0.2rem) scale(0.97);
+    transition:
+      opacity 140ms ease,
+      transform 180ms var(--ease-out),
+      display 150ms allow-discrete,
+      overlay 150ms allow-discrete;
+  }
+  .glass-select:open::picker(select) {
+    opacity: 1;
+    transform: none;
+    @starting-style {
+      opacity: 0;
+      transform: translateY(-0.2rem) scale(0.97);
+    }
+  }
+  .glass-select option {
+    gap: 0.55rem;
+    align-items: center;
+    padding: 0.55rem 0.8rem;
+    min-height: max(2.65rem, 44px);
+    border-radius: 0.96rem;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    cursor: pointer;
+    background: transparent;
+  }
+  .glass-select option::checkmark {
+    order: 2;
+    margin-left: auto;
+    color: var(--accent);
+  }
+  .glass-select option:disabled {
+    color: var(--ink-muted);
+    cursor: not-allowed;
+  }
+  .glass-select option:checked {
+    font-weight: 630;
+    color: var(--accent-strong);
+    background: var(--accent-soft);
+  }
+  .glass-select option:focus-visible {
+    outline-offset: -2px;
+  }
+  @media (hover: hover) and (pointer: fine) {
+    .glass-select option:hover:not(:disabled) {
+      background: color-mix(in srgb, var(--ink-primary) 8%, transparent);
+    }
+  }
+}
+
+input:user-invalid:focus,
+textarea:user-invalid:focus,
+select:user-invalid:focus,
+.auth-form input:user-invalid:focus {
+  border-color: var(--danger);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--danger) 13%, transparent);
+}
+.glass-button[data-action="success"]:disabled {
+  opacity: 1;
+}

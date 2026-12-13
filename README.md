@@ -1,47 +1,51 @@
 # Audnext
 
-Audnext 是基于 Rust 与 PostgreSQL 构建的开源有声书服务器，面向个人、家庭及多人共享的自托管场景。管理员可以自动扫描多个书库、整理元数据并邀请读者加入。读者可以在桌面或手机网页上搜索中文书目、收藏和管理书单，通过网页或受信客户端播放并跨设备同步进度。
+[最新正式版](https://github.com/hicocos/Audnext/releases/latest) · [镜像构建](https://github.com/hicocos/Audnext/actions/workflows/docker.yml) · [版本发布](https://github.com/hicocos/Audnext/actions/workflows/release.yml)
 
-## 功能
+Audnext 是面向个人、家庭和共享书库的自托管有声书服务器。把音频放入本地目录后，服务器会扫描书目、封面和章节。读者可以在桌面或手机浏览器中搜索、收听、管理书单，并在多台设备间同步进度。
 
-- **书库管理**：扫描本地音频，管理封面、章节、作者、演播者和系列，按书库分配访问权限。
-- **邀请与会员**：生成邀请链接，分别设置邀请码有效期、使用次数和注册后的会员期限，支持积分续期。
-- **邮件通知**：管理员配置 SMTP，可直接使用中文默认模板，也可自定义验证、欢迎、续期和到期提醒等邮件。
-- **播放与下载**：网页播放器默认可用。登录后，读者可在有播放权限的书目详情中点「网页播放」，支持续播、章节跳转、倍速和睡眠定时。原生 App 使用独立的 mTLS 入口。读者获得相应书库的下载组授权后才能下载。
-- **插件中心**：按需启用 Audiobookshelf 兼容接口，也可安装第三方声明式插件，按读者已有权限提供书目查询。[插件格式与示例](docs/plugins/README.md) · [Audiobookshelf 兼容范围](docs/plugins/audiobookshelf.md)
+- 支持中文书名、作者、演播者和系列检索，可调整元数据来源和卷序。
+- 支持续播、章节跳转、倍速、睡眠定时和书签。下载按书库单独授权。
+- 支持邀请注册、角色组、使用限额、会员积分及邮件通知。
+- 提供原生 API、可选的 Audiobookshelf 兼容接口和声明式目录插件。
 
-## Docker 部署
+## 用 Docker 快速启动
 
-在装有 Docker Engine 和 Compose 插件的 Linux 主机上运行：
+在 Linux 主机上安装 Docker Engine、Compose 插件、Git、Bash、curl 和 Python 3，然后运行以下命令。
 
 ```bash
 git clone https://github.com/hicocos/Audnext.git
 cd Audnext
 mkdir -p library
 bash deploy/docker/pull-image.sh && docker compose up -d
+docker compose ps -a
 ```
 
-GitHub Actions 为 Linux amd64 和 arm64 提前构建镜像。安装时只下载当前提交对应的镜像。启动后打开 [https://localhost:8443](https://localhost:8443)。创建首位管理员、挂载有声书目录及使用自己的域名，请见 [Docker 部署指南](deploy/docker/README.md)。
+安装脚本按当前 Git 提交和主机架构获取预构建镜像，支持 Linux amd64 和 arm64。服务启动后，在本机打开 [https://localhost:8443](https://localhost:8443)。默认只监听回环地址，初次安装会生成自签名证书。
 
-## 在主机上从源码构建
+按 [Docker 部署指南](deploy/docker/README.md)创建首位管理员、挂载书库和配置 HTTPS。更新已有实例前，先阅读[停机备份与恢复](deploy/docker/backup.md)。
 
-在 Linux 上准备 C 编译和链接工具、Rust 1.96.0、Node.js 24.23.0、Python 3 和 curl。仓库固定了 Rust 依赖及 TypeScript 编译器版本，首次构建需要下载依赖。
+## 从源码构建
+
+构建需要 Linux、C 编译器和链接器、Rust 1.96.0、Node.js 24.23.0、npm 和 Python 3。首次构建会按锁文件下载依赖。
 
 ```bash
 cargo build --release --locked --workspace
 bash web/build.sh "$PWD/web/dist"
 ```
 
-构建生成 `target/release/audiobook-api`、`target/release/audiobook-worker` 和 `web/dist/`。前两者沿用既有二进制名称。部署还需 PostgreSQL 17、Nginx、FFmpeg 和 FFprobe。数据库角色、首次管理员初始化、HTTPS 与媒体目录设置见[单机部署指南](deploy/README.md)。
+生成的 API 和 worker 位于 `target/release/`，网页位于 `web/dist/`。运行服务还需 PostgreSQL 17、Nginx、FFmpeg 和 FFprobe。数据库角色、迁移、媒体存储与更新步骤见[单机部署指南](deploy/README.md)。
 
-## 文档
+## 文档与工具
 
-| 我想做什么 | 入口 |
+| 任务 | 入口 |
 | --- | --- |
-| 邀请读者、开通会员和配置通知 | [账号与通知](docs/accounts.md) |
-| 为客户端对接接口 | [API 接入指南](api/README.md) · [原生 OpenAPI](api/openapi.json) · [Audiobookshelf 兼容 API](api/audiobookshelf.openapi.json) |
-| 配置 Web 或更新中文字体 | [Web 构建说明](web/README.md) |
-| 打包发行、备份和恢复 | [发行与运维](deploy/stage8/README.md) |
+| 整理书库与迁移数据 | [目录与识别规则](docs/audiobook-scanning.md) · [从 Audiobookshelf 导入](docs/abs-import.md) |
+| 管理账号和访问范围 | [账号、邀请与权限](docs/accounts.md) |
+| 对接 API | [接入指南](api/README.md) · [原生 OpenAPI](api/openapi.json) · [Audiobookshelf OpenAPI](api/audiobookshelf.openapi.json) |
+| 开发客户端与插件 | [Linux 离线参考客户端](clients/offline/README.md) · [插件格式与示例](docs/plugins/README.md) · [Audiobookshelf 兼容范围](docs/plugins/audiobookshelf.md) |
+| 开发与验证 | [Rust 服务和数据库测试](docs/backend.md) · [Web 开发、构建与浏览器测试](web/README.md) |
+| 打包与运维 | [发行包构建](deploy/release/build.sh) · [安装、监控与恢复](deploy/ops/README.md) |
 
 ## 许可证
 

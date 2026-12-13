@@ -17,6 +17,13 @@ pub(crate) struct Template {
 
 pub(crate) const TEMPLATES: &[Template] = &[
     Template {
+        kind: "signup",
+        label: "注册验证码",
+        subject: "你的 Audnext 注册验证码",
+        body: "你的注册验证码是 {{code}}，15 分钟内有效。\n\n请在注册页面输入，完成账号创建。如果你没有申请注册，可以忽略这封邮件。",
+        variables: &["code"],
+    },
+    Template {
         kind: "verify",
         label: "邮箱验证",
         subject: "验证你的 Audnext 邮箱",
@@ -122,7 +129,7 @@ impl Template {
             && !body
                 .chars()
                 .any(|c| c.is_control() && c != '\n' && c != '\t')
-            && (self.kind != "verify" || body.contains("{{code}}"))
+            && (!matches!(self.kind, "verify" | "signup") || body.contains("{{code}}"))
             && [subject, body].iter().all(|text| {
                 expand(
                     text,

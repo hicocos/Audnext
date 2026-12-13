@@ -312,14 +312,7 @@ impl Representation {
             return Err(Problem::Gone);
         }
         let etag = self.etag;
-        if headers.get_all(header::IF_NONE_MATCH).iter().any(|header| {
-            header.to_str().is_ok_and(|value| {
-                value.split(',').any(|tag| {
-                    let tag = tag.trim();
-                    tag == "*" || tag.strip_prefix("W/").unwrap_or(tag) == etag
-                })
-            })
-        }) {
+        if not_modified(headers, &etag) {
             return Ok((
                 (
                     StatusCode::NOT_MODIFIED,
@@ -376,6 +369,17 @@ impl Representation {
             range.is_empty().then_some(self.size),
         ))
     }
+}
+
+fn not_modified(headers: &HeaderMap, etag: &str) -> bool {
+    headers.get_all(header::IF_NONE_MATCH).iter().any(|header| {
+        header.to_str().is_ok_and(|value| {
+            value
+                .split(',')
+                .map(str::trim)
+                .any(|tag| tag == "*" || tag.strip_prefix("W/").unwrap_or(tag) == etag)
+        })
+    })
 }
 
 fn header_value(headers: &HeaderMap, name: header::HeaderName) -> Option<&str> {
@@ -516,5 +520,45 @@ impl SourceTrack {
             .await;
         }
         result.map(|(response, _)| response)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validators_match_lists_and_weak_tags_but_not_substrings() {
+        let mut headers = HeaderMap::new();
+        headers.append(header::IF_NONE_MATCH, "\"abc1234\"".parse().unwrap());
+        assert!(!not_modified(&headers, "\"abc123\""));
+        headers.append(
+            header::IF_NONE_MATCH,
+            "\"other\", W/\"abc123\"".parse().unwrap(),
+        );
+        assert!(not_modified(&headers, "\"abc123\""));
+        headers.insert(header::IF_NONE_MATCH, "*".parse().unwrap());
+        assert!(not_modified(&headers, "\"another\""));
+    }
+
+    #[test]
+    fn single_ranges_handle_suffixes_long_decimals_and_unsatisfiable_offsets() {
+        let ranges = [
+            ("bytes=0-0", Some((0, 0))),
+            ("bytes=-2", Some((8, 9))),
+            ("bytes=2-", Some((2, 9))),
+            ("bytes=2-999999999999999999999999999", Some((2, 9))),
+            ("bytes=-99999999999999999999999999", Some((0, 9))),
+            ("bytes=4-2", None),
+            ("bytes=4-5,6-7", None),
+            ("bytes=9x-10", None),
+            ("other=1-3", None),
+        ];
+        for (value, expected) in ranges {
+            assert_eq!(byte_range(value, 10).unwrap(), expected);
+        }
+        for value in ["bytes=10-", "bytes=-0", "bytes=99999999999999999999999999-"] {
+            assert!(matches!(byte_range(value, 10), Err(Problem::Range(10))));
+        }
     }
 }

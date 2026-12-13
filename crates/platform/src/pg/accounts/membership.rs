@@ -7,40 +7,88 @@ use uuid::Uuid;
 use super::{audit, invalidate, lock_user};
 use crate::pg::Error;
 
+pub mod rewards;
+use rewards::Rewards;
+
 pub const MAX_POINTS: i64 = 9_007_199_254_740_991;
 
-#[derive(Clone, Copy, Deserialize, PartialEq, Serialize, sqlx::FromRow)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Copy, PartialEq, Serialize, sqlx::FromRow)]
 pub struct Policy {
     pub enabled: bool,
     pub points_per_day: i32,
+    #[sqlx(flatten)]
+    pub rewards: Rewards,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdatePolicy {
+    pub enabled: bool,
+    pub points_per_day: i32,
+    // Preserve new earning rules when an older admin client only updates the rate.
+    pub rewards: Option<Rewards>,
+}
+
+impl Policy {
+    fn price(&self, days: i32) -> i64 {
+        let discount = match days {
+            7 => self.rewards.week_discount,
+            30 => self.rewards.month_discount,
+            365 => self.rewards.year_discount,
+            _ => 0,
+        };
+        // Round the final price up. Even a discounted plan costs at least one point.
+        (i64::from(self.points_per_day) * i64::from(days) * i64::from(100 - discount) + 99) / 100
+    }
+}
+
+const POLICY: &str = "SELECT points_enabled AS enabled,points_per_day,
+    checkin_points,streak_bonus,listen_minutes,listen_points,weekly_bonus,
+    week_discount,month_discount,year_discount FROM site_rules";
+
 pub async fn policy(conn: &mut PgConnection) -> Result<Policy, Error> {
-    Ok(
-        sqlx::query_as("SELECT points_enabled AS enabled,points_per_day FROM site_rules")
-            .fetch_one(conn)
-            .await?,
-    )
+    Ok(sqlx::query_as(POLICY).fetch_one(conn).await?)
+}
+
+async fn locked_policy(conn: &mut PgConnection) -> Result<Policy, Error> {
+    Ok(sqlx::query_as(&format!("{POLICY} FOR SHARE"))
+        .fetch_one(conn)
+        .await?)
 }
 
 pub async fn set_policy(
     conn: &mut PgConnection,
-    input: Policy,
+    input: UpdatePolicy,
     actor: Uuid,
     request_id: Option<Uuid>,
 ) -> Result<Policy, Error> {
-    let previous: Policy = sqlx::query_as(
-        "SELECT points_enabled AS enabled,points_per_day FROM site_rules FOR NO KEY UPDATE",
-    )
-    .fetch_one(&mut *conn)
-    .await?;
+    let previous: Policy = sqlx::query_as(&format!("{POLICY} FOR NO KEY UPDATE"))
+        .fetch_one(&mut *conn)
+        .await?;
+    let input = Policy {
+        enabled: input.enabled,
+        points_per_day: input.points_per_day,
+        rewards: input.rewards.unwrap_or(previous.rewards),
+    };
     if previous != input {
-        sqlx::query("UPDATE site_rules SET points_enabled=$1,points_per_day=$2")
-            .bind(input.enabled)
-            .bind(input.points_per_day)
-            .execute(&mut *conn)
-            .await?;
+        let r = input.rewards;
+        sqlx::query(
+            "UPDATE site_rules SET points_enabled=$1,points_per_day=$2,
+            checkin_points=$3,streak_bonus=$4,listen_minutes=$5,listen_points=$6,
+            weekly_bonus=$7,week_discount=$8,month_discount=$9,year_discount=$10",
+        )
+        .bind(input.enabled)
+        .bind(input.points_per_day)
+        .bind(r.checkin_points)
+        .bind(r.streak_bonus)
+        .bind(r.listen_minutes)
+        .bind(r.listen_points)
+        .bind(r.weekly_bonus)
+        .bind(r.week_discount)
+        .bind(r.month_discount)
+        .bind(r.year_discount)
+        .execute(&mut *conn)
+        .await?;
         audit(
             conn,
             None,
@@ -61,6 +109,10 @@ pub async fn wallet(
     sqlx::query_scalar(
         "SELECT jsonb_build_object(
             'enabled',s.points_enabled,'points_per_day',s.points_per_day,'balance',u.points_balance,
+            'rewards',jsonb_build_object(
+               'checkin_points',s.checkin_points,'streak_bonus',s.streak_bonus,
+               'listen_minutes',s.listen_minutes,'listen_points',s.listen_points,'weekly_bonus',s.weekly_bonus,
+               'week_discount',s.week_discount,'month_discount',s.month_discount,'year_discount',s.year_discount),
             'membership_expires_at',u.membership_expires_at,
             'grace_ends_at',u.membership_expires_at+interval '168 hours',
             'membership_status',CASE WHEN u.membership_expires_at IS NULL THEN 'permanent'
@@ -97,6 +149,9 @@ pub enum ApplyError {
     Insufficient,
     PriceChanged,
     BalanceLimit,
+    TaskUnavailable,
+    DayChanged,
+    GoalNotMet,
 }
 
 impl From<Error> for ApplyError {
@@ -194,13 +249,9 @@ pub async fn apply(
     })?;
     // The policy read lock makes points writes and the operator's policy update serialize.
     let uses_points = !matches!(change, Change::Extend { .. });
-    let rate = if uses_points {
-        let policy: Policy = sqlx::query_as(
-            "SELECT points_enabled AS enabled,points_per_day FROM site_rules FOR SHARE",
-        )
-        .fetch_one(&mut *conn)
-        .await?;
-        policy.enabled.then_some(i64::from(policy.points_per_day))
+    let policy = if uses_points {
+        let policy = locked_policy(conn).await?;
+        policy.enabled.then_some(policy)
     } else {
         None
     };
@@ -237,13 +288,13 @@ pub async fn apply(
             Err(Error::Reused.into())
         };
     }
-    if uses_points && rate.is_none() {
+    if uses_points && policy.is_none() {
         return Err(ApplyError::Disabled);
     }
     let (delta, reason, days, max_points) = match &change {
         Change::Adjust { delta, reason } => (*delta, Some(reason.as_str()), None, None),
         Change::Renew { days, max_points } => {
-            let cost = rate.ok_or(ApplyError::Disabled)? * i64::from(*days);
+            let cost = policy.ok_or(ApplyError::Disabled)?.price(*days);
             if cost > *max_points {
                 return Err(ApplyError::PriceChanged);
             }

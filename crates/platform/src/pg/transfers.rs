@@ -1,4 +1,5 @@
 use std::{
+    collections::{HashMap, HashSet},
     io,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
@@ -34,7 +35,7 @@ pub(crate) struct Transfer<'a> {
     pub start: i64,
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Deserialize)]
 struct Ending {
     id: Uuid,
     status: String,
@@ -147,47 +148,71 @@ impl Edge {
         Ok(())
     }
 
-    async fn finish(&self, pg: &Pg, events: &[Ending]) -> Result<Vec<Uuid>, Error> {
-        if events.is_empty() {
-            return Ok(Vec::new());
+    async fn finish<'a>(
+        &self,
+        pg: &Pg,
+        events: impl IntoIterator<Item = &'a Ending>,
+    ) -> Result<HashSet<Uuid>, Error> {
+        let mut results = HashMap::new();
+        for (index, event) in events.into_iter().enumerate() {
+            let sent = (event.complete && event.status == "200").then_some(event.bytes);
+            let entry = results.entry(event.id).or_insert((index, sent));
+            if entry.1.is_none() && sent.is_some() {
+                *entry = (index, sent);
+            }
         }
-        let ids = events.iter().map(|event| event.id).collect::<Vec<_>>();
+        let mut finished = HashSet::new();
+        if results.is_empty() {
+            return Ok(finished);
+        }
+        let ids = results.keys().copied().collect::<Vec<_>>();
         let mut conn = pg.acquire().await?;
-        let affected: Vec<(Uuid,Uuid)> = sqlx::query_as(
-            "SELECT request_id,user_id FROM download_transfers WHERE edge_id=$1 AND request_id=ANY($2) ORDER BY user_id,request_id",
-        ).bind(&self.id).bind(&ids).fetch_all(&mut *conn).await?;
-        let mut finished = Vec::new();
-        for (id, user) in affected {
-            let bytes = events
-                .iter()
-                .find(|event| event.id == id && event.complete && event.status == "200")
-                .map(|event| event.bytes);
-            end_transfer(&mut conn, &self.id, id, user, bytes).await?;
-            finished.push(id);
+        let affected: Vec<(Uuid, Vec<Uuid>)> = sqlx::query_as(
+            "SELECT user_id,array_agg(request_id) FROM download_transfers
+             WHERE edge_id=$1 AND request_id=ANY($2) GROUP BY user_id ORDER BY user_id",
+        )
+        .bind(&self.id)
+        .bind(&ids)
+        .fetch_all(&mut *conn)
+        .await?;
+        for (user, requests) in affected {
+            end_transfers(&mut conn, &self.id, &requests, user, &results).await?;
+            finished.extend(requests);
         }
         Ok(finished)
     }
 }
 
-async fn end_transfer(
+async fn end_transfers(
     conn: &mut PgConnection,
     edge: &str,
-    request: Uuid,
+    requests: &[Uuid],
     user: Uuid,
-    sent: Option<i64>,
+    results: &HashMap<Uuid, (usize, Option<i64>)>,
 ) -> Result<(), Error> {
     let mut tx = conn.begin().await?;
     accounts::lock_user(&mut tx, user).await?;
-    let transfer: Option<(Uuid, Uuid, Option<i64>)> = sqlx::query_as(
-        "DELETE FROM download_transfers WHERE request_id=$1 AND edge_id=$2
-         RETURNING device_id,version_id,full_bytes",
+    let transfers: Vec<(Uuid, Uuid, Uuid, Option<i64>)> = sqlx::query_as(
+        "DELETE FROM download_transfers WHERE request_id=ANY($1) AND edge_id=$2 AND user_id=$3
+         RETURNING request_id,device_id,version_id,full_bytes",
     )
-    .bind(request)
+    .bind(requests)
     .bind(edge)
-    .fetch_optional(&mut *tx)
+    .bind(user)
+    .fetch_all(&mut *tx)
     .await?;
-    if let Some((device, version, full)) = transfer {
-        if full.is_some() && full == sent {
+    // Parallel range requests share one reservation. Apply the last journal
+    // record for each lease, irrespective of UUID or DELETE RETURNING order.
+    let mut leases = HashMap::new();
+    for (request, device, version, full) in transfers {
+        let (index, sent) = results[&request];
+        let last = leases.entry((device, version)).or_insert((index, false));
+        if index >= last.0 {
+            *last = (index, full.is_some() && full == sent);
+        }
+    }
+    for ((device, version), (_, complete)) in leases {
+        if complete {
             sqlx::query(
                 "DELETE FROM download_leases WHERE (user_id,device_id,version_id)=($1,$2,$3)
                  AND NOT EXISTS (SELECT FROM download_transfers WHERE (user_id,device_id,version_id)=($1,$2,$3))",
@@ -195,7 +220,7 @@ async fn end_transfer(
         } else {
             sqlx::query(
                 "UPDATE download_leases SET expires_at=clock_timestamp()+make_interval(secs=>s.download_seconds)
-                 FROM site_rules s WHERE (user_id,device_id,version_id)=($1,$2,$3)",
+                 FROM account_limits($1) s WHERE (user_id,device_id,version_id)=($1,$2,$3)",
             ).bind(user).bind(device).bind(version).execute(&mut *tx).await?;
         }
     }
@@ -273,12 +298,9 @@ impl Journal {
     async fn retry_missing(&mut self, edge: &Edge, pg: &Pg) -> Result<(), Error> {
         self.unmatched
             .retain(|(_, at)| at.elapsed() < Duration::from_secs(65));
-        let events = self
-            .unmatched
-            .iter()
-            .map(|(event, _)| event.clone())
-            .collect::<Vec<_>>();
-        let done = edge.finish(pg, &events).await?;
+        let done = edge
+            .finish(pg, self.unmatched.iter().map(|(event, _)| event))
+            .await?;
         self.unmatched
             .retain(|(event, _)| !done.contains(&event.id));
         Ok(())

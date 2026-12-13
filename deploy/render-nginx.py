@@ -10,8 +10,34 @@ from pathlib import Path
 import re
 
 
-PUBLIC_WEB = """        location / {
+# Only this isolated document can load the SDK. No permission to access
+# first-party cookies, storage, parent DOM, forms or top-level navigation.
+PUBLIC_WEB = """        location ~ "^/assets/[a-f0-9]{32}/geetest-frame[.]html$" {
             disable_symlinks on from=$document_root;
+            add_header Cache-Control $web_cache;
+            add_header X-Content-Type-Options nosniff always;
+            add_header Referrer-Policy no-referrer always;
+            add_header Content-Security-Policy "default-src 'none'; script-src 'self' 'unsafe-eval' https://static.geetest.com https://static.geevisit.com https://gcaptcha4.geetest.com https://gcaptcha4.geevisit.com https://gcaptcha4.gsensebot.com; style-src 'self' 'unsafe-inline' https://static.geetest.com https://static.geevisit.com; img-src data: blob: https://static.geetest.com https://static.geevisit.com https://monitor.geetest.com; connect-src https://gcaptcha4.geetest.com https://gcaptcha4.geevisit.com https://gcaptcha4.gsensebot.com https://static.geetest.com https://static.geevisit.com https://monitor.geetest.com; font-src 'self' data: https://static.geetest.com https://static.geevisit.com; worker-src blob:; frame-ancestors 'self'; base-uri 'none'; form-action 'none'; sandbox allow-scripts" always;
+            try_files $uri =404;
+        }
+
+        # Browsers treat the sandboxed document as cross-origin for fonts.
+        location ~ "^/assets/[a-f0-9]{32}/fonts/chinese-[a-z0-9-]+[.]woff2$" {
+            disable_symlinks on from=$document_root;
+            add_header Access-Control-Allow-Origin "*" always;
+            add_header Cache-Control $web_cache;
+            add_header X-Content-Type-Options nosniff always;
+            try_files $uri =404;
+        }
+
+        location / {
+            disable_symlinks on from=$document_root;
+            gzip on;
+            gzip_comp_level 5;
+            gzip_min_length 1024;
+            gzip_proxied any;
+            gzip_vary on;
+            gzip_types text/css text/javascript application/javascript application/json application/manifest+json image/svg+xml;
             add_header Cache-Control $web_cache;
             add_header X-Request-ID $edge_request_id always;
             add_header X-Content-Type-Options nosniff always;
@@ -88,6 +114,8 @@ def main():
             if not low <= value <= high:
                 raise ValueError(f"{key} must be in {low}–{high}")
             values[key] = str(value)
+        values["avatar_bytes"] = str(min(args.body_bytes, 128 * 1024))
+        values["proof_bytes"] = str(min(args.body_bytes, 24 * 1024))
         if args.http_connections * 2 + args.media_connections * 3 + 8 > args.edge_connections:
             raise ValueError("edge worker connections must cover control and media connections")
         uid = os.geteuid()

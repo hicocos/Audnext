@@ -1,4 +1,5 @@
 use super::*;
+use crate::pg::catalog::{ITEM_STATUS, PAGE_VIEW, RECENT_PAGE};
 
 const SHELF_LIMIT: i64 = 10;
 
@@ -73,7 +74,10 @@ pub(super) async fn get_home(
     let Query(query) = query.map_err(|_| Problem::Invalid)?;
     let library_id = optional_id(query.library_id.as_deref())?;
     let (mut conn, principal, _) = api.authenticate(&headers, false, false).await?;
-    let statement = format!("{HOME_QUERY_PREFIX} {ITEM_VIEW} {HOME_QUERY_SUFFIX}");
+    let statement = format!(
+        "{HOME_QUERY_PREFIX} {ITEM_STATUS} WHERE i.snapshot_only OR l.item_id IS NOT NULL),
+         cards_view AS NOT MATERIALIZED ({PAGE_VIEW}), {RECENT_PAGE} {HOME_QUERY_SUFFIX}"
+    );
     let home: HomeData = sqlx::query_as(&statement)
         .bind(principal.user_id)
         .bind(library_id)
@@ -112,7 +116,8 @@ pub(super) async fn get_home(
 }
 
 // Compute both shelves, counts and authorization from one PostgreSQL snapshot.
-// Keep the full-catalog projection narrow and hydrate shelf cards after LIMIT.
+// Share only exceptional version states between progress and series selection.
+// Full card details use the bounded page lookup after both shelf limits.
 const HOME_QUERY_PREFIX: &str = "
     WITH scope AS MATERIALIZED (
         SELECT library_id,coalesce(can_play,can_read) AS can_play
@@ -123,9 +128,17 @@ const HOME_QUERY_PREFIX: &str = "
         FROM scope g JOIN catalog_items i USING(library_id)
         LEFT JOIN scan_locations l ON l.item_id=i.item_id
         WHERE NOT i.hidden AND (i.snapshot_only OR l.item_id IS NOT NULL)
-    ), summary AS NOT MATERIALIZED (";
+    ), snapshot_problems AS MATERIALIZED (
+        SELECT version_id,state FROM media_version_snapshot_states WHERE state<>'installed'
+    ), summary AS NOT MATERIALIZED (
+        SELECT i.item_id,i.version_id AS media_version_id,status.availability
+        FROM catalog_items i
+        LEFT JOIN snapshot_problems problem ON problem.version_id=i.version_id
+        CROSS JOIN LATERAL (
+            SELECT CASE WHEN i.version_id IS NOT NULL THEN coalesce(problem.state,'installed') END AS state
+        ) snapshot ";
 
-const HOME_QUERY_SUFFIX: &str = ")
+const HOME_QUERY_SUFFIX: &str = "
     , completed AS MATERIALIZED (
         SELECT v.item_id,v.library_id,v.can_play
         FROM user_completion c JOIN visible v USING(item_id)
@@ -134,13 +147,10 @@ const HOME_QUERY_SUFFIX: &str = ")
         SELECT v.library_id,v.item_id
         FROM user_progress p JOIN visible v USING(item_id) JOIN summary s USING(item_id)
         LEFT JOIN completed c ON c.item_id=p.item_id
-        WHERE p.user_id=$1 AND p.position IS NOT NULL AND c.item_id IS NULL
+        WHERE p.user_id=$1 AND p.hidden_revision IS DISTINCT FROM p.revision AND p.position IS NOT NULL AND c.item_id IS NULL
           AND v.can_play AND s.availability='available'
-    ), recently_added AS MATERIALIZED (
-        SELECT m.item_id,min(m.created_at) AS first_media_version_at
-        FROM visible v JOIN media_versions m USING(item_id)
-        GROUP BY m.item_id
-        ORDER BY first_media_version_at DESC,m.item_id LIMIT $3
+    ), recently_added AS (
+        SELECT * FROM recent_page WHERE first_media_version_at IS NOT NULL
     ), series_in_progress AS (
         SELECT DISTINCT p.library_id,a.entity_id
         FROM in_progress p JOIN item_entities a USING(item_id)
@@ -175,7 +185,7 @@ const HOME_QUERY_SUFFIX: &str = ")
         WHERE e.kind='authors' GROUP BY chosen.item_id
     ), cards AS MATERIALIZED (
         SELECT s.item_id,jsonb_build_object('item',to_jsonb(s),'authors',coalesce(a.names,'[]')) AS card
-        FROM chosen JOIN summary s USING(item_id) LEFT JOIN authors a USING(item_id)
+        FROM chosen JOIN cards_view s USING(item_id) LEFT JOIN authors a USING(item_id)
     )
     SELECT (SELECT count(*) FROM visible) AS readable_items,
            (SELECT count(*) FROM completed) AS completed_items,

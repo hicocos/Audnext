@@ -1,0 +1,11 @@
+# SQLx checks migration bytes. Keep text identical on all platforms.
+* text=auto eol=lf
+*.sql text eol=lf
+*.sh text eol=lf
+*.woff2 binary
+*.png binary
+*.avif binary
+*.webp binary
+
+# Upstream diffs have pinned SHA-256 digests and significant context whitespace.
+deploy/release/ffmpeg-fixes/*.diff -text -whitespace

@@ -95,7 +95,7 @@
         "operationId": "postAbsLogin",
         "tags": ["连接与凭据"],
         "summary": "以普通读者账号登录",
-        "description": "每次登录登记一个 Audiobookshelf 设备，受账号服务期及设备数限制。仅当 x-return-tokens 的值为 true 时在 JSON 返回 refreshToken。默认通过 Set-Cookie 设置 refresh_token，user.refreshToken 为 null。两种模式都在 user.accessToken 返回访问令牌。Cookie 模式如果提供 Origin，必须与部署配置的站点 Origin 完全一致。",
+        "description": "每次登录登记一个 Audiobookshelf 设备，受账号服务期及设备数限制。仅当 x-return-tokens 的值为 true 时在 JSON 返回 refreshToken。默认通过 Set-Cookie 设置 refresh_token，user.refreshToken 为 null。两种模式都在 user.accessToken 返回访问令牌。Cookie 模式如果提供 Origin，必须与部署配置的站点 Origin 完全一致。 站点开启登录验证后，触发时需提供 geetest。未适配的客户端将无法完成此登录。",
         "security": [],
         "parameters": [
           {
@@ -433,7 +433,7 @@
         {
           "name": "filter",
           "in": "query",
-          "description": "默认 all。带值的格式为 <分组>.<标准 Base64（可省略填充）>，值为 UTF-8，最多 512 字符且不含 NUL，编码部分最多 1,500 字符。通过查询串传输时应将 + 等字符做百分号编码。支持 authors（作者 UUID）、series（系列 UUID 或 no-series）、narrators（名称）、tags（标签）、issues、tracks（none、single、multi）、ebooks（no-ebook）、missing（description、cover、tags、chapters、authors、narrators、series、asin、isbn、subtitle、publishedYear、publisher、language、genres）、progress（finished、not-finished、not-started、in-progress、audio-in-progress）、continue 和 finished-playable。未知分组返回空结果。",
+          "description": "默认 all。带值的格式为 <分组>.<标准 Base64（可省略填充）>，值为 UTF-8，最多 512 字符且不含 NUL，编码部分最多 1,500 字符。通过查询串传输时应将 + 等字符做百分号编码。支持 authors（作者 UUID）、series（系列 UUID 或 no-series）、narrators（名称）、tags（标签）、genres（分类）、languages（语言）、publishers（出版社）、publishedDecades（年代，如 1990）、issues、tracks（none、single、multi）、ebooks（no-ebook）、missing（description、cover、tags、chapters、authors、narrators、series、asin、isbn、subtitle、publishedYear、publisher、language、genres）、progress（finished、not-finished、not-started、in-progress、audio-in-progress）、continue 和 finished-playable。未知分组返回空结果。",
           "schema": {"type": "string"}
         },
         {
@@ -551,7 +551,7 @@
         "operationId": "getAbsLibrarySearch",
         "tags": ["书库与书目"],
         "summary": "搜索书库",
-        "description": "返回书目、作者、演播者、系列和标签的匹配结果。limit 分别限制各结果组。每个匹配的系列最多附带 6 本书。genres 为兼容字段，返回空数组。",
+        "description": "返回书目、作者、演播者、系列、标签和分类的匹配结果。limit 分别限制各结果组。每个匹配的系列最多附带 6 本书。",
         "security": [{"absAccessBearer": []}, {"absAccessQuery": []}],
         "responses": {
           "200": {
@@ -1947,6 +1947,7 @@
       }
     },
     "schemas": {
+      "GeetestProof": {"type": "object", "additionalProperties": false, "properties": {"lot_number": {"type": "string", "minLength": 1, "maxLength": 128}, "captcha_output": {"type": "string", "minLength": 1, "maxLength": 16384}, "pass_token": {"type": "string", "minLength": 1, "maxLength": 2048}, "gen_time": {"type": "string", "pattern": "^[0-9]{10}$"}}, "required": ["lot_number", "captcha_output", "pass_token", "gen_time"], "description": "极验 4.0 返回的一次性验证结果。gen_time 为秒级时间戳字符串。由本站服务端校验。", "writeOnly": true},
       "Id": {"type": "string", "format": "uuid", "pattern": "^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$"},
       "Seconds": {"type": "number", "minimum": 0, "description": "单位为秒，可带小数。"},
       "EpochMillis": {"type": "integer", "description": "Unix 时间戳，单位为毫秒。"},
@@ -1970,6 +1971,7 @@
         "type": "object",
         "required": ["username", "password"],
         "properties": {
+          "geetest": {"$ref": "#/components/schemas/GeetestProof"},
           "username": {"type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[^\\u0000]+$"},
           "password": {"type": "string", "minLength": 1, "maxLength": 1024, "pattern": "^[^\\u0000]+$", "writeOnly": true}
         },
@@ -2141,10 +2143,10 @@
           "series": {"type": "array", "items": {"$ref": "#/components/schemas/Name"}},
           "narrators": {"type": "array", "items": {"type": "string"}},
           "tags": {"type": "array", "items": {"type": "string"}},
-          "genres": {"type": "array", "items": {}, "maxItems": 0},
-          "languages": {"type": "array", "items": {}, "maxItems": 0},
-          "publishers": {"type": "array", "items": {}, "maxItems": 0},
-          "publishedDecades": {"type": "array", "items": {}, "maxItems": 0},
+          "genres": {"type": "array", "items": {"type": "string"}},
+          "languages": {"type": "array", "items": {"type": "string"}},
+          "publishers": {"type": "array", "items": {"type": "string"}},
+          "publishedDecades": {"type": "array", "items": {"type": "string"}},
           "bookCount": {"type": "integer", "minimum": 0},
           "authorCount": {"type": "integer", "minimum": 0},
           "seriesCount": {"type": "integer", "minimum": 0},
@@ -2191,9 +2193,16 @@
             }
           },
           "seriesName": {"type": "string"},
-          "genres": {"type": "array", "items": {}, "maxItems": 0},
-          "explicit": {"type": "boolean", "const": false},
-          "abridged": {"type": "boolean", "const": false}
+          "subtitle": {"type": "string", "maxLength": 512},
+          "publishedYear": {"type": "string", "maxLength": 32},
+          "publishedDate": {"type": "string", "maxLength": 64},
+          "publisher": {"type": "string", "maxLength": 256},
+          "language": {"type": "string", "maxLength": 64},
+          "asin": {"type": "string", "maxLength": 64},
+          "isbn": {"type": "string", "maxLength": 64},
+          "explicit": {"type": "boolean"},
+          "abridged": {"type": "boolean"},
+          "genres": {"type": "array", "maxItems": 64, "items": {"type": "string", "maxLength": 128}}
         }
       },
       "BookMedia": {
@@ -2509,7 +2518,7 @@
               "properties": {"name": {"type": "string"}, "numItems": {"type": "integer", "minimum": 0}}
             }
           },
-          "genres": {"type": "array", "items": {}, "maxItems": 0}
+          "genres": {"type": "array", "items": {"type": "object", "required": ["name", "numItems"], "properties": {"name": {"type": "string"}, "numItems": {"type": "integer", "minimum": 0}}}}
         }
       },
       "Shelf": {

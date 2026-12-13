@@ -1,0 +1,120 @@
+import { useEffect, useRef } from "react";
+import type { usePlayer } from "@/contexts/PlayerContext";
+import { chapterTargetAt } from "@/lib/position";
+
+type Player = ReturnType<typeof usePlayer>;
+
+export function chapterTarget(player: Player, direction: -1 | 1) {
+  return chapterTargetAt(player.chapters, player.position?.book_ms ?? 0, direction);
+}
+
+export function useMediaControls(player: Player) {
+  const latest = useRef(player);
+  latest.current = player;
+  const { book, durationMs, rate, isPlaying } = player;
+  const seconds = Math.floor((player.position?.book_ms || 0) / 1000);
+
+  useEffect(() => {
+    if (!book) return;
+    const skipChapter = (direction: 1 | -1) => {
+      const ms = chapterTarget(latest.current, direction);
+      if (ms !== undefined) latest.current.seekTo(ms);
+    };
+    const shortcuts = (event: KeyboardEvent) => {
+      if (
+        event.defaultPrevented ||
+        event.isComposing ||
+        event.altKey ||
+        event.ctrlKey ||
+        event.metaKey ||
+        event.shiftKey
+      )
+        return;
+      if (document.querySelector("dialog[open]:not(.player-dialog)")) return;
+      const el = event.target as Element;
+      if (el.closest?.('input,textarea,select,button,a,summary,[contenteditable="true"],[role="textbox"]'))
+        return;
+      if (event.code === "Space" && !event.repeat) latest.current.togglePlay();
+      else if (event.code === "ArrowLeft") latest.current.skip(-15_000);
+      else if (event.code === "ArrowRight") latest.current.skip(30_000);
+      else return;
+      event.preventDefault();
+    };
+    document.addEventListener("keydown", shortcuts);
+    const media = navigator.mediaSession;
+    if (!media) return () => document.removeEventListener("keydown", shortcuts);
+    try {
+      media.metadata = new MediaMetadata({
+        title: book.title,
+        artist: book.authorLine,
+        album: "Audnext",
+        artwork: book.coverUrl ? [{ src: book.coverUrl + "/360" }] : [],
+      });
+    } catch {
+      /* Some engines implement actions without metadata. */
+    }
+    const actions: [MediaSessionAction, MediaSessionActionHandler][] = [
+      [
+        "play",
+        () => {
+          if (!latest.current.isPlaying) latest.current.togglePlay();
+        },
+      ],
+      [
+        "pause",
+        () => {
+          if (latest.current.isPlaying) latest.current.togglePlay();
+        },
+      ],
+      ["stop", () => latest.current.stop()],
+      ["seekbackward", ({ seekOffset }) => latest.current.skip(-(seekOffset ?? 15) * 1000)],
+      ["seekforward", ({ seekOffset }) => latest.current.skip((seekOffset ?? 30) * 1000)],
+      [
+        "seekto",
+        ({ seekTime }) => {
+          if (seekTime != null) latest.current.seekTo(seekTime * 1000);
+        },
+      ],
+      ["previoustrack", () => skipChapter(-1)],
+      ["nexttrack", () => skipChapter(1)],
+    ];
+    for (const [action, handler] of actions) {
+      try {
+        media.setActionHandler(action, handler);
+      } catch {
+        /* Unsupported action. */
+      }
+    }
+    return () => {
+      document.removeEventListener("keydown", shortcuts);
+      for (const [action] of actions) {
+        try {
+          media.setActionHandler(action, null);
+        } catch {
+          /* Unsupported action. */
+        }
+      }
+      media.metadata = null;
+      media.playbackState = "none";
+      try {
+        media.setPositionState?.();
+      } catch {
+        /* Optional. */
+      }
+    };
+  }, [book]);
+
+  useEffect(() => {
+    if (!book || !navigator.mediaSession || !durationMs) return;
+    navigator.mediaSession.playbackState = isPlaying ? "playing" : "paused";
+    try {
+      navigator.mediaSession.setPositionState?.({
+        duration: durationMs / 1000,
+        position: Math.min(seconds, durationMs / 1000),
+        playbackRate: rate,
+      });
+    } catch {
+      /* Browser does not expose a seekable lock screen. */
+    }
+  }, [book, durationMs, isPlaying, rate, seconds]);
+}

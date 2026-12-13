@@ -6,11 +6,22 @@ use crate::{
 use axum::extract::Extension;
 use sqlx::PgConnection;
 
+mod removal;
+
 pub(super) fn routes() -> Router<Api> {
     Router::new()
         .route("/api/v1/me/feedback", get(list).post(create))
-        .route("/api/v1/me/feedback/{feedback_id}", get(detail))
+        .route(
+            "/api/v1/me/feedback/{feedback_id}",
+            get(detail).delete(removal::remove_own),
+        )
         .route("/api/v1/me/notifications", get(inbox))
+        .route(
+            "/api/v1/me/notifications/{notification_id}",
+            axum::routing::delete(removal::dismiss),
+        )
+        .route("/api/v1/me/notifications/cleanup", post(removal::cleanup))
+        .route("/api/v1/me/notifications/summary", get(inbox_summary))
         .route(
             "/api/v1/admin/feedback/{feedback_id}/deliveries",
             get(delivery_history),
@@ -19,10 +30,16 @@ pub(super) fn routes() -> Router<Api> {
             "/api/v1/me/notifications/{notification_id}/read",
             put(mark_read),
         )
+        .route(
+            "/api/v1/me/notifications/{notification_id}/read-through",
+            put(mark_read_through),
+        )
         .route("/api/v1/admin/feedback", get(admin_list))
         .route(
             "/api/v1/admin/feedback/{feedback_id}",
-            get(admin_detail).put(review),
+            get(admin_detail)
+                .put(review)
+                .delete(removal::remove_resolved),
         )
         .route(
             "/api/v1/admin/notification-deliveries/{notification_id}/retry",
@@ -52,16 +69,39 @@ async fn own(conn: &mut PgConnection, user: Uuid, feedback: Uuid) -> Result<Valu
     .ok_or(Problem::Missing)
 }
 
+#[derive(Deserialize)]
+struct FeedbackPage {
+    after: Option<Uuid>,
+    #[serde(default)]
+    recent: bool,
+}
+
 async fn list(
     State(api): State<Api>,
     headers: HeaderMap,
-    Query(page): Query<After>,
+    query: Result<Query<FeedbackPage>, QueryRejection>,
 ) -> Result<Json<Vec<Value>>, Problem> {
     let (mut conn, principal, _) = api.authenticate(&headers, false, false).await?;
-    Ok(Json(sqlx::query_scalar(&format!(
-        "SELECT {PUBLIC_FIELDS} {PUBLIC_JOIN}
-         WHERE f.user_id=$1 AND ($2::uuid IS NULL OR f.feedback_id>$2) ORDER BY f.feedback_id LIMIT 50"
-    )).bind(principal.user_id).bind(page.after).fetch_all(&mut *conn).await.map_err(pg::Error::from)?))
+    let Query(page) = query.map_err(|_| Problem::Invalid)?;
+    // Keep ID order for existing clients. Creation time is stable across
+    // replies, unlike updated_at, so no thread moves behind a paging cursor.
+    let order = if page.recent {
+        "($2::uuid IS NULL OR (f.created_at, f.feedback_id) <
+           (SELECT created_at, feedback_id FROM feedback WHERE user_id=$1 AND feedback_id=$2))
+         ORDER BY f.created_at DESC, f.feedback_id DESC"
+    } else {
+        "($2::uuid IS NULL OR f.feedback_id>$2) ORDER BY f.feedback_id"
+    };
+    Ok(Json(
+        sqlx::query_scalar(&format!(
+            "SELECT {PUBLIC_FIELDS} {PUBLIC_JOIN} WHERE f.user_id=$1 AND f.reader_hidden_revision IS DISTINCT FROM f.revision AND {order} LIMIT 50"
+        ))
+        .bind(principal.user_id)
+        .bind(page.after)
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(pg::Error::from)?,
+    ))
 }
 
 async fn detail(
@@ -151,7 +191,7 @@ async fn create(
     request: Request,
 ) -> Result<(StatusCode, Json<Value>), Problem> {
     let headers = request.headers().clone();
-    let (input, _) = typed_input::<Feedback>(request).await?;
+    let input = typed_input::<Feedback>(request).await?;
     if !length(input.message.trim(), 2000)
         || input.message.contains('\0')
         || (input.item_id.is_none()
@@ -206,6 +246,7 @@ struct InboxFilter {
     status: Option<InboxState>,
     category: Option<Category>,
     item_id: Option<Uuid>,
+    q: Option<String>,
 }
 
 pub(super) const UNRESOLVED: &[&str] = &["open", "working"];
@@ -230,14 +271,21 @@ impl InboxState {
     }
 }
 
-const ADMIN_FIELDS: &str = "to_jsonb(f) || jsonb_build_object(
+// Keep the title used for a keyword match identical to the one this
+// operator can see. A hidden or ungranted title must not be searchable.
+const ADMIN_VIEW: &str = "SELECT (to_jsonb(f)-'admin_hidden_revision'-'reader_hidden_revision') || jsonb_build_object(
     'library_id',CASE WHEN g.can_manage OR g.can_read OR coalesce(g.can_edit,false) OR coalesce(g.can_publish,false) THEN i.library_id END,
-    'title',CASE WHEN g.can_manage OR coalesce(g.can_edit,false) OR coalesce(g.can_publish,false)
-          OR (g.can_read AND NOT i.hidden) THEN i.title END,
+    'title',visible.title,
     'delivery', (SELECT jsonb_build_object('notification_id',n.notification_id,'state',d.state,
         'attempts',d.attempts,'error_code',d.error_code,'due_at',d.due_at)
         FROM feedback_notifications n JOIN notification_deliveries d USING(notification_id)
-        WHERE n.feedback_id=f.feedback_id ORDER BY n.feedback_revision DESC LIMIT 1))";
+        WHERE n.feedback_id=f.feedback_id ORDER BY n.feedback_revision DESC LIMIT 1))
+    FROM feedback f LEFT JOIN catalog_items i USING(item_id)
+    LEFT JOIN library_grants g ON g.user_id=$1 AND g.library_id=i.library_id
+    CROSS JOIN LATERAL (
+        SELECT CASE WHEN g.can_manage OR g.can_edit OR g.can_publish
+            OR (g.can_read AND NOT i.hidden) THEN i.title END AS title
+    ) visible";
 
 async fn admin_list(
     State(api): State<Api>,
@@ -246,23 +294,37 @@ async fn admin_list(
 ) -> Result<Json<Vec<Value>>, Problem> {
     let Query(filter) = query.map_err(|_| Problem::Invalid)?;
     let (mut conn, principal) = admin(&api, &headers, false).await?;
-    Ok(Json(
-        sqlx::query_scalar(&format!(
-            "SELECT {ADMIN_FIELDS} FROM feedback f LEFT JOIN catalog_items i USING(item_id)
-         LEFT JOIN library_grants g ON g.user_id=$5 AND g.library_id=i.library_id
-         WHERE ($1::uuid IS NULL OR f.feedback_id>$1) AND ($2::text[] IS NULL OR f.status=ANY($2))
-           AND ($3::text IS NULL OR f.category=$3) AND ($4::uuid IS NULL OR f.item_id=$4)
-         ORDER BY f.feedback_id LIMIT 50"
+    inbox_page(&mut conn, principal.user_id, filter)
+        .await
+        .map(Json)
+}
+
+async fn inbox_page(
+    conn: &mut PgConnection,
+    operator: Uuid,
+    filter: InboxFilter,
+) -> Result<Vec<Value>, Problem> {
+    let term = filter.q.as_deref().map(str::trim);
+    if term.is_some_and(|q| !length(q, 128)) {
+        return Err(Problem::Invalid);
+    }
+    sqlx::query_scalar(&format!(
+            "{ADMIN_VIEW}
+             WHERE f.admin_hidden_revision IS DISTINCT FROM f.revision AND ($2::uuid IS NULL OR f.feedback_id>$2) AND ($3::text[] IS NULL OR f.status=ANY($3))
+               AND ($4::text IS NULL OR f.category=$4) AND ($5::uuid IS NULL OR f.item_id=$5)
+               AND ($6::text IS NULL OR strpos(lower(f.message),lower($6))>0
+                    OR strpos(lower(visible.title),lower($6))>0)
+             ORDER BY f.feedback_id LIMIT 50"
         ))
+        .bind(operator)
         .bind(filter.after)
         .bind(filter.status.as_ref().map(InboxState::states))
         .bind(filter.category.as_ref().map(Category::name))
         .bind(filter.item_id)
-        .bind(principal.user_id)
-        .fetch_all(&mut *conn)
+        .bind(term)
+        .fetch_all(conn)
         .await
-        .map_err(pg::Error::from)?,
-    ))
+        .map_err(|error| pg::Error::from(error).into())
 }
 
 async fn admin_row(
@@ -270,9 +332,13 @@ async fn admin_row(
     feedback: Uuid,
     operator: Uuid,
 ) -> Result<Value, Problem> {
-    sqlx::query_scalar(&format!("SELECT {ADMIN_FIELDS} FROM feedback f LEFT JOIN catalog_items i USING(item_id)
-        LEFT JOIN library_grants g ON g.user_id=$2 AND g.library_id=i.library_id WHERE f.feedback_id=$1"))
-        .bind(feedback).bind(operator).fetch_optional(conn).await.map_err(pg::Error::from)?.ok_or(Problem::Missing)
+    sqlx::query_scalar(&format!("{ADMIN_VIEW} WHERE f.feedback_id=$2"))
+        .bind(operator)
+        .bind(feedback)
+        .fetch_optional(conn)
+        .await
+        .map_err(pg::Error::from)?
+        .ok_or(Problem::Missing)
 }
 
 async fn admin_detail(
@@ -305,14 +371,14 @@ async fn review(
     let feedback = id(path)?;
     let headers = request.headers().clone();
     let request_id = request.extensions().get::<RequestId>().map(|r| r.0);
-    let (review, _) = typed_input::<Review>(request).await?;
+    let review = typed_input::<Review>(request).await?;
     let reply = review.reply.as_deref().map(str::trim);
     if reply.is_some_and(|s| !length(s, 2000) || s.contains('\0')) {
         return Err(Problem::InvalidFields);
     }
     let (mut conn, principal) = admin(&api, &headers, true).await?;
     let mut tx = conn.begin().await.map_err(pg::Error::from)?;
-    api.lock_write(&mut tx, &headers, &principal).await?;
+    super::lock_admin_write(&api, &mut tx, &headers, &principal).await?;
     let (user, previous, old_status, old_job, old_reply): (Uuid, i64, String, Option<Uuid>, Option<String>) = sqlx::query_as(
         "SELECT user_id,revision,status,job_id,reply FROM feedback WHERE feedback_id=$1 FOR NO KEY UPDATE",
     )
@@ -430,23 +496,70 @@ async fn delivery_history(
     Ok(Json(page))
 }
 
+#[derive(Deserialize)]
+struct InboxPage {
+    after: Option<Uuid>,
+    #[serde(default)]
+    recent: bool,
+    #[serde(default)]
+    unread: bool,
+}
+
 async fn inbox(
     State(api): State<Api>,
     headers: HeaderMap,
-    Query(page): Query<After>,
+    query: Result<Query<InboxPage>, QueryRejection>,
 ) -> Result<Json<Vec<Value>>, Problem> {
     let (mut conn, principal, _) = api.authenticate(&headers, false, false).await?;
+    let Query(page) = query.map_err(|_| Problem::Invalid)?;
+    let order = if page.recent {
+        "($2::uuid IS NULL OR (created_at, notification_id) <
+           (SELECT created_at, notification_id FROM feedback_notifications
+            WHERE user_id=$1 AND notification_id=$2))
+         ORDER BY created_at DESC, notification_id DESC"
+    } else {
+        "($2::uuid IS NULL OR notification_id>$2) ORDER BY notification_id"
+    };
     Ok(Json(
-        sqlx::query_scalar(
-            "SELECT to_jsonb(n)-'user_id' FROM feedback_notifications n WHERE user_id=$1
-           AND ($2::uuid IS NULL OR notification_id>$2) ORDER BY notification_id LIMIT 50",
-        )
+        sqlx::query_scalar(&format!(
+            "SELECT to_jsonb(n)-'user_id'-'dismissed' FROM feedback_notifications n
+             WHERE user_id=$1 AND NOT dismissed AND (NOT $3 OR read_at IS NULL) AND {order} LIMIT 50",
+        ))
         .bind(principal.user_id)
         .bind(page.after)
+        .bind(page.unread)
         .fetch_all(&mut *conn)
         .await
         .map_err(pg::Error::from)?,
     ))
+}
+
+// The list cursor is an opaque UUID, not a time. Count the entire inbox in
+// the same snapshot as the bounded preview, without fetching feedback bodies.
+async fn inbox_summary(State(api): State<Api>, headers: HeaderMap) -> Result<Json<Value>, Problem> {
+    let (mut conn, principal, _) = api.authenticate(&headers, false, false).await?;
+    let summary = sqlx::query_scalar(
+        "WITH recent AS (
+            SELECT notification_id, feedback_id, feedback_revision, status, created_at, read_at,
+                   count(*) FILTER (WHERE read_at IS NULL) OVER () AS unread
+            FROM feedback_notifications
+            WHERE user_id = $1 AND NOT dismissed
+            ORDER BY (read_at IS NULL) DESC, created_at DESC, notification_id DESC
+            LIMIT 5
+         )
+         SELECT jsonb_build_object(
+            'unread', coalesce(max(n.unread), 0),
+            'items', coalesce(jsonb_agg(
+                (to_jsonb(n) - 'unread') || jsonb_build_object('category', f.category)
+                ORDER BY (n.read_at IS NULL) DESC, n.created_at DESC, n.notification_id DESC
+            ), '[]'::jsonb)
+         ) FROM recent n JOIN feedback f ON f.feedback_id = n.feedback_id AND f.user_id = $1",
+    )
+    .bind(principal.user_id)
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(pg::Error::from)?;
+    Ok(Json(summary))
 }
 
 async fn mark_read(
@@ -459,13 +572,47 @@ async fn mark_read(
     let mut tx = conn.begin().await.map_err(pg::Error::from)?;
     api.lock_write(&mut tx, &headers, &principal).await?;
     let updated = sqlx::query(
-        "UPDATE feedback_notifications SET read_at=coalesce(read_at,clock_timestamp()) WHERE user_id=$1 AND notification_id=$2",
+        "UPDATE feedback_notifications SET read_at=coalesce(read_at,clock_timestamp()) WHERE user_id=$1 AND notification_id=$2 AND NOT dismissed",
     ).bind(principal.user_id).bind(notice).execute(&mut *tx).await.map_err(pg::Error::from)?;
     if updated.rows_affected() == 0 {
         return Err(Problem::Missing);
     }
     tx.commit().await.map_err(pg::Error::from)?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+// Use the latest unread row from the displayed summary as a high-water mark.
+// Notifications arriving after that row stay unread, including on retries.
+async fn mark_read_through(
+    State(api): State<Api>,
+    headers: HeaderMap,
+    path: Result<Path<String>, PathRejection>,
+) -> Result<Json<Value>, Problem> {
+    let notice = id(path)?;
+    let (mut conn, principal, _) = api.authenticate(&headers, true, false).await?;
+    let mut tx = conn.begin().await.map_err(pg::Error::from)?;
+    api.lock_write(&mut tx, &headers, &principal).await?;
+    let updated: i64 = sqlx::query_scalar(
+        "WITH boundary AS (
+            SELECT created_at, notification_id FROM feedback_notifications
+            WHERE user_id=$1 AND notification_id=$2 AND NOT dismissed
+         ), changed AS (
+            UPDATE feedback_notifications n SET read_at=statement_timestamp()
+            FROM boundary b
+            WHERE n.user_id=$1 AND n.read_at IS NULL AND NOT n.dismissed
+              AND (n.created_at, n.notification_id) <= (b.created_at, b.notification_id)
+            RETURNING 1
+         )
+         SELECT (SELECT count(*) FROM changed) FROM boundary",
+    )
+    .bind(principal.user_id)
+    .bind(notice)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(pg::Error::from)?
+    .ok_or(Problem::Missing)?;
+    tx.commit().await.map_err(pg::Error::from)?;
+    Ok(Json(json!({"updated": updated})))
 }
 
 async fn retry(
@@ -480,7 +627,7 @@ async fn retry(
         return Err(Problem::Conflict);
     }
     let mut tx = conn.begin().await.map_err(pg::Error::from)?;
-    api.lock_write(&mut tx, &headers, &principal).await?;
+    super::lock_admin_write(&api, &mut tx, &headers, &principal).await?;
     notifications::retry(&mut tx, notice).await?;
     store::audit(
         &mut tx,
@@ -492,4 +639,75 @@ async fn retry(
     .await?;
     tx.commit().await.map_err(pg::Error::from)?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sqlx::Connection;
+
+    #[tokio::test]
+    #[ignore = "requires AUDNEXT_TEST_DATABASE_URL_FILE for a disposable PostgreSQL database"]
+    async fn feedback_search_matches_only_visible_titles_and_literal_text() {
+        let path = std::env::var("AUDNEXT_TEST_DATABASE_URL_FILE").unwrap();
+        let url = std::fs::read_to_string(path).unwrap();
+        let mut db = PgConnection::connect(url.trim()).await.unwrap();
+        let mut tx = db.begin().await.unwrap();
+        sqlx::raw_sql(
+            "CREATE TEMP TABLE feedback(feedback_id uuid DEFAULT gen_random_uuid(), item_id uuid, message text, status text, category text, revision bigint DEFAULT 1, admin_hidden_revision bigint, reader_hidden_revision bigint);
+             CREATE TEMP TABLE catalog_items(item_id uuid DEFAULT gen_random_uuid(), library_id int, title text, hidden bool);
+             CREATE TEMP TABLE library_grants(library_id int, user_id uuid, can_read bool, can_edit bool, can_publish bool, can_manage bool);
+             CREATE TEMP TABLE feedback_notifications(notification_id uuid, feedback_id uuid, feedback_revision int);
+             CREATE TEMP TABLE notification_deliveries(notification_id uuid, state text, attempts int, error_code text, due_at timestamptz);
+             INSERT INTO catalog_items(library_id, title, hidden)
+                VALUES (1,'Open',false), (1,'Hidden',true), (2,'Outside',false);
+             INSERT INTO feedback(item_id,message,status,category)
+                SELECT item_id,'进度 80%_未保存','open','playback' FROM catalog_items;",
+        )
+        .execute(&mut *tx).await.unwrap();
+        let operator = Uuid::new_v4();
+        sqlx::query("INSERT INTO library_grants VALUES(1,$1,true,false,false,false)")
+            .bind(operator)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let filter = |term: &str| InboxFilter {
+            status: Some(InboxState::Unresolved),
+            category: Some(Category::Playback),
+            item_id: None,
+            after: None,
+            q: Some(term.to_owned()),
+        };
+        for (term, expected) in [
+            (" oPeN ", 1),
+            ("Hidden", 0),
+            ("Outside", 0),
+            ("80%_", 3),
+            ("80%%", 0),
+        ] {
+            let result = inbox_page(&mut tx, operator, filter(term)).await.unwrap();
+            assert_eq!(result.len(), expected, "search for {term}");
+            for row in result {
+                assert!(row["title"].is_null() || row["title"] == "Open");
+            }
+        }
+        sqlx::query("UPDATE library_grants SET can_manage=true")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        assert_eq!(
+            inbox_page(&mut tx, operator, filter("Hidden"))
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(inbox_page(&mut tx, operator, filter(" ")).await.is_err());
+        assert!(
+            inbox_page(&mut tx, operator, filter(&"长".repeat(129)))
+                .await
+                .is_err()
+        );
+        tx.rollback().await.unwrap();
+    }
 }

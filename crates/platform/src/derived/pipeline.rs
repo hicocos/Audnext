@@ -44,7 +44,7 @@ impl Failure {
 impl From<Error> for Failure {
     fn from(error: Error) -> Self {
         Self(match error {
-            Error::Conflict => "DERIVED_STOPPED",
+            Error::Conflict | Error::MediaStore => "DERIVED_STOPPED",
             Error::Scan(code) => code,
             _ => "DERIVED_DATABASE",
         })
@@ -147,29 +147,13 @@ impl<'a> Attempt<'a> {
     }
 
     pub(super) async fn generate(&self, spec: Spec) -> Result<Publication> {
-        if self.settings.toolchain.as_deref() != Some(&spec.toolchain) || spec.policy != 1 {
+        if self.settings.toolchain.as_deref() != Some(&spec.toolchain) || !spec.supported() {
             return Err(Failure("DERIVED_TOOLCHAIN_CHANGED"));
         }
         let mut conn = self.runtime.pg().acquire_for_scan().await?;
         let timeline = crate::pg::playback::timeline(&mut conn, spec.item, spec.version).await?;
         drop(conn);
-        if !timeline.complete()
-            || timeline.has_unavailable_snapshot()
-            || timeline.tracks.len() != spec.tracks.len()
-            || !timeline
-                .tracks
-                .iter()
-                .zip(&spec.tracks)
-                .all(|(track, input)| {
-                    track.track_id == input.track
-                        && track.stream_index == input.stream
-                        && track.sha256 == input.digest
-                        && track.size_bytes == input.size
-                        && track.offset_ms == input.offset
-                        && track.duration_ms == input.duration
-                        && track.label == input.label
-                })
-        {
+        if !timeline.complete() || timeline.has_unavailable_snapshot() || !spec.matches(&timeline) {
             return Err(Failure("DERIVED_SOURCE_CHANGED"));
         }
         let (duration, count, source_bytes) = match spec.output {
@@ -188,6 +172,12 @@ impl<'a> Attempt<'a> {
                     .iter()
                     .find(|input| input.track == track)
                     .ok_or(Failure("DERIVED_SOURCE_CHANGED"))?;
+                if !(1..=10).contains(&window.segment_seconds)
+                    || window.window_ms <= 0
+                    || !(0..input.duration).contains(&window.origin)
+                {
+                    return Err(Failure("DERIVED_INVALID_OUTPUT"));
+                }
                 let duration = window.duration(input);
                 let segments = duration / (i64::from(window.segment_seconds) * 1000) + 2;
                 if !(1..=4096).contains(&segments) {
@@ -297,12 +287,12 @@ impl<'a> Attempt<'a> {
             ]);
             self.tool(&file, &args, budget).await?;
             let probe_file = open(&output).await?;
-            let result = media::probe(
+            let result = media::probe_derived(
                 self.runtime.pg(),
                 &probe_file,
                 &probe_settings,
                 self.job,
-                &mut 0,
+                input.duration,
                 &mut self.cancel.clone(),
                 &self.lease,
             )
@@ -462,6 +452,7 @@ impl<'a> Attempt<'a> {
         let mut lease = self.lease.clone();
         let mut cancel = self.cancel.clone();
         let run = async {
+            self.job.check_volume(&self.settings.media).await?;
             if socket.read_u8().await? != b'L'
                 || !execution::check(self.runtime.pg(), self.job).await?
             {
@@ -545,6 +536,7 @@ impl<'a> Attempt<'a> {
     }
 
     pub(super) async fn publish(&self, conn: &mut PgConnection, data: &Publication) -> Result<()> {
+        self.job.check_volume(&self.settings.media).await?;
         execution::guard(conn, self.job).await?;
         let Some((version, signature)) = &data.version else {
             return Ok(());
@@ -589,6 +581,7 @@ impl<'a> Attempt<'a> {
                 .bind(file.origin).bind(&file.digest).bind(file.bytes).execute(&mut *conn).await.map_err(Error::from)?;
         }
         sync_dir(self.settings.objects()).await?;
+        self.job.check_volume(&self.settings.media).await?;
         if let Some(snapshot) = data.snapshot {
             sqlx::query(
                 "UPDATE derived_files SET superseded_at=clock_timestamp()
@@ -699,7 +692,7 @@ fn base_args() -> Vec<String> {
         "-protocol_whitelist",
         "file",
         "-format_whitelist",
-        "mp3,mov,aac,flac,wav,ogg,matroska,asf",
+        media::INPUT_FORMATS,
         "-i",
         "/proc/self/fd/3",
     ]

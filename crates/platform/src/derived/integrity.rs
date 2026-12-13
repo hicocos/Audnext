@@ -1,10 +1,10 @@
 //! Bounded on-read verification of published, immutable derived files.
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     fs::{self, OpenOptions},
     io::{self, Read},
     os::unix::fs::OpenOptionsExt,
-    path::{Path, PathBuf},
+    path::Path,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -16,7 +16,9 @@ use uuid::Uuid;
 use crate::scan::files::Stamp;
 
 const MAX_ACTIVE: usize = 2;
-const MEMO_SLOTS: usize = 4096;
+// A single archive can span 10,000 files. Allocate on demand, leaving room
+// for active streams without invalidating the front of a long manifest.
+const MEMO_SLOTS: usize = 16_384;
 const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 const BUFFER_BYTES: usize = 128 * 1024;
 const WAIT: Duration = Duration::from_millis(750);
@@ -48,23 +50,112 @@ struct Flight {
     result: watch::Receiver<Option<Check>>,
 }
 
+#[derive(Default)]
 struct State {
-    memo: Box<[Option<Memo>]>,
+    memo: HashMap<Uuid, Memo>,
+    checked: BTreeSet<(Instant, Uuid)>,
     active: HashMap<Uuid, Flight>,
 }
 
-pub(crate) struct Verifier(Arc<Mutex<State>>);
+impl State {
+    fn cached(&self, key: &Key) -> Option<Check> {
+        self.memo
+            .get(&key.file)
+            .filter(|entry| entry.key == *key && entry.checked.elapsed() < RECHECK)
+            .map(|entry| entry.result)
+    }
 
-impl Default for Verifier {
-    fn default() -> Self {
-        Self(Arc::new(Mutex::new(State {
-            memo: (0..MEMO_SLOTS).map(|_| None).collect(),
-            active: HashMap::new(),
-        })))
+    fn remember(&mut self, key: Key, result: Check) {
+        if result == Check::Pending {
+            return;
+        }
+        let file = key.file;
+        let checked = Instant::now();
+        if let Some(old) = self.memo.insert(
+            file,
+            Memo {
+                key,
+                result,
+                checked,
+            },
+        ) {
+            self.checked.remove(&(old.checked, file));
+        }
+        self.checked.insert((checked, file));
+        // A hit never extends the verification interval.
+        if self.memo.len() > MEMO_SLOTS
+            && let Some((_, oldest)) = self.checked.pop_first()
+        {
+            self.memo.remove(&oldest);
+        }
     }
 }
 
+#[derive(Clone, Default)]
+pub(crate) struct Verifier(Arc<Mutex<State>>);
+
+enum Lookup {
+    Known(Check),
+    Joined(watch::Receiver<Option<Check>>),
+    New(Reservation),
+}
+
+struct Reservation {
+    notify: watch::Sender<Option<Check>>,
+    active: usize,
+}
+
 impl Verifier {
+    /// Batch metadata reads and cold hashes on one blocking thread. Share the
+    /// same reservations as playback. On contention, a slow page or any fault,
+    /// the caller uses the per-file path to wait or report the affected file.
+    pub(crate) async fn verified_page<'a>(
+        &self,
+        media: &Path,
+        files: impl Iterator<Item = (Uuid, i64, &'a [u8])>,
+    ) -> bool {
+        let page: Option<Vec<_>> = files
+            .map(|(file, size, digest)| {
+                Some((
+                    file,
+                    u64::try_from(size).ok()?,
+                    <[u8; 32]>::try_from(digest).ok()?,
+                ))
+            })
+            .collect();
+        let Some(page) = page else {
+            return false;
+        };
+        let media = media.to_owned();
+        let verifier = self.clone();
+        let started = Instant::now();
+        let task = tokio::task::spawn_blocking(move || {
+            page.into_iter().all(|(file, size, digest)| {
+                if started.elapsed() >= WAIT || !(1..=MAX_FILE_BYTES).contains(&size) {
+                    return false;
+                }
+                let path = super::object_path(&media, file);
+                let Ok(meta) = fs::symlink_metadata(&path) else {
+                    return false;
+                };
+                if !meta.is_file() || meta.len() != size {
+                    return false;
+                }
+                let key = Key {
+                    file,
+                    stamp: Stamp::from(meta),
+                    digest,
+                };
+                match verifier.lookup(&key) {
+                    Lookup::Known(Check::Valid) => true,
+                    Lookup::New(job) => verifier.finish(&path, key, job) == Check::Valid,
+                    _ => false,
+                }
+            })
+        });
+        matches!(tokio::time::timeout(WAIT, task).await, Ok(Ok(true)))
+    }
+
     pub(crate) async fn check(&self, path: &Path, file: Uuid, size: i64, digest: &[u8]) -> Check {
         let (Ok(size), Ok(digest)) = (u64::try_from(size), <[u8; 32]>::try_from(digest)) else {
             return Check::Unavailable;
@@ -83,9 +174,17 @@ impl Verifier {
             stamp,
             digest,
         };
-        let mut finished = match self.start_or_join(path, key.clone(), size) {
-            Ok(finished) => finished,
-            Err(result) => return result,
+        let mut finished = match self.lookup(&key) {
+            Lookup::Known(result) => return result,
+            Lookup::Joined(finished) => finished,
+            Lookup::New(job) => {
+                let finished = job.notify.subscribe();
+                let (verifier, path, key) = (self.clone(), path.to_owned(), key.clone());
+                // Keep the reservation until the actual read finishes, even
+                // if the HTTP request is cancelled while waiting for it.
+                tokio::task::spawn_blocking(move || verifier.finish(&path, key, job));
+                finished
+            }
         };
         let result = tokio::time::timeout(WAIT, finished.wait_for(Option::is_some))
             .await
@@ -106,69 +205,55 @@ impl Verifier {
         }
     }
 
-    fn start_or_join(
-        &self,
-        path: &Path,
-        key: Key,
-        size: u64,
-    ) -> Result<watch::Receiver<Option<Check>>, Check> {
+    fn lookup(&self, key: &Key) -> Lookup {
         let mut state = self.0.lock().unwrap();
-        if let Some(entry) = &state.memo[slot(key.file)]
-            && entry.key == key
-            && entry.checked.elapsed() < RECHECK
-        {
-            return Err(entry.result);
+        if let Some(checked) = state.cached(key) {
+            return Lookup::Known(checked);
         }
         if let Some(active) = state.active.get(&key.file) {
-            return (active.key == key)
-                .then(|| active.result.clone())
-                .ok_or(Check::Pending);
+            return if active.key == *key {
+                Lookup::Joined(active.result.clone())
+            } else {
+                Lookup::Known(Check::Pending)
+            };
         }
         if state.active.len() == MAX_ACTIVE {
-            return Err(Check::Pending);
+            return Lookup::Known(Check::Pending);
         }
         let (notify, result) = watch::channel(None);
-        let file = key.file;
         state.active.insert(
-            file,
+            key.file,
             Flight {
                 key: key.clone(),
-                result: result.clone(),
+                result,
             },
         );
-        let active = state.active.len();
-        let state = self.0.clone();
-        let path = path.to_owned();
-        // Keep the reservation until the actual read finishes, even if its HTTP
-        // request times out. A later request joins the read or uses its result.
-        tokio::task::spawn_blocking(move || {
-            let checked = verify(path, &key, size).unwrap_or(Check::Pending);
-            let mut state = state.lock().unwrap();
-            state.active.remove(&file);
-            if checked != Check::Pending {
-                state.memo[slot(file)] = Some(Memo {
-                    key,
-                    result: checked,
-                    checked: Instant::now(),
-                });
-            }
-            tracing::info!(event="derived_integrity_checked", file_id=%file, active_at_start=active,
-                bytes=size, outcome=?checked);
-            notify.send_replace(Some(checked));
-        });
-        Ok(result)
+        Lookup::New(Reservation {
+            notify,
+            active: state.active.len(),
+        })
+    }
+
+    fn finish(&self, path: &Path, key: Key, job: Reservation) -> Check {
+        let file = key.file;
+        let size = key.stamp.size();
+        let checked = verify(path, &key, size).unwrap_or(Check::Pending);
+        let mut state = self.0.lock().unwrap();
+        state.active.remove(&file);
+        state.remember(key, checked);
+        drop(state);
+        tracing::info!(event="derived_integrity_checked", file_id=%file, active_at_start=job.active,
+            bytes=size, outcome=?checked);
+        job.notify.send_replace(Some(checked));
+        checked
     }
 }
 
-fn slot(file: Uuid) -> usize {
-    (file.as_u128() % MEMO_SLOTS as u128) as usize
-}
-
-fn verify(path: PathBuf, key: &Key, size: u64) -> io::Result<Check> {
+fn verify(path: &Path, key: &Key, size: u64) -> io::Result<Check> {
     let mut file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(&path)?;
+        .open(path)?;
     let meta = file.metadata()?;
     if !meta.is_file() || Stamp::from(meta) != key.stamp {
         return Ok(Check::Pending);
@@ -176,7 +261,7 @@ fn verify(path: PathBuf, key: &Key, size: u64) -> io::Result<Check> {
     let started = Instant::now();
     let mut digest = Sha256::new();
     let mut remaining = size;
-    let mut buffer = vec![0; BUFFER_BYTES];
+    let mut buffer = vec![0; size.min(BUFFER_BYTES as u64) as usize];
     while remaining != 0 {
         if started.elapsed() >= HASH_DEADLINE {
             return Ok(Check::Pending);
@@ -208,6 +293,78 @@ fn verify(path: PathBuf, key: &Key, size: u64) -> io::Result<Check> {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn archive_and_stream_use_the_same_reservation_and_recheck_replacements() {
+        let verifier = Verifier::default();
+        let id = Uuid::new_v4();
+        let media = std::env::temp_dir().join(format!("ab-archive-{id}"));
+        let path = crate::derived::object_path(&media, id);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, b"good").unwrap();
+        let digest: [u8; 32] = Sha256::digest(b"good").into();
+        let stamp = Stamp::from(fs::metadata(&path).unwrap());
+        let key = Key {
+            file: id,
+            stamp,
+            digest,
+        };
+        let page = || verifier.verified_page(&media, [(id, 4, digest.as_slice())].into_iter());
+        let Lookup::New(job) = verifier.lookup(&key) else {
+            panic!("first caller must own the check")
+        };
+        assert!(!page().await);
+        let Lookup::Joined(mut joined) = verifier.lookup(&key) else {
+            panic!("a second reader must reuse the same check")
+        };
+        assert_eq!(verifier.finish(&path, key, job), Check::Valid);
+        joined.changed().await.unwrap();
+        assert_eq!(*joined.borrow(), Some(Check::Valid));
+        assert!(page().await);
+        let replacement = media.join("new");
+        fs::write(&replacement, b"same").unwrap();
+        fs::rename(&replacement, &path).unwrap();
+        assert!(!page().await);
+        assert_eq!(
+            verifier.check(&path, id, 4, &digest).await,
+            Check::Unavailable
+        );
+        fs::write(&replacement, b"good").unwrap();
+        fs::rename(&replacement, &path).unwrap();
+        assert!(page().await);
+        assert!(verifier.0.lock().unwrap().active.is_empty());
+        fs::remove_dir_all(&media).unwrap();
+    }
+
+    #[test]
+    fn long_archives_share_low_id_bits_without_discarding_live_results() {
+        let mut state = State::default();
+        let stamp = Stamp::from(fs::metadata(std::env::current_exe().unwrap()).unwrap());
+        let key = |n: usize| Key {
+            file: Uuid::from_u128((n as u128) << 16),
+            stamp: stamp.clone(),
+            digest: [0; 32],
+        };
+        for n in 0..MEMO_SLOTS {
+            state.remember(key(n), Check::Valid);
+        }
+        assert!((0..MEMO_SLOTS).all(|n| state.cached(&key(n)) == Some(Check::Valid)));
+        state.remember(key(0), Check::Unavailable);
+        state.remember(key(MEMO_SLOTS), Check::Valid);
+        assert_eq!(state.cached(&key(0)), Some(Check::Unavailable));
+        assert_eq!(state.cached(&key(1)), None);
+        assert_eq!(state.memo.len(), MEMO_SLOTS);
+        assert_eq!(state.checked.len(), MEMO_SLOTS);
+        let different = Key {
+            digest: [1; 32],
+            ..key(2)
+        };
+        state.remember(different.clone(), Check::Pending);
+        assert_eq!(state.cached(&different), None);
+        let entry = state.memo.get_mut(&key(2).file).unwrap();
+        entry.checked -= RECHECK;
+        assert_eq!(state.cached(&key(2)), None);
+    }
+
     #[test]
     fn a_full_verifier_joins_existing_checks_and_refuses_new_work() {
         let verifier = Verifier::default();
@@ -229,11 +386,11 @@ mod tests {
                 },
             );
         }
-        assert!(verifier.start_or_join(&path, active[0].clone(), 1).is_ok());
-        assert_eq!(
-            verifier.start_or_join(&path, refused, 1).err(),
-            Some(Check::Pending)
-        );
+        assert!(matches!(verifier.lookup(&active[0]), Lookup::Joined(_)));
+        assert!(matches!(
+            verifier.lookup(&refused),
+            Lookup::Known(Check::Pending)
+        ));
         assert_eq!(verifier.0.lock().unwrap().active.len(), MAX_ACTIVE);
     }
 }

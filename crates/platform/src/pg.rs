@@ -2,7 +2,6 @@ pub mod accounts;
 pub mod catalog;
 pub mod identity;
 pub mod jobs;
-pub(crate) mod mfa;
 pub(crate) mod notifications;
 pub(crate) mod operations;
 pub mod playback;
@@ -39,8 +38,7 @@ pub enum Error {
     MediaStore,
     Credentials,
     MembershipExpired,
-    SecondFactor,
-    MfaKey,
+    EmailRestricted,
     Quota(&'static str, i64, u32),
     Maintenance,
     Conflict,
@@ -77,10 +75,9 @@ impl Error {
             Self::Privileges => "database_privileges",
             Self::Quota(reason, _, _) => reason,
             Self::Maintenance => "maintenance",
-            Self::MfaKey => "mfa_key",
             Self::Credentials
             | Self::MembershipExpired
-            | Self::SecondFactor
+            | Self::EmailRestricted
             | Self::Conflict
             | Self::Forbidden
             | Self::Reused
@@ -112,6 +109,10 @@ impl Pg {
         metrics: Metrics,
     ) -> Result<Self> {
         let options = connection_options(role, name)?.options([
+            // These are short, deadline-bound OLTP statements. Compiling a
+            // catalog query with many optional filters can otherwise consume
+            // the entire statement budget before PostgreSQL returns a row.
+            ("jit", "off".to_owned()),
             (
                 "statement_timeout",
                 format!("{}ms", config.statement.as_millis()),

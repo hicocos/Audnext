@@ -224,8 +224,8 @@ pub(crate) async fn run(runtime: Runtime, mut stop: watch::Receiver<bool>) -> an
             _ = stop.changed() => return Ok(()),
             _ = ticks.tick() => {}
         }
-        if runtime.is_draining() {
-            return Ok(());
+        if !runtime.worker_database_ready() {
+            continue;
         }
         if let Err(error) = tick(&runtime, relay).await {
             tracing::debug!(event = "notification_tick_failed", cause = error.category());

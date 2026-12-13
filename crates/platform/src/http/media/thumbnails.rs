@@ -1,12 +1,11 @@
 use std::{
     collections::VecDeque,
-    fs::OpenOptions,
-    io::{Cursor, Read},
-    os::unix::fs::OpenOptionsExt,
+    io::Cursor,
     path::{Path as FilePath, PathBuf},
     sync::Mutex,
 };
 
+use crate::metrics::Metrics;
 use axum::{
     body::Bytes,
     extract::{Path, State, rejection::PathRejection},
@@ -15,7 +14,7 @@ use axum::{
 };
 use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits, imageops::FilterType};
 use sha2::{Digest, Sha256};
-use tokio::sync::Semaphore;
+use tokio::sync::{Mutex as AsyncMutex, Semaphore};
 
 use super::{Api, CoverSource, Problem, cover, etag, media_dir, objects, uuid};
 
@@ -39,6 +38,9 @@ struct Thumbnail {
 
 static CACHE: Mutex<VecDeque<(Key, Thumbnail)>> = Mutex::new(VecDeque::new());
 static RENDERING: Semaphore = Semaphore::const_new(2);
+// A bounded set of locks coalesces identical misses before they compete for
+// the two decoder slots. Collisions only serialize work, never share bytes.
+static RENDER_LOCKS: [AsyncMutex<()>; 256] = [const { AsyncMutex::const_new(()) }; 256];
 
 pub(in crate::http) async fn serve(
     State(api): State<Api>,
@@ -69,20 +71,13 @@ pub(in crate::http) async fn serve(
         width,
         png: source.extension == "png",
     };
-    let thumbnail = get_or_render(key, path, source.size as u64).await?;
+    let thumbnail = get_or_render(api.runtime.metrics(), key, path, source.size as usize).await?;
     let tag = etag(id, &thumbnail.hash);
     let cache = [
         (header::ETAG, tag.as_str()),
         (header::CACHE_CONTROL, "private, no-cache"),
     ];
-    if headers.get_all(header::IF_NONE_MATCH).iter().any(|header| {
-        header.to_str().is_ok_and(|value| {
-            value
-                .split(',')
-                .map(str::trim)
-                .any(|value| value == "*" || value.strip_prefix("W/").unwrap_or(value) == tag)
-        })
-    }) {
+    if super::not_modified(&headers, &tag) {
         return Ok((StatusCode::NOT_MODIFIED, cache).into_response());
     }
     Ok((
@@ -107,8 +102,20 @@ fn cached(key: &Key) -> Option<Thumbnail> {
     Some(thumbnail)
 }
 
-async fn get_or_render(key: Key, path: PathBuf, size: u64) -> Result<Thumbnail, Problem> {
+async fn get_or_render(
+    metrics: &Metrics,
+    key: Key,
+    path: PathBuf,
+    size: usize,
+) -> Result<Thumbnail, Problem> {
     if let Some(thumbnail) = cached(&key) {
+        metrics.thumbnail("hit");
+        return Ok(thumbnail);
+    }
+    let slot = usize::from(key.hash[0]) ^ (key.width / 120) as usize;
+    let guard = RENDER_LOCKS[slot].lock().await;
+    if let Some(thumbnail) = cached(&key) {
+        metrics.thumbnail("coalesced");
         return Ok(thumbnail);
     }
 
@@ -116,22 +123,16 @@ async fn get_or_render(key: Key, path: PathBuf, size: u64) -> Result<Thumbnail, 
         .acquire()
         .await
         .map_err(|_| Problem::Unavailable("cover_render"))?;
+    metrics.thumbnail("miss");
     tokio::task::spawn_blocking(move || {
-        // Retain the slot even if the request times out while the image codec runs.
-        let _permit = permit;
-        if let Some(thumbnail) = cached(&key) {
-            return Ok(thumbnail);
-        }
+        // Cancellation must not release either lock while the codec is running.
+        let _permits = (guard, permit);
         let body = render(&path, size, &key).map_err(|_| Problem::Gone)?;
         let thumbnail = Thumbnail {
             hash: Sha256::digest(&body).into(),
             body: body.into(),
         };
         let mut entries = CACHE.lock().unwrap();
-        // A concurrent render of the same cover may have populated the cache.
-        if let Some((_, existing)) = entries.iter().find(|(existing, _)| existing == &key) {
-            return Ok(existing.clone());
-        }
         let mut used: usize = entries.iter().map(|(_, item)| item.body.len()).sum();
         while entries.len() >= MAX_CACHE_ENTRIES || used + thumbnail.body.len() > MAX_CACHE_BYTES {
             let Some((_, evicted)) = entries.pop_front() else {
@@ -146,16 +147,9 @@ async fn get_or_render(key: Key, path: PathBuf, size: u64) -> Result<Thumbnail, 
     .map_err(|_| Problem::Unavailable("cover_render"))?
 }
 
-fn render(path: &FilePath, size: u64, key: &Key) -> anyhow::Result<Vec<u8>> {
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)?;
-    let entry = file.metadata()?;
-    anyhow::ensure!(entry.is_file() && entry.len() == size);
-    let mut input = Vec::with_capacity(size as usize);
-    file.take(size + 1).read_to_end(&mut input)?;
-    anyhow::ensure!(input.len() as u64 == size && Sha256::digest(&input).as_slice() == key.hash);
+fn render(path: &FilePath, size: usize, key: &Key) -> anyhow::Result<Vec<u8>> {
+    let input = crate::local_file::read(path, size)?;
+    anyhow::ensure!(input.len() == size && Sha256::digest(&input).as_slice() == key.hash);
 
     let format = if key.png {
         ImageFormat::Png
@@ -183,4 +177,40 @@ fn render(path: &FilePath, size: u64, key: &Key) -> anyhow::Result<Vec<u8>> {
     let mut output = Cursor::new(Vec::new());
     resized.write_to(&mut output, format)?;
     Ok(output.into_inner())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn concurrent_identical_misses_only_render_once() {
+        let path = std::env::temp_dir().join(format!("ab-thumb-{}", uuid::Uuid::new_v4()));
+        let mut input = Cursor::new(Vec::new());
+        DynamicImage::new_rgb8(300, 240)
+            .write_to(&mut input, ImageFormat::Png)
+            .unwrap();
+        let data = input.into_inner();
+        std::fs::write(&path, &data).unwrap();
+        let metrics = Metrics::new().unwrap();
+        let requests = (0..20).map(|_| {
+            let key = Key {
+                hash: Sha256::digest(&data).into(),
+                width: 120,
+                png: true,
+            };
+            get_or_render(&metrics, key, path.clone(), data.len())
+        });
+        let replies = futures_util::future::try_join_all(requests).await.unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert!(
+            replies
+                .iter()
+                .all(|thumbnail| thumbnail.body == replies[0].body)
+        );
+        let resized = image::load_from_memory(&replies[0].body).unwrap();
+        assert_eq!((resized.width(), resized.height()), (120, 96));
+        let report = metrics.render().unwrap();
+        assert!(report.contains("ab_cover_requests_total{result=\"miss\"} 1\n"));
+    }
 }

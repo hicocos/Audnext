@@ -11,17 +11,11 @@ from fontTools.varLib.instancer import instantiateVariableFont
 
 
 WEB = Path(__file__).resolve().parent
-DESIGN = WEB / "designs/shared"
-FONT_DIR = DESIGN / "fonts"
+FONT_DIR = WEB / "public/fonts"
 FAMILY = "Audiobook Sans SC"
 
 
-def site_characters():
-    backend = WEB.parent / "deploy/web-preview/backend"
-    sources = [
-        WEB / "index.html", *WEB.glob("*.ts"), DESIGN / "index.html", *DESIGN.glob("*.js"),
-        backend / "seed.py", backend / "seed.sql",
-    ]
+def characters(sources):
     return {ord(char) for source in sources for char in source.read_text(encoding="utf-8") if ord(char) > 127}
 
 
@@ -42,21 +36,43 @@ def unicode_range(points):
 
 
 def subsets(cmap):
-    site = cmap & site_characters()
-    common = (cmap - site) & gb2312(0xA1, 0xD7)
-    remaining = cmap - site - common
-    yield "site", sorted(site)
-    for label, points, size in (("common", common, 192), ("extra", remaining, 384)):
+    # Keep the initial fallback font independent of the administration screens.
+    # Typical catalog notices should not require multiple CJK blocks to sign in.
+    public = characters([
+        WEB / "index.html",
+        WEB / "src/App.tsx",
+        WEB / "src/pages/AuthPage.tsx",
+        WEB / "src/components/SiteInfo.tsx",
+        WEB / "src/hooks/useValidationAlerts.ts",
+        WEB / "src/components/glass/PasswordToggle.tsx",
+        WEB / "src/components/glass/GlassButton.tsx",
+    ])
+    public.update(map(ord, "当前本馆书库提供书目与封面暂无已导入的有声书录音欢迎使用"))
+    public &= cmap
+    site = (cmap - public) & characters([*WEB.glob("src/**/*.ts"), *WEB.glob("src/**/*.tsx")])
+    # Partition first so changes to UI copy don't resize every block. Titles
+    # often use only one or two glyphs from a common block on the first page.
+    common = cmap & gb2312(0xA1, 0xD7)
+    for label, points, size in (("extra", cmap - common, 384), ("common", common, 96)):
         ordered = sorted(points)
         for offset in range(0, len(ordered), size):
-            yield f"{label}-{offset // size + 1:02}", ordered[offset:offset + size]
+            block = ordered[offset:offset + size]
+            subset = set(block) - public - site
+            # Later faces have priority. Leave common glyphs inside the broad
+            # fallback ranges to avoid enumerating thousands of small holes.
+            ranges = cmap.intersection(range(block[0], block[-1] + 1)) if label == "extra" else subset
+            if subset:
+                yield f"{label}-{offset // size + 1:02}", sorted(subset), ranges
+    yield "site", sorted(site), site
+    yield "public", sorted(public), public
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("font", type=Path, help="NotoSansSC[wght].ttf")
+    parser.add_argument("--output", type=Path, default=FONT_DIR)
     args = parser.parse_args()
-    FONT_DIR.mkdir(exist_ok=True)
+    args.output.mkdir(parents=True, exist_ok=True)
     font = TTFont(args.font)
     codepoints = set(font.getBestCmap())
     selectors = {
@@ -66,10 +82,10 @@ def main():
     filenames = set()
     options = subset.Options()
     options.name_IDs += [13, 14, 16, 17, 25]
-    for label, points in subsets(codepoints):
+    for label, points, ranges in subsets(codepoints):
         filename = f"chinese-{label}.woff2"
         # Leave basic ASCII to the system stack.
-        web_range = unicode_range(point for point in points if point > 127)
+        web_range = unicode_range(point for point in ranges if point > 127)
         with TTFont(args.font, recalcTimestamp=False) as face:
             cutter = subset.Subsetter(options=options)
             cutter.populate(unicodes=set(points) | selectors)
@@ -79,7 +95,7 @@ def main():
                 name = record.toUnicode()
                 record.string = name.replace("Noto Sans SC", FAMILY).replace("NotoSansSC", "AudiobookSansSC")
             face.flavor = "woff2"
-            face.save(FONT_DIR / filename)
+            face.save(args.output / filename)
         filenames.add(filename)
         css.append(
             "@font-face {\n"
@@ -91,8 +107,8 @@ def main():
             f"  unicode-range: {web_range};\n"
             "}\n"
         )
-    (FONT_DIR / "chinese.css").write_text("\n".join(css), encoding="utf-8")
-    for path in FONT_DIR.glob("chinese-*.woff2"):
+    (args.output / "chinese.css").write_text("\n".join(css), encoding="utf-8")
+    for path in args.output.glob("chinese-*.woff2"):
         if path.name not in filenames:
             path.unlink()
 

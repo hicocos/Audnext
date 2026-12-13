@@ -11,7 +11,7 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sqlx::{Connection, Postgres, Transaction, types::Json as SqlJson};
+use sqlx::{Connection, types::Json as SqlJson};
 use uuid::Uuid;
 
 use super::{
@@ -29,6 +29,9 @@ use crate::{
     },
     scan::{media_dir, objects, track_health},
 };
+
+mod description;
+use description::Description;
 
 pub(super) const INVALID_POSITION: Problem = Problem::Domain(
     StatusCode::UNPROCESSABLE_ENTITY,
@@ -239,29 +242,6 @@ pub(super) fn active(session: &Session) -> Result<(), Problem> {
     }
 }
 
-fn describe(session: &Session, timeline: &Timeline, target: Uuid, position: Position) -> Value {
-    let version = timeline.media_version_id;
-    let resources = timeline
-        .tracks
-        .iter()
-        .map(|track| {
-            let id = track.track_id;
-            json!({
-                "kind": "tracks", "resource_id": id, "track_id": id,
-                "url": format!("/api/v1/media/{version}/tracks/{id}"),
-                "content_type": track.content_type,
-                "time_origin_ms": track.offset_ms, "etag": media::source_etag(id, &track.sha256, track.snapshot_cache_key),
-                "length_bytes": track.size_bytes,
-            })
-        })
-        .collect::<Vec<_>>();
-    json!({
-        "session": session.value(), "target_id": target, "timeline": timeline,
-        "position": position, "mode": "direct", "state": "ready", "job_id": null,
-        "resources": resources,
-    })
-}
-
 pub(super) async fn available(
     api: &Api,
     timeline: &Timeline,
@@ -270,28 +250,31 @@ pub(super) async fn available(
     if !timeline.complete() || timeline.has_unavailable_snapshot() {
         return Err(MEDIA_UNAVAILABLE);
     }
-    let dir = media_dir();
-    for track in &timeline.tracks {
-        if track.container.is_none() {
-            return Err(MEDIA_UNAVAILABLE);
-        }
-        if !objects::available(
-            &objects::path(&dir, &track.sha256, track.size_bytes),
-            track.size_bytes,
-        )
+    if timeline
+        .tracks
+        .iter()
+        .any(|track| track.container.is_none())
+    {
+        return Err(MEDIA_UNAVAILABLE);
+    }
+    let tracks = timeline
+        .tracks
+        .iter()
+        .map(|t| (t.sha256.as_slice(), t.size_bytes));
+    if let Some((hash, size)) = objects::first_missing(&media_dir(), tracks)
         .await
-        {
-            track_health::report_unavailable(
-                api.runtime.pg(),
-                timeline.media_version_id,
-                &track.sha256,
-                track.size_bytes,
-                request_id.map(|id| id.0),
-                "MEDIA_UNAVAILABLE",
-            )
-            .await;
-            return Err(MEDIA_UNAVAILABLE);
-        }
+        .map_err(|_| Problem::Unavailable("track_store"))?
+    {
+        track_health::report_unavailable(
+            api.runtime.pg(),
+            timeline.media_version_id,
+            hash,
+            size,
+            request_id.map(|id| id.0),
+            "MEDIA_UNAVAILABLE",
+        )
+        .await;
+        return Err(MEDIA_UNAVAILABLE);
     }
     Ok(())
 }
@@ -315,16 +298,11 @@ pub(super) async fn resume_position(
     match position {
         Some(position) if layout.includes(position) => Ok(position),
         Some(position) => {
-            let previous = store::timeline(conn, item, position.media_version_id).await?;
+            let previous = store::position_layout(conn, item, position.media_version_id).await?;
             layout.map(&previous, position).ok_or(RESUME_REQUIRED)
         }
         None => layout.at(0).ok_or(MEDIA_UNAVAILABLE),
     }
-}
-
-fn receipt_version(value: &Value) -> Result<Uuid, Problem> {
-    serde_json::from_value(value["session"]["media_version_id"].clone())
-        .map_err(|_| Problem::Unavailable("invalid_creation_receipt"))
 }
 
 const PREPARATION_FAILED: Problem = Problem::Domain(
@@ -351,14 +329,14 @@ async fn describe_derived(
     position: Position,
     job: Uuid,
 ) -> Result<Value, Problem> {
-    let (state, files) = derived::status(conn, job, position.book_ms).await?;
+    let (status, files) = derived::status(conn, job, position.book_ms).await?;
     let mut response = json!({
-        "session": session.value(), "target_id": target, "timeline": timeline,
+        "session": session.value(), "target_id": target,
         "position": position, "mode": session.playback_mode, "job_id": job,
     });
     if files.is_empty() {
         if matches!(
-            state.as_str(),
+            status.state.as_str(),
             "succeeded" | "failed" | "cancelled" | "cancel_requested"
         ) {
             return Err(PREPARATION_FAILED);
@@ -366,20 +344,16 @@ async fn describe_derived(
         response["state"] = json!("preparing");
         response["retry_after_seconds"] = json!(1);
     } else {
-        let manifest = derived::is_manifest(conn, job).await?;
+        let manifest = status.manifest;
         let (kind, content_type) = if manifest {
             ("manifests", "application/vnd.apple.mpegurl")
         } else {
             ("artifacts", "audio/mp4")
         };
-        let window_end = if manifest {
-            Some(derived::window_end(conn, job).await?)
-        } else {
-            None
-        };
+        let window_end = status.window_end_ms;
         let version = timeline.media_version_id;
         response["state"] = json!("ready");
-        response["resources"] = json!(
+        response["resources"] = Value::Array(
             files
                 .iter()
                 .map(|file| {
@@ -396,7 +370,7 @@ async fn describe_derived(
                     }
                     resource
                 })
-                .collect::<Vec<_>>()
+                .collect::<Vec<_>>(),
         );
     }
     Ok(response)
@@ -451,7 +425,7 @@ impl<'a> CreationReceipts<'a> {
 async fn create(
     State(api): State<Api>,
     request: Request,
-) -> Result<(StatusCode, Json<Value>), Problem> {
+) -> Result<(StatusCode, Json<Description>), Problem> {
     let mut trace = RequestTimings::new(&request, "playback_create_timings");
     let request_id = request.extensions().get::<RequestId>().copied();
     let headers = request.headers().clone();
@@ -480,7 +454,7 @@ async fn create(
         .phase("preflight_receipts", receipts.read(&mut conn))
         .await?;
     if let Some(value) = existing {
-        require_snapshot(&mut conn, receipt_version(&value)?).await?;
+        let value = Description::replay(&mut conn, cmd.item_id, value).await?;
         return Ok((StatusCode::CREATED, Json(value)));
     }
     let version = cmd.media_version_id.or(current).ok_or(MEDIA_UNAVAILABLE)?;
@@ -515,7 +489,7 @@ async fn create(
         .phase("write_receipts", receipts.before_write(&mut tx))
         .await?
     {
-        require_snapshot(&mut tx, receipt_version(&value)?).await?;
+        let value = Description::replay(&mut tx, cmd.item_id, value).await?;
         return Ok((StatusCode::CREATED, Json(value)));
     }
     pg::accounts::playback_admission(&mut tx, principal.user_id).await?;
@@ -559,7 +533,7 @@ async fn create(
         .await?;
     let id = session.session_id;
     let value = if mode == "direct" {
-        describe(&session, &layout, target, position)
+        description::direct(&session, target, position)
     } else {
         let job = select_derived(&api, &mut tx, &session, &layout, position).await?;
         sqlx::query("UPDATE playback_sessions SET target_job_id=$2 WHERE session_id=$1")
@@ -571,13 +545,17 @@ async fn create(
         describe_derived(&mut tx, &session, &layout, target, position, job).await?
     };
     trace
-        .phase("receipt_insert", receipts.created.save(&mut tx, &value))
+        .phase(
+            "receipt_insert",
+            description::save(&receipts.created, &mut tx, &value, &layout),
+        )
         .await?;
     trace
         .phase("commit", tx.commit())
         .await
         .map_err(pg::Error::from)?;
-    Ok((StatusCode::CREATED, Json(value)))
+    drop(conn);
+    Ok((StatusCode::CREATED, Json(Description::new(value, layout))))
 }
 
 async fn cancel_creation(State(api): State<Api>, request: Request) -> Result<StatusCode, Problem> {
@@ -591,6 +569,7 @@ async fn cancel_creation(State(api): State<Api>, request: Request) -> Result<Sta
 
     let receipts = CreationReceipts::new(&headers, &principal, digest)?;
     let mut tx = conn.begin().await.map_err(pg::Error::from)?;
+    api.lock_write(&mut tx, &headers, &principal).await?;
     store::playable_book(&mut tx, principal.user_id, cmd.item_id, false).await?;
     receipts.created.lock(&mut tx).await?;
     let (created, cancelled) = receipts
@@ -608,15 +587,6 @@ async fn cancel_creation(State(api): State<Api>, request: Request) -> Result<Sta
     }
     tx.commit().await.map_err(pg::Error::from)?;
     Ok(StatusCode::NO_CONTENT)
-}
-
-async fn replay(
-    receipt: &Receipt<'_>,
-    mut tx: Transaction<'_, Postgres>,
-) -> Result<Option<Value>, Problem> {
-    let old = receipt.lookup(&mut tx).await?;
-    tx.commit().await.map_err(pg::Error::from)?;
-    Ok(old)
 }
 
 pub(super) async fn load(
@@ -655,7 +625,7 @@ async fn description(
     request_id: Option<Extension<RequestId>>,
     path: Result<Path<String>, PathRejection>,
     query: Result<Query<TargetQuery>, QueryRejection>,
-) -> Result<Json<Value>, Problem> {
+) -> Result<Json<Description>, Problem> {
     let target = query.map_err(|_| Problem::Invalid)?.0.target_id;
     let (mut conn, principal, _) = api.authenticate(&headers, false, false).await?;
     let session = load(&mut conn, &principal, path_id(path)?, false).await?;
@@ -675,20 +645,22 @@ async fn description(
     }
     if session.playback_mode != "direct" {
         let job = session.target_job_id.ok_or(PREPARATION_FAILED)?;
-        return Ok(Json(
-            describe_derived(&mut conn, &session, &layout, target, position, job).await?,
-        ));
+        let fields = describe_derived(&mut conn, &session, &layout, target, position, job).await?;
+        return Ok(Json(Description::new(fields, layout)));
     }
     drop(conn);
     available(&api, &layout, request_id.map(|Extension(id)| id)).await?;
-    Ok(Json(describe(&session, &layout, target, position)))
+    Ok(Json(Description::new(
+        description::direct(&session, target, position),
+        layout,
+    )))
 }
 
 async fn target(
     State(api): State<Api>,
     path: Result<Path<String>, PathRejection>,
     request: Request,
-) -> Result<Json<Value>, Problem> {
+) -> Result<Json<Description>, Problem> {
     let id = path_id(path)?;
     let request_id = request.extensions().get::<RequestId>().copied();
     let headers = request.headers().clone();
@@ -705,8 +677,9 @@ async fn target(
     // A committed receipt can be replayed directly. The write transaction
     // still checks for a concurrent command with the same key before updating.
     if let Some(value) = receipt.read(&mut conn).await? {
-        require_snapshot(&mut conn, session.version_id).await?;
-        return Ok(Json(value));
+        return Ok(Json(
+            Description::replay(&mut conn, session.item_id, value).await?,
+        ));
     }
     active(&session)?;
     let layout = store::timeline(&mut conn, session.item_id, session.version_id).await?;
@@ -716,13 +689,16 @@ async fn target(
     }
     available(&api, &layout, request_id).await?;
 
-    let (mut conn, _, _) = api.authenticate(&headers, true, false).await?;
+    let mut conn = api.runtime.pg().acquire().await?;
     let mut tx = conn.begin().await.map_err(pg::Error::from)?;
+    api.lock_write(&mut tx, &headers, &principal).await?;
     let session = load(&mut tx, &principal, id, true).await?;
-    require_snapshot(&mut tx, session.version_id).await?;
     if let Some(value) = receipt.lookup(&mut tx).await? {
-        return Ok(Json(value));
+        return Ok(Json(
+            Description::replay(&mut tx, session.item_id, value).await?,
+        ));
     }
+    require_snapshot(&mut tx, session.version_id).await?;
     active(&session)?;
     let job = if session.playback_mode == "direct" {
         None
@@ -753,11 +729,12 @@ async fn target(
     let value = if let Some(job) = job {
         describe_derived(&mut tx, &session, &layout, target, cmd.position, job).await?
     } else {
-        describe(&session, &layout, target, cmd.position)
+        description::direct(&session, target, cmd.position)
     };
-    receipt.save(&mut tx, &value).await?;
+    description::save(&receipt, &mut tx, &value, &layout).await?;
     tx.commit().await.map_err(pg::Error::from)?;
-    Ok(Json(value))
+    drop(conn);
+    Ok(Json(Description::new(value, layout)))
 }
 
 async fn renew(
@@ -775,9 +752,8 @@ async fn renew(
         id.to_string(),
         catalog::digest(&json!({"body": null, "query": {}})),
     )?;
-    let mut tx = conn.begin().await.map_err(pg::Error::from)?;
-    let session = load(&mut tx, &principal, id, false).await?;
-    if let Some(value) = replay(&receipt, tx).await? {
+    let session = load(&mut conn, &principal, id, false).await?;
+    if let Some(value) = receipt.read(&mut conn).await? {
         require_snapshot(&mut conn, session.version_id).await?;
         return Ok(Json(value));
     }
@@ -788,11 +764,9 @@ async fn renew(
     drop(conn);
     available(&api, &layout, request_id.map(|Extension(id)| id)).await?;
 
-    let credential = api.credential(&headers, true, false)?;
     let mut conn = api.runtime.pg().acquire().await?;
     let mut tx = conn.begin().await.map_err(pg::Error::from)?;
-    pg::accounts::lock_user(&mut tx, principal.user_id).await?;
-    api.authenticate_credential(&mut tx, &credential).await?;
+    api.lock_write(&mut tx, &headers, &principal).await?;
     let session = load(&mut tx, &principal, id, true).await?;
     require_snapshot(&mut tx, session.version_id).await?;
     if let Some(value) = receipt.lookup(&mut tx).await? {
@@ -824,11 +798,12 @@ async fn close(
     let id = path_id(path)?;
     let (mut conn, principal, _) = api.authenticate(&headers, true, false).await?;
     let mut tx = conn.begin().await.map_err(pg::Error::from)?;
-    load(&mut tx, &principal, id, true).await?;
+    api.lock_write(&mut tx, &headers, &principal).await?;
+    let mut session = load(&mut tx, &principal, id, true).await?;
     release_session(&mut tx, id).await?;
-    let value = load(&mut tx, &principal, id, false).await?.value();
     tx.commit().await.map_err(pg::Error::from)?;
-    Ok(Json(value))
+    session.state = "closed".to_owned();
+    Ok(Json(session.value()))
 }
 
 pub(super) async fn release_session(

@@ -14,6 +14,110 @@ pub struct Position {
     pub book_ms: i64,
 }
 
+#[derive(sqlx::FromRow)]
+struct Span {
+    track_id: Uuid,
+    offset_ms: i64,
+    duration_ms: i64,
+    book_duration_ms: i64,
+}
+
+impl Span {
+    /// Tracks are half-open, except that the end of the last track is a
+    /// valid position. Check bounds before subtracting client-provided times.
+    fn at(&self, version: Uuid, ms: i64) -> Option<Position> {
+        if !(self.offset_ms..=self.book_duration_ms).contains(&ms) {
+            return None;
+        }
+        let track_ms = ms - self.offset_ms;
+        if track_ms > self.duration_ms
+            || (track_ms == self.duration_ms && ms != self.book_duration_ms)
+        {
+            return None;
+        }
+        Some(Position {
+            media_version_id: version,
+            track_id: self.track_id,
+            track_ms,
+            book_ms: ms,
+        })
+    }
+}
+
+/// A bookmark or a sync batch needs at most one span per referenced track.
+/// Do not load chapters, file hashes or a whole edition on every sync tick.
+pub(crate) struct PositionIndex {
+    version: Uuid,
+    spans: std::collections::HashMap<Uuid, Span>,
+}
+
+impl PositionIndex {
+    pub(crate) async fn load(
+        conn: &mut PgConnection,
+        item: Uuid,
+        version: Uuid,
+        tracks: &[Uuid],
+    ) -> Result<Self, Error> {
+        let spans = sqlx::query_as::<_, Span>(
+            "SELECT t.track_id,t.offset_ms,t.duration_ms,v.duration_ms AS book_duration_ms
+             FROM media_versions v JOIN media_tracks t USING(version_id)
+             WHERE v.item_id=$1 AND v.version_id=$2 AND t.track_id=ANY($3)",
+        )
+        .bind(item)
+        .bind(version)
+        .bind(tracks)
+        .fetch_all(conn)
+        .await?;
+        Ok(Self {
+            version,
+            spans: spans
+                .into_iter()
+                .map(|span| (span.track_id, span))
+                .collect(),
+        })
+    }
+
+    pub(crate) fn includes(&self, position: Position) -> bool {
+        self.spans
+            .get(&position.track_id)
+            .and_then(|span| span.at(self.version, position.book_ms))
+            == Some(position)
+    }
+}
+
+pub(crate) async fn duration(
+    conn: &mut PgConnection,
+    item: Uuid,
+    version: Uuid,
+) -> Result<i64, Error> {
+    sqlx::query_scalar("SELECT duration_ms FROM media_versions WHERE item_id=$1 AND version_id=$2")
+        .bind(item)
+        .bind(version)
+        .fetch_optional(conn)
+        .await?
+        .ok_or(Error::Missing)
+}
+
+pub(crate) async fn position_at(
+    conn: &mut PgConnection,
+    item: Uuid,
+    version: Uuid,
+    ms: i64,
+) -> Result<Option<Position>, Error> {
+    let span = sqlx::query_as::<_, Span>(
+        "SELECT t.track_id,t.offset_ms,t.duration_ms,v.duration_ms AS book_duration_ms
+         FROM media_versions v JOIN media_tracks t USING(version_id)
+         WHERE v.item_id=$1 AND v.version_id=$2 AND t.offset_ms<=$3
+         ORDER BY t.offset_ms DESC LIMIT 1",
+    )
+    .bind(item)
+    .bind(version)
+    .bind(ms)
+    .fetch_optional(conn)
+    .await?;
+    Ok(span.and_then(|span| span.at(version, ms)))
+}
+
 #[derive(sqlx::FromRow, Serialize)]
 pub struct Track {
     pub track_id: Uuid,
@@ -41,7 +145,7 @@ pub struct Track {
     pub snapshot_unavailable: bool,
 }
 
-#[derive(Serialize, sqlx::FromRow)]
+#[derive(Serialize, Deserialize, sqlx::FromRow)]
 pub(crate) struct Chapter {
     pub chapter_id: Uuid,
     pub title: String,
@@ -63,20 +167,15 @@ impl Timeline {
     }
 
     pub fn at(&self, ms: i64) -> Option<Position> {
-        if !(0..=self.duration_ms).contains(&ms) {
-            return None;
-        }
-        let track = self
-            .tracks
-            .iter()
-            .find(|t| ms < t.offset_ms + t.duration_ms)
-            .or_else(|| self.tracks.last())?;
-        Some(Position {
-            media_version_id: self.media_version_id,
+        let end = self.tracks.partition_point(|track| track.offset_ms <= ms);
+        let track = self.tracks.get(end.checked_sub(1)?)?;
+        Span {
             track_id: track.track_id,
-            track_ms: ms - track.offset_ms,
-            book_ms: ms,
-        })
+            offset_ms: track.offset_ms,
+            duration_ms: track.duration_ms,
+            book_duration_ms: self.duration_ms,
+        }
+        .at(self.media_version_id, ms)
     }
 
     pub fn includes(&self, position: Position) -> bool {
@@ -204,14 +303,7 @@ async fn layout(
     version: Uuid,
     include_snapshot: bool,
 ) -> Result<Timeline, Error> {
-    let duration_ms = sqlx::query_scalar(
-        "SELECT duration_ms FROM media_versions WHERE item_id=$1 AND version_id=$2",
-    )
-    .bind(item)
-    .bind(version)
-    .fetch_optional(&mut *conn)
-    .await?
-    .ok_or(Error::Missing)?;
+    let duration_ms = duration(conn, item, version).await?;
     let tracks = sqlx::query_as(if include_snapshot {
         "SELECT t.*,f.container,f.codec,f.content_type,c.snapshot_cache_key,c.snapshot_unavailable
          FROM media_tracks t JOIN media_snapshot_access c USING(sha256,size_bytes)

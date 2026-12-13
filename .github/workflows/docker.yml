@@ -47,8 +47,19 @@ jobs:
         run: |
           mkdir -p library
           docker compose up -d --no-build --wait --wait-timeout 180
-          curl --insecure --fail --silent --show-error https://localhost:8443/api/v1/site --output /dev/null
+          docker compose exec -T edge cat /run/audiobook-tls/active/cert.pem > "$RUNNER_TEMP/ca.pem"
+          for path in / /app/ /api/v1/site; do
+            curl --cacert "$RUNNER_TEMP/ca.pem" --fail --silent --show-error --max-time 10 \
+              "https://localhost:8443$path" --output /dev/null
+          done
+          docker compose run --rm --no-deps -T admin help | grep -q 'bootstrap-user'
+      - name: Clean up the test instance
+        if: always()
+        run: |
+          if [[ "$JOB_STATUS" == failure ]]; then docker compose logs --tail=80; fi
           docker compose down --volumes
+        env:
+          JOB_STATUS: ${{ job.status }}
       - name: Save the tested image
         env:
           ARCH: ${{ matrix.arch }}

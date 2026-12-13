@@ -1,7 +1,7 @@
 use std::{collections::BTreeMap, time::Duration};
 
 use chrono::{DateTime, TimeDelta, Utc};
-use sqlx::PgConnection;
+use sqlx::{PgConnection, types::Json};
 use tokio::{
     sync::watch,
     time::{self, MissedTickBehavior},
@@ -126,6 +126,23 @@ async fn tick(runtime: &Runtime) -> Result<(), Error> {
     let Some(delivery) = claim(&mut conn, lease).await? else {
         return Ok(());
     };
+    // A verification may have been queued before a policy change. Notifications
+    // to an already verified address are independent of new binding rules.
+    if delivery.kind == "verify" {
+        let filter: Json<super::EmailFilter> =
+            sqlx::query_scalar("SELECT email_filter FROM smtp_settings WHERE singleton")
+                .fetch_one(&mut *conn)
+                .await?;
+        if filter.check(&delivery.recipient).is_err() {
+            return finish(
+                &mut conn,
+                &delivery,
+                lease,
+                Err(SendError::Permanent("email_restricted")),
+            )
+            .await;
+        }
+    }
     let template = mail_templates::render(&mut *conn, &delivery.kind, &delivery.variables()).await;
     let result = match template {
         Ok(mail) => {
@@ -172,10 +189,10 @@ pub(crate) async fn run(runtime: Runtime, mut stop: watch::Receiver<bool>) -> an
         let maintain = tokio::select! {
             _ = stop.changed() => return Ok(()),
             _ = ticks.tick() => false,
-            _ = maintenance.tick() => true,
+            _ = maintenance.tick(), if runtime.worker_database_ready() => true,
         };
-        if runtime.is_draining() {
-            return Ok(());
+        if !runtime.worker_database_ready() {
+            continue;
         }
         let result = if maintain {
             async {

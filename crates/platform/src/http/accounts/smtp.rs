@@ -1,14 +1,11 @@
 use std::time::Duration;
 
-use axum::{extract::FromRequest, http::header};
+use axum::http::header;
 use serde::Deserializer;
 use tokio::time::{Instant, timeout_at};
 
 use super::*;
-use crate::{
-    http::auth::{check_encoding, json_problem},
-    smtp::{self as transport, SendError, Settings},
-};
+use crate::smtp::{self as transport, SendError, Settings};
 
 const TEST_INTERVAL_SECONDS: u32 = 15;
 
@@ -33,6 +30,8 @@ async fn get_settings(
 #[serde(deny_unknown_fields)]
 struct Put {
     enabled: bool,
+    registration_email_required: Option<bool>,
+    email_filter: Option<pg::reader_email::EmailFilter>,
     from_address: String,
     host: String,
     port: i32,
@@ -64,10 +63,7 @@ async fn put_settings(
 ) -> Result<Json<transport::Status>, Problem> {
     let headers = request.headers().clone();
     api.check_origin(&headers)?;
-    check_encoding(&headers)?;
-    let Json(input) = Json::<Put>::from_request(request, &())
-        .await
-        .map_err(json_problem)?;
+    let input = typed_input::<Put>(request).await?;
     let (mut conn, principal) = admin(&api, &headers, true).await?;
     let settings = Settings {
         enabled: input.enabled,
@@ -80,6 +76,16 @@ async fn put_settings(
     };
     if !settings.valid() {
         return Err(Problem::InvalidFields);
+    }
+    let mut email_filter = input.email_filter;
+    if let Some(filter) = &mut email_filter {
+        filter.normalize().map_err(|message| {
+            Problem::Domain(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "VALIDATION_FAILED",
+                message,
+            )
+        })?;
     }
     let key = api.runtime.smtp_key();
     let keep_password = matches!(input.password, PasswordChange::Keep);
@@ -103,15 +109,48 @@ async fn put_settings(
 
     let mut tx = conn.begin().await.map_err(pg::Error::from)?;
     super::lock_admin_write(&api, &mut tx, &headers, &principal).await?;
-    let updated = transport::update(&mut tx, settings, keep_password, ciphertext)
-        .await?
-        .ok_or_else(password_required)?;
+    let previous: bool = sqlx::query_scalar(
+        "SELECT registration_email_required FROM smtp_settings WHERE singleton FOR UPDATE",
+    )
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(pg::Error::from)?;
+    let required = input.registration_email_required.unwrap_or(previous);
+    if required && !settings.enabled {
+        return Err(Problem::Domain(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "REGISTRATION_EMAIL_NEEDS_SMTP",
+            "启用注册邮箱验证时，必须同时启用邮件发送服务",
+        ));
+    }
+    if required != previous {
+        sqlx::query("DELETE FROM registration_codes")
+            .execute(&mut *tx)
+            .await
+            .map_err(pg::Error::from)?;
+    }
+    let updated = transport::update(
+        &mut tx,
+        settings,
+        required,
+        email_filter,
+        keep_password,
+        ciphertext,
+    )
+    .await?
+    .ok_or_else(password_required)?;
+    let filter = &updated.policy.email_filter;
     store::audit(
         &mut tx,
         None,
         Some(principal.user_id),
         "smtp_settings_updated",
-        json!({}),
+        json!({
+            "registration_email_required": required,
+            "email_filter_enabled": filter.enabled,
+            "email_filter_mode": filter.mode,
+            "email_filter_count": filter.keywords.lines().count()
+        }),
     )
     .await?;
     tx.commit().await.map_err(pg::Error::from)?;
@@ -134,10 +173,7 @@ async fn test(State(api): State<Api>, request: Request) -> Result<StatusCode, Pr
             .saturating_sub(config.queue + Duration::from_millis(75));
     let headers = request.headers().clone();
     api.check_origin(&headers)?;
-    check_encoding(&headers)?;
-    let Json(input) = Json::<Test>::from_request(request, &())
-        .await
-        .map_err(json_problem)?;
+    let input = typed_input::<Test>(request).await?;
     let (mut conn, principal) = admin(&api, &headers, true).await?;
     if !transport::valid_address(&input.to) {
         return Err(Problem::InvalidFields);

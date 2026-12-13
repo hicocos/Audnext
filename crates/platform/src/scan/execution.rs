@@ -18,6 +18,17 @@ pub struct Execution {
     pub generation: i64,
     pub worker_id: Uuid,
     pub slot: i16,
+    pub storage_id: Uuid,
+}
+
+impl Execution {
+    pub(crate) async fn check_volume(self, media: &Path) -> Result<(), Error> {
+        if process::volume_matches(media, self.storage_id).await {
+            Ok(())
+        } else {
+            Err(Error::MediaStore)
+        }
+    }
 }
 
 #[derive(sqlx::FromRow)]
@@ -36,6 +47,7 @@ struct AttemptState {
     slot: Option<i16>,
     max_attempts: i16,
     live: bool,
+    storage_id: Option<Uuid>,
 }
 
 #[derive(Clone, Copy)]
@@ -81,12 +93,18 @@ pub async fn bind_storage(pg: &Pg, id: Uuid) -> Result<(), Error> {
     let bound: Option<Uuid> = sqlx::query_scalar("SELECT storage_id FROM scan_limits")
         .fetch_one(&mut *conn)
         .await?;
-    if bound.is_none() {
-        sqlx::query("UPDATE scan_limits SET storage_id=$1 WHERE storage_id IS NULL")
-            .bind(id)
-            .execute(&mut *conn)
-            .await?;
+    if let Some(bound) = bound {
+        return if bound == id {
+            Ok(())
+        } else {
+            Err(Error::MediaStore)
+        };
     }
+    // A concurrent first bind can win the UPDATE. Read its committed value.
+    sqlx::query("UPDATE scan_limits SET storage_id=$1 WHERE storage_id IS NULL")
+        .bind(id)
+        .execute(&mut *conn)
+        .await?;
     let matches: bool = sqlx::query_scalar("SELECT storage_id=$1 FROM scan_limits")
         .bind(id)
         .fetch_one(&mut *conn)
@@ -114,6 +132,21 @@ pub async fn claim_lane(
 ) -> Result<Option<Claim>, Error> {
     let (first, last) = lane.bounds();
     let mut conn = runtime.pg().acquire_for_scan().await?;
+    // Idle lanes poll frequently. Avoid planning, locking and committing a
+    // write transaction for an empty queue. This is only a hint: the locked
+    // claim below still rechecks eligibility, capacity and shutdown.
+    let pending: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT FROM scan_jobs
+         WHERE state IN ('queued','retry_wait') AND kind=ANY($1)
+           AND available_at<=statement_timestamp() AND generation<max_attempts
+           AND (kind='on_demand' OR NOT (SELECT paused FROM operations_queue)))",
+    )
+    .bind(lane.kinds())
+    .fetch_one(&mut *conn)
+    .await?;
+    if !pending || runtime.is_draining() {
+        return Ok(None);
+    }
     let mut tx = conn.begin().await?;
     jobs::lane_lock(&mut tx, !matches!(lane, Lane::Scan)).await?;
 
@@ -126,7 +159,7 @@ pub async fn claim_lane(
         "WITH free AS (
             SELECT min(n)::smallint AS slot FROM scan_limits l
             CROSS JOIN LATERAL generate_series($3::int,CASE WHEN $3=1 THEN l.active_slots ELSE $4::int END) n
-            WHERE NOT EXISTS (SELECT FROM scan_jobs j WHERE j.slot=n)
+            WHERE l.storage_id IS NOT NULL AND NOT EXISTS (SELECT FROM scan_jobs j WHERE j.slot=n)
          ), candidate AS (
             SELECT q.job_id,free.slot FROM scan_jobs q CROSS JOIN free
             WHERE q.state IN ('queued','retry_wait') AND q.available_at<=clock_timestamp()
@@ -153,6 +186,7 @@ pub async fn claim_lane(
               SELECT job_id,generation,worker_id,slot,available_at,started_at,heartbeat_at,lease_until FROM moved
          )
          SELECT job_id,kind,coalesce(library_id,'00000000-0000-0000-0000-000000000000'::uuid) AS library_id,generation,worker_id,slot,
+                (SELECT storage_id FROM scan_limits) AS storage_id,
                 extract(epoch FROM started_at-available_at)::float8 AS wait_seconds FROM moved",
     )
     .bind(worker)
@@ -162,6 +196,9 @@ pub async fn claim_lane(
     .bind(lane.kinds())
     .fetch_optional(&mut *tx)
     .await?;
+    if let Some(claim) = &execution {
+        claim.execution.check_volume(&super::media_dir()).await?;
+    }
     // Authorize COMMIT only after the waits above. Once dispatched, finish
     // observing the commit and hand off a committed attempt on drain.
     if runtime.is_draining() {
@@ -177,12 +214,15 @@ async fn lock(conn: &mut PgConnection, execution: Execution) -> Result<AttemptSt
         "WITH locked AS MATERIALIZED (
             SELECT state,generation,worker_id,slot,max_attempts,lease_until
             FROM scan_jobs WHERE job_id=$1 FOR UPDATE
-         ) SELECT state,generation,worker_id,slot,max_attempts,
+         ) SELECT state,generation,worker_id,slot,max_attempts,(SELECT storage_id FROM scan_limits) AS storage_id,
              coalesce(lease_until>clock_timestamp(),false) AS live FROM locked",
     )
     .bind(execution.job_id)
     .fetch_one(&mut *conn)
     .await?;
+    if row.storage_id != Some(execution.storage_id) {
+        return Err(Error::MediaStore);
+    }
     if row.generation != execution.generation
         || row.worker_id != Some(execution.worker_id)
         || row.slot != Some(execution.slot)
@@ -204,11 +244,13 @@ pub async fn check(pg: &Pg, execution: Execution) -> Result<bool, Error> {
     let mut conn = pg.acquire_for_scan().await?;
     Ok(sqlx::query_scalar(
         "SELECT EXISTS(SELECT FROM scan_jobs WHERE job_id=$1 AND generation=$2 AND worker_id=$3
-            AND state='running' AND lease_until>clock_timestamp())",
+            AND state='running' AND lease_until>clock_timestamp()
+            AND (SELECT storage_id FROM scan_limits)=$4)",
     )
     .bind(execution.job_id)
     .bind(execution.generation)
     .bind(execution.worker_id)
+    .bind(execution.storage_id)
     .fetch_one(&mut *conn)
     .await?)
 }
@@ -252,13 +294,14 @@ pub async fn recover_lane(
     // Visit every finite slot independently. OS locks are always nonblocking.
     let expired: Vec<Execution> = sqlx::query_as(
         "SELECT job_id,coalesce(library_id,'00000000-0000-0000-0000-000000000000'::uuid) AS library_id,
-            generation,slot,worker_id FROM scan_jobs
+            generation,slot,worker_id,(SELECT storage_id FROM scan_limits) AS storage_id FROM scan_jobs
          WHERE kind=ANY($1) AND slot IS NOT NULL AND lease_until<=clock_timestamp() ORDER BY lease_until,job_id",
     )
     .bind(lane.kinds())
     .fetch_all(&mut *conn)
     .await?;
     for execution in expired {
+        execution.check_volume(media_dir).await?;
         let Some(_slot) =
             process::try_job_slots(media_dir, execution.slot).map_err(|_| Error::MediaStore)?
         else {
@@ -289,6 +332,7 @@ pub async fn finish(
     error: Option<&str>,
     counts: &Counts,
 ) -> Result<String, Error> {
+    execution.check_volume(media_dir).await?;
     let Some(_slot) =
         process::try_job_slots(media_dir, execution.slot).map_err(|_| Error::MediaStore)?
     else {
@@ -438,6 +482,10 @@ async fn settle(
             cache_hits=coalesce(($5->>'cache_hits')::bigint,cache_hits),
             probe_calls=coalesce(($5->>'probe_calls')::bigint,probe_calls),
             catalog_writes=coalesce(($5->>'catalog_writes')::bigint,catalog_writes),
+            quiet=automatic AND $2='succeeded' AND $3 IS NULL AND generation=1
+                  AND coalesce(($5->>'catalog_writes')::bigint,catalog_writes)=0 AND coverage<>'{}'::jsonb
+                  AND NOT EXISTS (SELECT FROM scan_runs r WHERE r.job_id=$1
+                      AND (r.state<>'complete' OR r.file_diagnostics<>'{}'::jsonb)),
             result=CASE WHEN $2='succeeded' THEN jsonb_build_object(
                'coverage',coverage,'processed',coalesce(($5->>'processed')::bigint,processed)) END
          WHERE job_id=$1 AND ($6 OR lease_until>clock_timestamp()) RETURNING state",

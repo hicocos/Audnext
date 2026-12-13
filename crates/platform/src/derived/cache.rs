@@ -5,7 +5,10 @@ use uuid::Uuid;
 
 use crate::{
     pg::{Error, Pg},
-    scan::execution::{self, Execution},
+    scan::{
+        execution::{self, Execution},
+        process,
+    },
 };
 
 use super::{Settings, object_path};
@@ -195,6 +198,19 @@ pub(crate) async fn metrics(pg: &Pg) -> Result<(), Error> {
     Ok(())
 }
 
+// A missing path is normally a successful removal. On the wrong mount that
+// would lose the ledger entry for an object still occupying the original disk.
+async fn check_storage(conn: &mut PgConnection, settings: &Settings) -> Result<(), Error> {
+    let expected: Option<Uuid> = sqlx::query_scalar("SELECT storage_id FROM scan_limits")
+        .fetch_one(conn)
+        .await?;
+    let id = expected.ok_or(Error::MediaStore)?;
+    if !process::volume_matches(&settings.media, id).await {
+        return Err(Error::MediaStore);
+    }
+    Ok(())
+}
+
 pub(super) async fn maintain(pg: &Pg, settings: &Settings, evict: bool) -> Result<(), Error> {
     let mut conn = pg.acquire_for_scan().await?;
     let attempts: Vec<(Uuid, i64)> = sqlx::query_as(
@@ -235,12 +251,16 @@ pub(super) async fn maintain(pg: &Pg, settings: &Settings, evict: bool) -> Resul
     .await?;
     let mut identifiers = Vec::with_capacity(files.len());
     let mut reclaimed = 0;
+    if !files.is_empty() {
+        check_storage(&mut tx, settings).await?;
+    }
     for (id, bytes) in files {
         remove(&object_path(&settings.media, id)).await?;
         identifiers.push(id);
         reclaimed += bytes;
     }
     if !identifiers.is_empty() {
+        check_storage(&mut tx, settings).await?;
         sqlx::query("DELETE FROM derived_files WHERE file_id=ANY($1)")
             .bind(&identifiers)
             .execute(&mut *tx)
@@ -275,6 +295,7 @@ pub(super) async fn reap_attempt(
     if !eligible {
         return Ok(());
     }
+    check_storage(&mut tx, settings).await?;
     let dir = settings.attempt(job, generation);
     if let Some(mut entries) = match tokio::fs::read_dir(&dir).await {
         Ok(entries) => Some(entries),
@@ -303,6 +324,7 @@ pub(super) async fn reap_attempt(
             .await
             .map_err(|_| Error::MediaStore)?;
     }
+    check_storage(&mut tx, settings).await?;
     sqlx::query("DELETE FROM derived_staging WHERE job_id=$1 AND generation=$2")
         .bind(job)
         .bind(generation)

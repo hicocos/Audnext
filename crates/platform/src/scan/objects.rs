@@ -26,10 +26,47 @@ pub fn path(dir: &Path, hash: &[u8], size: i64) -> PathBuf {
     dir.join("tracks").join(name(hash, size))
 }
 
+fn expected_file(entry: io::Result<fs::Metadata>, size: i64) -> bool {
+    entry.is_ok_and(|entry| entry.is_file() && entry.len() == size as u64)
+}
+
+pub(super) fn available_sync(path: &Path, size: i64) -> bool {
+    expected_file(fs::symlink_metadata(path), size)
+}
+
 pub async fn available(path: &Path, size: i64) -> bool {
-    tokio::fs::symlink_metadata(path)
-        .await
-        .is_ok_and(|entry| entry.is_file() && entry.len() == size as u64)
+    expected_file(tokio::fs::symlink_metadata(path).await, size)
+}
+
+/// Amortize blocking-pool dispatch across a bounded slice of a long book.
+/// Preserve order, stop at the first missing object, and always re-stat the
+/// files. Cancelling an HTTP request leaves at most one slice in progress.
+pub(crate) async fn first_missing<'a>(
+    dir: &Path,
+    mut tracks: impl Iterator<Item = (&'a [u8], i64)>,
+) -> Result<Option<(&'a [u8], i64)>, tokio::task::JoinError> {
+    const CHUNK: usize = 128;
+    let mut batch = Vec::with_capacity(CHUNK);
+    loop {
+        batch.clear();
+        batch.extend(tracks.by_ref().take(CHUNK));
+        if batch.is_empty() {
+            return Ok(None);
+        }
+        let paths: Vec<_> = batch
+            .iter()
+            .map(|&(hash, size)| (path(dir, hash, size), size))
+            .collect();
+        let missing = tokio::task::spawn_blocking(move || {
+            paths
+                .into_iter()
+                .position(|(file, size)| !available_sync(&file, size))
+        })
+        .await?;
+        if let Some(index) = missing {
+            return Ok(Some(batch[index]));
+        }
+    }
 }
 
 pub fn matches_stamp(path: &Path, stamp: &Stamp) -> bool {
@@ -74,40 +111,55 @@ struct Usage {
     bytes: u64,
     objects: usize,
     pending: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reconciled_repair: Option<String>,
 }
 
 impl Usage {
     async fn read(dir: &Path) -> io::Result<Self> {
-        let saved = tokio::fs::read(dir.join(".quota.json"))
+        let saved = crate::local_file::read_async(dir.join(".quota.json"), 4096)
             .await
             .ok()
             .and_then(|bytes| serde_json::from_slice::<Self>(&bytes).ok());
         if let Some(usage) = saved.filter(|usage| !usage.pending) {
             return Ok(usage);
         }
-        let mut usage = Self::default();
-        let mut entries = tokio::fs::read_dir(dir).await?;
-        while let Some(entry) = entries.next_entry().await? {
-            if [
-                ".quota.lock",
-                ".quota.json",
-                ".quota.tmp",
-                ".probe-slots",
-                ".staging",
-                ".claims-v1",
-            ]
-            .iter()
-            .any(|name| entry.file_name() == *name)
-            {
-                continue;
+        Self::reconcile(dir).await
+    }
+
+    async fn reconcile(dir: &Path) -> io::Result<Self> {
+        // A rebuild can examine a million objects. Walk the directory on
+        // one blocking thread, without a separate dispatch per metadata read.
+        // Save only after rejoining the caller, which owns the store lock.
+        let path = dir.to_owned();
+        let usage = tokio::task::spawn_blocking(move || {
+            let mut usage = Self::default();
+            for entry in fs::read_dir(&path)? {
+                let entry = entry?;
+                let name = entry.file_name();
+                if [
+                    ".quota.lock",
+                    ".quota.json",
+                    ".quota.tmp",
+                    ".probe-slots",
+                    ".staging",
+                    ".claims-v1",
+                ]
+                .iter()
+                .any(|ignored| name == *ignored)
+                {
+                    continue;
+                }
+                usage.bytes = usage
+                    .bytes
+                    .checked_add(entry.metadata()?.len())
+                    .ok_or(io::ErrorKind::StorageFull)?;
+                usage.objects += 1;
             }
-            let meta = entry.metadata().await?;
-            usage.bytes = usage
-                .bytes
-                .checked_add(meta.len())
-                .ok_or(io::ErrorKind::StorageFull)?;
-            usage.objects += 1;
-        }
+            Ok::<_, io::Error>(usage)
+        })
+        .await
+        .map_err(io::Error::other)??;
         tracing::info!(
             event = if dir.ends_with("tracks") {
                 "track_quota_reconciled"
@@ -156,6 +208,7 @@ impl Usage {
             bytes,
             objects: count,
             pending: true,
+            reconciled_repair: self.reconciled_repair.clone(),
         })
     }
 }
@@ -298,6 +351,7 @@ pub async fn remove_unreferenced(dir: &Path, paths: &[PathBuf]) -> io::Result<us
             bytes,
             objects,
             pending: false,
+            ..Usage::default()
         }
         .save(dir)?;
     } else {
@@ -334,7 +388,8 @@ pub(super) async fn publish(
         }
     }
     let pin = pin().await?;
-    let needs_verification = verify_requested || pin.faulted || pin.installed != Some(true);
+    let needs_verification =
+        verify_requested || pin.faulted || pin.recheck_required || pin.installed != Some(true);
     let existing = match tokio::fs::symlink_metadata(&dest).await {
         Ok(entry) => Some(entry),
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
@@ -379,6 +434,15 @@ pub(super) async fn publish(
         fs::remove_file(dir.join(".quota.json"))?;
         File::open(&dir)?.sync_all()?;
         used = Usage::read(&dir).await?;
+    } else if pin.referenced
+        && pin.installed == Some(true)
+        && used.reconciled_repair.as_deref() != Some(attempt)
+    {
+        // The journal may still include a lost, previously installed object.
+        // Recount before charging for its replacement. One pass accounts for
+        // all files missing at the start of this repair, even on a full store.
+        used = Usage::reconcile(&dir).await?;
+        used.reconciled_repair = Some(attempt.to_owned());
     }
     let reserve = |usage: &Usage| usage.with_addition(size as u64, budget.bytes, budget.objects);
     let mut next = match reserve(&used) {
@@ -430,31 +494,41 @@ pub(super) async fn publish(
     if output.metadata().await?.len() != size as u64 {
         return Err(io::ErrorKind::UnexpectedEof.into());
     }
-    if Instant::now() >= deadline {
-        return Err(io::ErrorKind::TimedOut.into());
-    }
-    if *stop.borrow() {
-        return Err(io::ErrorKind::Interrupted.into());
-    }
-    // A crash before publication leaves the old usage and only a scratch file.
-    // Once the journal marks a pending rename, the next holder reconciles once
-    // after any crash between the durable journal and durable final accounting.
-    next.save(&dir)?;
-    fs::hard_link(&scratch.0, &dest)?;
-    fs::remove_file(&scratch.0)?;
-    File::open(&dir)?.sync_all()?;
-    next.pending = false;
-    next.save(&dir)?;
-    tracing::info!(
-        event = if dir.ends_with("tracks") {
-            "track_snapshot_published"
-        } else {
-            "cover_snapshot_published"
-        },
-        bytes = size,
-        accounted_objects = next.objects,
-        accounted_bytes = next.bytes
-    );
+    // Both journal updates and the directory sync can stall on a busy disk.
+    // Keep them off the runtime threads that renew leases. Move the lock and
+    // scratch guard together so cancellation cannot expose a partial commit.
+    let interrupted = stop.clone();
+    let (_lock, dest) = tokio::task::spawn_blocking(move || {
+        let held = lock;
+        let staged = scratch;
+        if Instant::now() >= deadline {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        if *interrupted.borrow() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        // A crash before publication leaves only the scratch file. After
+        // marking the journal pending, the next holder reconciles on recovery.
+        next.save(&dir)?;
+        fs::hard_link(&staged.0, &dest)?;
+        fs::remove_file(&staged.0)?;
+        File::open(&dir)?.sync_all()?;
+        next.pending = false;
+        next.save(&dir)?;
+        tracing::info!(
+            event = if dir.ends_with("tracks") {
+                "track_snapshot_published"
+            } else {
+                "cover_snapshot_published"
+            },
+            bytes = size,
+            accounted_objects = next.objects,
+            accounted_bytes = next.bytes
+        );
+        Ok::<_, io::Error>((held, dest))
+    })
+    .await
+    .map_err(io::Error::other)??;
     // Read back replacements for reported failures from the published path.
     if needs_verification || pin.referenced {
         return verify_existing(&dest, hash, size, deadline, &mut stop)
@@ -478,6 +552,91 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[tokio::test]
+    async fn batch_stats_preserve_order_and_recheck_size_and_file_type() {
+        let directory =
+            Directory(std::env::temp_dir().join(format!("ab-track-{}", Uuid::new_v4())));
+        let dir = &directory.0;
+        fs::create_dir(dir).unwrap();
+        fs::create_dir(dir.join("tracks")).unwrap();
+        let hashes: Vec<_> = (0_u32..260)
+            .map(|i| Sha256::digest(i.to_be_bytes()))
+            .collect();
+        let tracks = || hashes.iter().map(|hash| (hash.as_slice(), 4));
+        for (hash, size) in tracks() {
+            fs::write(path(dir, hash, size), [0; 4]).unwrap();
+        }
+        assert_eq!(first_missing(dir, tracks()).await.unwrap(), None);
+        let (first, last) = (hashes[128].as_slice(), hashes[259].as_slice());
+        fs::remove_file(path(dir, last, 4)).unwrap();
+        fs::write(path(dir, first, 4), [0; 3]).unwrap();
+        assert_eq!(
+            first_missing(dir, tracks()).await.unwrap(),
+            Some((first, 4))
+        );
+        fs::remove_file(path(dir, first, 4)).unwrap();
+        std::os::unix::fs::symlink(path(dir, &hashes[0], 4), path(dir, first, 4)).unwrap();
+        assert_eq!(
+            first_missing(dir, tracks()).await.unwrap(),
+            Some((first, 4))
+        );
+        fs::remove_file(path(dir, first, 4)).unwrap();
+        fs::write(path(dir, first, 4), [0; 4]).unwrap();
+        assert_eq!(first_missing(dir, tracks()).await.unwrap(), Some((last, 4)));
+    }
+
+    #[tokio::test]
+    async fn repairing_a_missing_object_does_not_double_charge_a_full_store() {
+        let directory =
+            Directory(std::env::temp_dir().join(format!("ab-track-{}", Uuid::new_v4())));
+        let store = directory.0.join("tracks");
+        fs::create_dir_all(&store).unwrap();
+        // Simulate a lost pair of objects covered by a pre-upgrade journal.
+        fs::write(
+            store.join(".quota.json"),
+            br#"{"bytes":32,"objects":2,"pending":false}"#,
+        )
+        .unwrap();
+        let (_send, stop) = watch::channel(false);
+        for n in 1..=2 {
+            let hash = Sha256::digest([n; 16]);
+            let dest = path(&directory.0, &hash, 16);
+            let stamp = publish(
+                Snapshot {
+                    destination: dest.clone(),
+                    hash: &hash,
+                    size: 16,
+                    budget: Budget {
+                        bytes: 32,
+                        objects: 2,
+                    },
+                    attempt: "repair",
+                    timeout: Duration::from_secs(2),
+                    verify_existing: false,
+                },
+                io::Cursor::new([n; 16]),
+                stop.clone(),
+                async || {
+                    Ok(object_claims::Pin {
+                        referenced: true,
+                        faulted: true,
+                        installed: Some(true),
+                        recheck_required: false,
+                    })
+                },
+                async |_| panic!("already reported"),
+                async |_| panic!("repair must fit without evicting another object"),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert!(matches_stamp(&dest, &stamp));
+        }
+        let usage = Usage::read(&store).await.unwrap();
+        assert_eq!((usage.objects, usage.bytes, usage.pending), (2, 32, false));
+        assert!(usage.with_addition(1, 32, 2).is_err());
     }
 
     #[tokio::test]
@@ -545,6 +704,7 @@ mod tests {
             bytes: 48,
             objects: 9,
             pending: true,
+            ..Usage::default()
         }
         .save(&store)
         .unwrap();

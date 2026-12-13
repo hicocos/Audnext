@@ -4,7 +4,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
     os::{
-        fd::{AsRawFd, FromRawFd},
+        fd::{AsRawFd, FromRawFd, OwnedFd},
         unix::{
             fs::{FileExt, OpenOptionsExt},
             net::UnixStream,
@@ -80,9 +80,23 @@ pub fn prepare(media: &Path) -> io::Result<Uuid> {
         }
     }
     File::open(&dir)?.sync_all()?;
-    fs::read_to_string(id_file)?
+    parse_id(&crate::local_file::read(&id_file, 128)?)
+}
+
+fn parse_id(bytes: &[u8]) -> io::Result<Uuid> {
+    std::str::from_utf8(bytes)
+        .map_err(io::Error::other)?
         .parse()
         .map_err(io::Error::other)
+}
+
+/// Reopen the marker by path on each probe. A running process can outlive
+/// the mount it prepared, even if the replacement has the same directories.
+pub(crate) async fn volume_matches(media: &Path, expected: Uuid) -> bool {
+    crate::local_file::read_async(directory(media).join("id"), 128)
+        .await
+        .and_then(|bytes| parse_id(&bytes))
+        .is_ok_and(|id| id == expected)
 }
 
 pub fn try_slot(media: &Path, slot: i16) -> io::Result<Option<File>> {
@@ -178,34 +192,64 @@ extern "C" fn stop_signal(_: libc::c_int) {
     SIGNALLED.store(true, Ordering::Relaxed);
 }
 
-// EOF also covers abrupt worker death. There is only one writer, and every
-// frame is a single absolute CLOCK_BOOTTIME deadline, including zero to stop.
-fn update_deadline(socket: &mut UnixStream, deadline: &mut u64) -> io::Result<()> {
-    let mut frame = [0; 8];
-    let read = unsafe {
-        libc::recv(
-            socket.as_raw_fd(),
-            frame.as_mut_ptr().cast(),
-            frame.len(),
-            libc::MSG_PEEK,
-        )
-    };
-    match read {
-        0 => *deadline = 0,
-        8 => {
-            socket.read_exact(&mut frame)?;
-            *deadline = u64::from_ne_bytes(frame);
-        }
-        n if n < 0 => {
-            let e = io::Error::last_os_error();
-            if !matches!(
-                e.kind(),
-                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-            ) {
-                return Err(e);
+// Each frame is one absolute CLOCK_BOOTTIME deadline, including zero to stop.
+// Keep partial frames across polls. EOF also covers abrupt worker death.
+#[derive(Default)]
+struct Frame {
+    bytes: [u8; 8],
+    filled: usize,
+}
+
+impl Frame {
+    fn read(&mut self, socket: &mut UnixStream, deadline: &mut u64) -> io::Result<()> {
+        match socket.read(&mut self.bytes[self.filled..]) {
+            Ok(0) => *deadline = 0,
+            Ok(n) => {
+                self.filled += n;
+                if self.filled == self.bytes.len() {
+                    *deadline = u64::from_ne_bytes(self.bytes);
+                    self.filled = 0;
+                }
             }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                ) => {}
+            Err(e) => return Err(e),
         }
-        _ => {}
+        Ok(())
+    }
+}
+
+fn child_descriptor(child: &std::process::Child) -> Option<OwnedFd> {
+    // The supervisor is the sole reaper. The PID cannot be reused until
+    // this child has been waited on. Some container profiles forbid pidfds.
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, child.id() as libc::pid_t, 0) };
+    (fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(fd as libc::c_int) })
+}
+
+fn wait_for_event(socket: &UnixStream, child: Option<&OwnedFd>) -> io::Result<()> {
+    // Wake immediately for authorization, lease changes, EOF or tool exit.
+    // The 10 ms cap preserves the original polling bound for process signals,
+    // absolute deadlines, and kernels without pidfd_open support.
+    let mut fds = [
+        libc::pollfd {
+            fd: socket.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: child.map_or(-1, AsRawFd::as_raw_fd),
+            events: libc::POLLIN,
+            revents: 0,
+        },
+    ];
+    if unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, 10) } < 0 {
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
     }
     Ok(())
 }
@@ -263,11 +307,12 @@ fn supervise(args: Vec<OsString>) -> io::Result<i32> {
     socket.write_all(b"L")?;
     socket.set_nonblocking(true)?;
     let handshake = clock_ms() + HANDSHAKE_MS;
+    let mut frame = Frame::default();
     let mut deadline = u64::MAX;
     while deadline == u64::MAX && clock_ms() < handshake && !SIGNALLED.load(Ordering::Relaxed) {
-        update_deadline(&mut socket, &mut deadline)?;
+        frame.read(&mut socket, &mut deadline)?;
         if deadline == u64::MAX {
-            thread::sleep(Duration::from_millis(10));
+            wait_for_event(&socket, None)?;
         }
     }
     if deadline == u64::MAX || deadline <= clock_ms() || SIGNALLED.load(Ordering::Relaxed) {
@@ -325,9 +370,10 @@ fn supervise(args: Vec<OsString>) -> io::Result<i32> {
     }
     let result = (|| {
         let mut child = command.spawn()?;
+        let descriptor = child_descriptor(&child);
         let limit = clock_ms() + timeout;
         loop {
-            update_deadline(&mut socket, &mut deadline)?;
+            frame.read(&mut socket, &mut deadline)?;
             let now = clock_ms();
             if now >= deadline || SIGNALLED.load(Ordering::Relaxed) {
                 break Ok(STOPPED);
@@ -338,7 +384,7 @@ fn supervise(args: Vec<OsString>) -> io::Result<i32> {
             if let Some(status) = child.try_wait()? {
                 break Ok(status.code().unwrap_or(SUPERVISOR_ERROR));
             }
-            thread::sleep(Duration::from_millis(10));
+            wait_for_event(&socket, descriptor.as_ref())?;
         }
     })();
     reap_tree(grace)?;

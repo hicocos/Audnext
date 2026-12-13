@@ -18,6 +18,8 @@
 
 对照资料见 [上游接口源码](https://github.com/advplyr/audiobookshelf/tree/1430c9fc642d586ff91c8d4cbed20aab2c47e473/server)和[官方移动端](https://github.com/advplyr/audiobookshelf-app)。
 
+[有声书识别与整理](../audiobook-scanning.md)介绍本地扫描规则。扫描不依赖兼容接口开关。兼容接口会返回已识别的出版信息、类型、系列卷序和章节。
+
 ## 登录和浏览
 
 `POST /abs/login` 接收 `username` 和 `password`。响应始终在 `user.accessToken` 返回访问令牌。带 `x-return-tokens: true` 登录时，`user.refreshToken` 包含刷新令牌，随后用 `x-refresh-token` 调用 `POST /abs/auth/refresh`。默认通过 `refresh_token` Cookie 返回刷新令牌，响应中的 `user.refreshToken` 为 `null`。发起基于 Cookie 的刷新和退出时，`Origin` 必须与部署配置完全一致。

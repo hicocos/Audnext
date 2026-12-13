@@ -20,7 +20,7 @@ from site_config import API_UID, EDGE_LOGS, EDGE_UID, GROUP, MEDIA, ROOT, WORKER
 SETUP = Path("/run/audiobook-setup")
 CUSTOM_TLS = Path("/run/audiobook-custom-tls")
 DB_ROLES = {"ab_owner": 4, "ab_api": 8, "ab_worker": 2}
-KEYS = ["postgres", *DB_ROLES, "mfa", "smtp"]
+KEYS = {"postgres", *DB_ROLES, "smtp"}
 PSQL = ["psql", "-X", "-w", "-q", "-v", "ON_ERROR_STOP=1"]
 API = ROOT / "bin/audiobook-api"
 
@@ -82,7 +82,7 @@ def read_credentials(path):
         values = json.loads(path.read_text())
     except (UnicodeError, json.JSONDecodeError):
         raise ValueError("invalid installation credentials") from None
-    if not isinstance(values, dict) or set(values) != set(KEYS):
+    if not isinstance(values, dict) or values.keys() - {"mfa"} != KEYS:
         raise ValueError("invalid installation credentials")
     return values
 
@@ -92,11 +92,10 @@ def prepare_credentials(postgres):
     if not seed.exists():
         if ((postgres / "pg-admin").exists() or (SETUP / "owner/dsn").exists()
                 or (SETUP / "api/dsn").exists() or (SETUP / "worker/dsn").exists()
-                or (SETUP / "api/mfa-key").exists() or (SETUP / "smtp/key").exists()):
+                or (SETUP / "smtp/key").exists()):
             raise ValueError("restore the persistent owner-secrets volume")
         generated = {role: secrets.token_hex(32) for role in ["postgres", *DB_ROLES]}
-        for key in ("mfa", "smtp"):
-            generated[key] = base64.urlsafe_b64encode(secrets.token_bytes(32)).rstrip(b"=").decode()
+        generated["smtp"] = base64.urlsafe_b64encode(secrets.token_bytes(32)).rstrip(b"=").decode()
         install_file(seed, json.dumps(generated).encode())
     values = read_credentials(seed)
 
@@ -107,9 +106,13 @@ def prepare_credentials(postgres):
         password = values[role]
         dsn = f"postgresql://{role}:{password}@db:5432/audiobook?sslmode=disable\n"
         install_file(SETUP / service / "dsn", dsn.encode(), uid, GROUP)
+    # The API volume is persistent. Keep the invite key independent of rotating
+    # database and SMTP passwords and out of both the worker and the database.
+    invite_key = SETUP / "api/invite-key"
+    if not invite_key.exists():
+        install_file(invite_key, (secrets.token_urlsafe(32) + "\n").encode(), API_UID, GROUP)
     owner_pgpass = f"db:5432:audiobook:ab_owner:{values['ab_owner']}\n"
     install_file(SETUP / "owner/pgpass", owner_pgpass.encode(), WORKER_UID, GROUP)
-    install_file(SETUP / "api/mfa-key", (values["mfa"] + "\n").encode(), API_UID, GROUP)
     install_file(SETUP / "smtp/key", (values["smtp"] + "\n").encode(), 0, GROUP, 0o440)
 
 

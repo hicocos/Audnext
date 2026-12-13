@@ -19,12 +19,12 @@ struct Playlist {
 impl Playlist {
     async fn read(dir: &Path) -> Result<Option<Self>> {
         let path = dir.join("encoder.m3u8");
-        let text = match tokio::fs::read_to_string(path).await {
-            Ok(text) if text.len() <= 512 * 1024 => text,
-            Ok(_) => return Err(Failure("DERIVED_LIMIT")),
+        let bytes = match crate::local_file::read_async(path, 512 * 1024).await {
+            Ok(bytes) => bytes,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error.into()),
         };
+        let text = std::str::from_utf8(&bytes).map_err(|_| Failure("DERIVED_INVALID_OUTPUT"))?;
         let mut lines = text.lines();
         if lines.next() != Some("#EXTM3U") {
             return Err(Failure("DERIVED_INVALID_OUTPUT"));
@@ -322,7 +322,7 @@ impl Attempt<'_> {
         let mut files = Vec::new();
         if stream.init.is_none() {
             let path = self.dir.join("init.mp4");
-            let data = limited(&path, INIT_LIMIT).await?;
+            let data = crate::local_file::read_async(&path, INIT_LIMIT as usize).await?;
             validate_init(&data)?;
             let verified = self.seal_part(path, &data, origin, INIT_LIMIT).await?;
             stream.init = Some(Init {
@@ -339,7 +339,7 @@ impl Attempt<'_> {
             .skip(stream.segments.len())
         {
             let path = self.dir.join(segment_name(index));
-            let data = limited(&path, PART_LIMIT).await?;
+            let data = crate::local_file::read_async(&path, PART_LIMIT as usize).await?;
             let (next, packets) = validate_fragment(&data, stream.next_tick, duration)?;
             // Each AAC-LC access unit from the fixed encoder decodes to
             // 1024 mono PCM samples at 16 bits, including the final frame.
@@ -386,18 +386,6 @@ impl Attempt<'_> {
             ..Publication::default()
         }))
     }
-}
-
-async fn limited(path: &Path, limit: u64) -> Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    tokio::fs::File::from_std(open(path).await?)
-        .take(limit + 1)
-        .read_to_end(&mut bytes)
-        .await?;
-    if bytes.len() as u64 > limit {
-        return Err(Failure("DERIVED_LIMIT"));
-    }
-    Ok(bytes)
 }
 
 fn boxes(mut data: &[u8]) -> Result<Vec<(&[u8], &[u8])>> {

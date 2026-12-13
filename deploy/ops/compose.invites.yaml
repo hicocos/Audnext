@@ -1,0 +1,11 @@
+# A stable key lets all API instances reproduce unused codes after a restart.
+services:
+  api:
+    environment:
+      AB_INVITE_KEY_FILE: /run/audiobook-secrets/invite-key
+    volumes:
+      - type: bind
+        source: ${AB_SECRET_ROOT:?secret directory}/invite-key
+        target: /run/audiobook-secrets/invite-key
+        read_only: true
+        bind: {create_host_path: false}

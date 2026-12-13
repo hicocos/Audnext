@@ -1,0 +1,399 @@
+.collection-page {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 1.5rem;
+}
+.collection-nav {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.625rem 1.5rem;
+  align-items: center;
+  border-bottom: 1px solid var(--glass-border-subtle);
+}
+.collection-nav a {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  color: var(--ink-secondary);
+  font-size: 0.94rem;
+  font-weight: 500;
+  padding: 0.55rem 0.25rem 0.975rem;
+}
+.collection-nav a[aria-current] {
+  color: var(--accent);
+}
+@media (hover: hover) and (pointer: fine) {
+  .collection-nav a:hover {
+    color: var(--accent);
+  }
+}
+.collection-nav a[aria-current] {
+  font-weight: 650;
+}
+.collection-nav a[aria-current]::after {
+  content: "";
+  height: 3px;
+  border-radius: 2rem;
+  background: currentColor;
+  position: absolute;
+  inset: auto 0 -1px;
+}
+.collection-manager {
+  min-width: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 1.5rem;
+  align-items: start;
+}
+.with-list-index {
+  grid-template-columns: minmax(0, 25%) minmax(0, 1fr);
+}
+.list-index {
+  display: grid;
+  gap: 0.35rem;
+  min-width: 0;
+}
+.list-index a {
+  display: flex;
+  align-items: center;
+  gap: 1rem;
+  padding: 0.875rem 1rem;
+  min-width: 0;
+  font-size: 0.9rem;
+  color: var(--ink-secondary);
+  border-radius: 0.875rem;
+}
+.list-index a[aria-current] {
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+@media (hover: hover) and (pointer: fine) {
+  .list-index a:hover {
+    color: var(--accent);
+    background: var(--accent-soft);
+  }
+}
+.list-index a[aria-current] {
+  font-weight: 650;
+}
+.list-entries > li {
+  display: flex;
+  align-items: center;
+  border-top: 1px solid var(--glass-border-subtle);
+  padding-block: 0.8rem;
+  gap: 1rem;
+}
+.list-entries > li:last-child {
+  padding-bottom: 0;
+}
+.list-entries > li > a {
+  flex: 1;
+  min-width: 0;
+  line-height: 1.55;
+  font-size: 0.95rem;
+  font-weight: 550;
+}
+@media (hover: hover) and (pointer: fine) {
+  .list-entries > li > a:hover {
+    color: var(--accent);
+  }
+}
+.list-number {
+  font-size: 0.8125rem;
+  color: var(--ink-muted);
+  font-variant-numeric: tabular-nums;
+}
+.entry-buttons {
+  display: flex;
+}
+@media (width < 50rem) {
+  .collection-manager {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 1rem;
+  }
+  .list-index {
+    display: flex;
+    flex-wrap: wrap;
+    max-height: 10rem;
+    overflow: auto;
+  }
+  .list-index a {
+    max-width: 100%;
+    padding: 0.7rem 0.85rem;
+    gap: 0.6rem;
+  }
+}
+@media (width < 40rem) {
+  .collection-nav {
+    gap: 0.2rem 0.65rem;
+    justify-content: space-between;
+  }
+  .collection-nav a {
+    font-size: 0.86rem;
+    padding-inline: 0.125rem;
+    gap: 0.3rem;
+  }
+  .collection-nav a svg,
+  .list-number {
+    display: none;
+  }
+  .collection-page {
+    gap: 1rem;
+  }
+  .list-entries > li {
+    gap: 0.35rem;
+    padding-block: 0.65rem;
+  }
+  .list-entries > li > a {
+    font-size: 0.875rem;
+  }
+  .entry-buttons .glass-button {
+    width: 2.45rem;
+    height: 2.6rem;
+  }
+}
+
+.collection-intro {
+  display: flex;
+  align-items: center;
+  gap: 0.95rem;
+  padding: 1.15rem;
+  border-radius: 1.1rem;
+  background: var(--accent-soft);
+}
+.collection-intro svg {
+  color: var(--accent);
+  flex-shrink: 0;
+}
+.collection-page > .glass-surface .list-entries > li:first-child {
+  border-top: 0;
+  padding-top: 0;
+}
+.entry-book {
+  display: flex;
+  align-items: center;
+  gap: 0.8rem;
+  min-height: var(--tap-dense);
+}
+.book-picker {
+  height: min(44rem, 94dvh);
+}
+.book-picker > .glass-scroll {
+  display: flex;
+  flex-direction: column;
+}
+.picker-books {
+  min-height: 7rem;
+  flex: 1;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+.picker-book {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  gap: 0.85rem;
+  padding: 0.675rem 0.55rem;
+  text-align: left;
+  border-radius: 0.85rem;
+}
+.picker-book:focus-visible {
+  outline-offset: -2px;
+}
+.picker-book:disabled {
+  color: var(--ink-muted);
+}
+.picker-book:disabled .book-cover {
+  opacity: 0.64;
+}
+.picker-count {
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+  height: 1.55rem;
+  width: 1.55rem;
+  border-radius: 50%;
+  border: 1px solid var(--input-border);
+  font-size: 0.8rem;
+  font-weight: 650;
+}
+.picker-book:enabled[aria-pressed="true"],
+.picker-book:enabled:active {
+  background-color: var(--accent-soft);
+}
+.picker-book[aria-pressed="true"] .picker-count {
+  background: var(--accent);
+  color: var(--paper);
+  border-color: transparent;
+}
+@media (hover: hover) and (pointer: fine) {
+  .picker-book:enabled:hover {
+    background: var(--glass-bg-subtle);
+  }
+}
+@media (width < 40rem) {
+  .entry-book {
+    gap: 0.625rem;
+  }
+  .entry-book .cover-xs {
+    width: 2.075rem;
+  }
+  .book-picker > .glass-scroll {
+    padding-block: 1rem;
+  }
+  .picker-book {
+    padding-inline: 0.25rem;
+  }
+}
+@media (width < 23rem) {
+  .entry-book .cover-xs {
+    display: none;
+  }
+}
+@media (height < 26rem) {
+  .book-picker > .glass-scroll {
+    padding-block: 0.4rem;
+  }
+  .picker-books {
+    min-height: 6rem;
+    overscroll-behavior: auto;
+  }
+}
+
+.listening-intro {
+  display: grid;
+  grid-template-columns: minmax(0, 7fr) minmax(0, 5fr);
+  width: min(100%, 56rem);
+  margin: 0 auto;
+  border-radius: 1.65rem;
+  overflow: hidden;
+  color: var(--ink-primary);
+  background: color-mix(in srgb, var(--paper) 60%, var(--canvas-bg-2));
+  box-shadow: var(--glass-shadow);
+}
+.listening-intro picture {
+  position: relative;
+  grid-area: 1/2;
+  min-height: 18rem;
+  background: var(--accent-soft);
+}
+.listening-intro img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: 50% 50%;
+}
+.listening-intro > div {
+  padding: clamp(1.75rem, 5vw, 3.5rem);
+  align-self: center;
+}
+.listening-intro h2 {
+  font-size: clamp(1.2rem, 2.4vw, 1.7rem);
+  font-weight: 680;
+}
+.listening-intro p {
+  margin: 0.625rem 0 1.4rem;
+  color: var(--ink-secondary);
+  font-size: 0.9375rem;
+  text-wrap: pretty;
+  line-height: 1.75;
+}
+.listening-intro a {
+  border-radius: 999px;
+  min-height: 44px;
+  padding-inline: 1.5rem;
+}
+@media (width < 40rem) {
+  .listening-intro {
+    display: block;
+    text-align: center;
+    max-width: 30rem;
+  }
+  .listening-intro picture {
+    display: block;
+    min-height: 0;
+    height: clamp(9.5rem, 47vw, 14rem);
+  }
+  .listening-intro > div {
+    padding: 1.5rem 1rem;
+  }
+  .listening-intro p {
+    text-wrap: balance;
+    font-size: 0.875rem;
+    margin: 0.475rem auto 1rem;
+    max-width: 22em;
+  }
+}
+
+@media (width < 40rem) and (height < 43rem) {
+  .listening-intro picture {
+    height: min(5.5rem, 15svh);
+  }
+  .listening-intro img {
+    object-position: 50% 43%;
+  }
+  .listening-intro > div {
+    padding: 0.875rem 0.75rem;
+  }
+  .listening-intro p {
+    margin: 0.25rem auto 0.625rem;
+  }
+}
+.list-entries > li > .tile-row {
+  flex: 1;
+  border-top: 0;
+  align-self: center;
+  gap: 0.35rem;
+}
+.list-entries .tile-row .book-list-item {
+  padding-block: 0;
+  gap: 0.55rem;
+}
+@container tile (width < 14rem) {
+  .list-entries .book-cover {
+    width: 2.75rem;
+  }
+  .list-entries .book-caption h3 {
+    font-size: 0.9375rem;
+  }
+}
+
+/* Preserve a readable title and separate touch targets at large text sizes. */
+@container reader (width < 20rem) {
+  .recent-entries > li {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+  .recent-entries .entry-book:has(~ button + button) {
+    grid-column: 1 / -1;
+  }
+  .recent-entries .entry-book + button:not(:last-child) {
+    justify-self: start;
+  }
+  .recent-entries .tile-row {
+    display: contents;
+  }
+  .recent-entries .tile-row .book-list-item {
+    grid-row: span 2;
+    padding-inline: 0;
+  }
+  .recent-entries .book-list-item .book-cover {
+    width: min(2.75rem, 48px);
+  }
+  .recent-entries .book-caption h3 {
+    font-size: 0.9375rem;
+  }
+  .recent-entries .book-duration,
+  .recent-entries .book-voices {
+    display: none;
+  }
+  .recent-entries .tile-row > .glass-button,
+  .recent-entries .remove-records {
+    justify-self: center;
+    min-width: 44px;
+    min-height: 44px;
+  }
+}

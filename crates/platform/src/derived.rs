@@ -5,6 +5,7 @@ pub(crate) mod store;
 
 use std::{
     env, fs,
+    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -62,12 +63,23 @@ impl Settings {
     pub(crate) fn from_env() -> Result<Self> {
         let path = env::var_os("AB_FFMPEG").unwrap_or_else(|| "ffmpeg".into());
         let ffmpeg = executable(PathBuf::from(&path)).unwrap_or_else(|| PathBuf::from(path));
-        let toolchain = fs::File::open(&ffmpeg).ok().and_then(|mut file| {
-            let mut hasher = Sha256::new();
-            std::io::copy(&mut file, &mut hasher).ok()?;
-            hasher.update(env::var("AB_TRANSCODE_TOOLCHAIN_REVISION").unwrap_or_default());
-            Some(scan::cover::path_hash(&hasher.finalize()))
-        });
+        let toolchain = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&ffmpeg)
+            .ok()
+            .and_then(|mut file| {
+                let metadata = file.metadata().ok()?;
+                if !metadata.is_file() {
+                    return None;
+                }
+                let mut hasher = Sha256::new();
+                if std::io::copy(&mut file, &mut hasher).ok()? != metadata.len() {
+                    return None;
+                }
+                hasher.update(env::var("AB_TRANSCODE_TOOLCHAIN_REVISION").unwrap_or_default());
+                Some(scan::cover::path_hash(&hasher.finalize()))
+            });
         Ok(Self {
             ffmpeg,
             toolchain,
@@ -171,6 +183,9 @@ async fn lane(
             }
             .await;
             if let Err(error) = result {
+                if matches!(error, Error::MediaStore) {
+                    runtime.set_worker_ready(false);
+                }
                 tracing::warn!(event = "derived_lane_error", cause = error.category());
             }
         }
@@ -240,6 +255,9 @@ async fn attempt(
         None => Ok(pipeline::Publication::default()),
     };
     let result = async {
+        // A replacement volume has different supervisor locks. Leave this
+        // attempt for expiry and recovery on the original volume.
+        job.check_volume(&settings.media).await?;
         let Some(_slot) = process::try_job_slots(&settings.media, job.slot).map_err(|_| Error::MediaStore)? else {
             return Err(Error::Conflict);
         };
@@ -278,6 +296,7 @@ async fn attempt(
                 .bind(job.job_id).fetch_one(&mut *tx).await?,
         };
         let counts = Counts { processed, ..Counts::default() };
+        job.check_volume(&settings.media).await?;
         let state = execution::finish_in(&mut tx, job, settings.policy, error, &counts).await?;
         tx.commit().await?;
         tracing::info!(event="derived_settled", job_id=%job.job_id, generation=job.generation, state, error_code=error);
@@ -322,6 +341,7 @@ async fn monitor(
         let remaining = Duration::from_millis(lease.borrow().saturating_sub(now));
         let renew = remaining <= policy.lease * 2 / 3;
         let result = tokio::time::timeout(remaining, async {
+            job.check_volume(&runtime.derived().media).await?;
             if renew {
                 execution::renew(runtime.pg(), job, policy)
                     .await
@@ -338,6 +358,11 @@ async fn monitor(
                 }
             }
             Ok(Err(Error::Database(_))) => {}
+            Ok(Err(Error::MediaStore)) => {
+                runtime.set_worker_ready(false);
+                tracing::warn!(event="derived_volume_changed", job_id=%job.job_id);
+                break;
+            }
             _ => break,
         }
     }

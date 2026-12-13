@@ -9,6 +9,8 @@ use prometheus::{
 pub struct Metrics {
     registry: Registry,
     requests: IntCounterVec,
+    unavailable: IntCounterVec,
+    thumbnails: IntCounterVec,
     request_time: HistogramVec,
     pool_wait: HistogramVec,
     sql_time: HistogramVec,
@@ -40,6 +42,20 @@ impl Metrics {
             requests: IntCounterVec::new(
                 opts!("ab_http_requests_total", "Completed HTTP requests"),
                 &["route", "result"],
+            )?,
+            unavailable: IntCounterVec::new(
+                opts!(
+                    "ab_http_unavailable_total",
+                    "HTTP 503 responses by internal failure category"
+                ),
+                &["cause"],
+            )?,
+            thumbnails: IntCounterVec::new(
+                opts!(
+                    "ab_cover_requests_total",
+                    "Authorized thumbnail cache lookups"
+                ),
+                &["result"],
             )?,
             request_time: HistogramVec::new(
                 histogram_opts!(
@@ -124,6 +140,12 @@ impl Metrics {
             .register(Box::new(metrics.requests.clone()))?;
         metrics
             .registry
+            .register(Box::new(metrics.unavailable.clone()))?;
+        metrics
+            .registry
+            .register(Box::new(metrics.thumbnails.clone()))?;
+        metrics
+            .registry
             .register(Box::new(metrics.request_time.clone()))?;
         metrics
             .registry
@@ -184,6 +206,14 @@ impl Metrics {
         self.request_time
             .with_label_values(&[route, result])
             .observe(duration.as_secs_f64());
+    }
+
+    pub(crate) fn unavailable(&self, cause: &'static str) {
+        self.unavailable.with_label_values(&[cause]).inc();
+    }
+
+    pub(crate) fn thumbnail(&self, result: &'static str) {
+        self.thumbnails.with_label_values(&[result]).inc();
     }
 
     pub fn acquire(&self, result: &str, duration: Duration) {

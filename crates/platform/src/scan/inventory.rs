@@ -7,7 +7,7 @@ use tokio::sync::watch;
 use super::{
     MoveEvidence, StagedGroup,
     execution::{Execution, guard},
-    files::{self, DirectoryReader, Entry, Root},
+    files::{self, DirectoryReader, Entry, Inventory, Root},
     previous_names_released, sources_match,
     store::{FileDiagnostics, guard_root},
 };
@@ -357,16 +357,30 @@ impl Checkpoint<'_> {
             .bind(self.root.root_id)
             .execute(&mut *tx)
             .await?;
+        // ABS roots contain independent files. Elsewhere the first folder
+        // containing audio owns its subtree, including numbered discs. Build
+        // the candidate set before walking it so getdents order never matters.
         sqlx::query(
-            "INSERT INTO scan_inventory_groups(job_id,root_id,dir_id,group_path,leaf_name,path_hash)
+            "WITH RECURSIVE candidates AS MATERIALIZED (
+                SELECT DISTINCT CASE WHEN d.depth>1 AND d.name ~* '^(cd|disc|disk)[[:space:]]*[0-9]{1,3}$'
+                               THEN d.parent_id ELSE d.dir_id END AS dir_id
+                FROM scan_inventory_dirs d
+                WHERE d.job_id=$1 AND d.root_id=$2 AND d.parent_id IS NOT NULL
+                  AND EXISTS (SELECT FROM scan_inventory_tracks t WHERE t.dir_id=d.dir_id)
+             ), walk(dir_id) AS (
+                SELECT dir_id FROM scan_inventory_dirs WHERE job_id=$1 AND root_id=$2 AND parent_id IS NULL
+                UNION ALL
+                SELECT d.dir_id FROM walk w JOIN scan_inventory_dirs d ON d.parent_id=w.dir_id
+                WHERE NOT EXISTS (SELECT FROM candidates c WHERE c.dir_id=w.dir_id)
+             )
+             INSERT INTO scan_inventory_groups(job_id,root_id,dir_id,group_path,leaf_name,path_hash)
              SELECT $1,$2,dir_id,path,leaf,sha256(convert_to(path,'UTF8')) FROM (
                 SELECT d.dir_id,t.name AS path,t.name AS leaf FROM scan_inventory_dirs d
                   JOIN scan_inventory_tracks t USING(dir_id)
                   WHERE d.job_id=$1 AND d.root_id=$2 AND d.parent_id IS NULL
                 UNION ALL
-                SELECT d.dir_id,d.path,NULL FROM scan_inventory_dirs d
-                  WHERE d.job_id=$1 AND d.root_id=$2 AND d.parent_id IS NOT NULL
-                    AND EXISTS (SELECT FROM scan_inventory_tracks t WHERE t.dir_id=d.dir_id)
+                SELECT d.dir_id,d.path,NULL FROM walk JOIN candidates USING(dir_id)
+                  JOIN scan_inventory_dirs d USING(dir_id)
              ) observed ORDER BY path COLLATE \"C\"")
             .bind(self.job.job_id).bind(self.root.root_id).execute(&mut *tx).await?;
         let tracks = sqlx::query_scalar(
@@ -400,35 +414,53 @@ impl Checkpoint<'_> {
         .await?)
     }
 
-    pub async fn tracks(self, group: &Group, limit: usize) -> Result<Vec<String>, Error> {
+    pub async fn book(self, group: &Group, limit: usize) -> Result<Inventory, Error> {
         if let Some(leaf) = &group.leaf_name {
-            return Ok(vec![leaf.clone()]);
+            return Ok(Inventory {
+                group: group.group_path.clone(),
+                paths: vec![leaf.clone()],
+                directories: vec![(group.directory.clone(), group.stamp.clone())],
+                total: 1,
+            });
         }
         let mut conn = self.pg.acquire_for_scan().await?;
-        let mut tracks = sqlx::query_scalar(
-            "SELECT $2||'/'||name FROM scan_inventory_tracks
-             WHERE dir_id=$1 ORDER BY name LIMIT $3",
+        let members: Vec<(i64, String, String)> = sqlx::query_as(
+            "WITH RECURSIVE members AS (
+                SELECT dir_id,path,stamp FROM scan_inventory_dirs WHERE dir_id=$1
+                UNION ALL SELECT d.dir_id,d.path,d.stamp FROM members m
+                    JOIN scan_inventory_dirs d ON d.parent_id=m.dir_id
+             ) SELECT dir_id,path,stamp FROM members ORDER BY path COLLATE \"C\"",
         )
         .bind(group.dir_id)
-        .bind(&group.directory)
-        .bind(limit as i64)
         .fetch_all(&mut *conn)
         .await?;
-        files::sort_tracks(&mut tracks);
-        Ok(tracks)
-    }
-
-    pub async fn track_count(self, group: &Group, loaded: usize, max: usize) -> Result<i64, Error> {
-        if loaded <= max {
-            return Ok(loaded as i64);
-        }
-        let mut conn = self.pg.acquire_for_scan().await?;
-        Ok(
-            sqlx::query_scalar("SELECT count(*) FROM scan_inventory_tracks WHERE dir_id=$1")
-                .bind(group.dir_id)
-                .fetch_one(&mut *conn)
-                .await?,
+        let ids: Vec<_> = members.iter().map(|m| m.0).collect();
+        let mut paths: Vec<String> = sqlx::query_scalar(
+            "SELECT d.path||'/'||t.name FROM scan_inventory_tracks t JOIN scan_inventory_dirs d USING(dir_id)
+             WHERE t.dir_id=ANY($1) ORDER BY d.path COLLATE \"C\",t.name LIMIT $2",
         )
+        .bind(&ids)
+        .bind(limit as i64 + 1)
+        .fetch_all(&mut *conn)
+        .await?;
+        let total = if paths.len() <= limit {
+            paths.len() as i64
+        } else {
+            sqlx::query_scalar("SELECT count(*) FROM scan_inventory_tracks WHERE dir_id=ANY($1)")
+                .bind(&ids)
+                .fetch_one(&mut *conn)
+                .await?
+        };
+        files::sort_tracks(&mut paths);
+        Ok(Inventory {
+            group: group.group_path.clone(),
+            directories: members
+                .into_iter()
+                .map(|(_, path, stamp)| (path, stamp))
+                .collect(),
+            paths,
+            total,
+        })
     }
 
     pub async fn stage(
@@ -643,8 +675,13 @@ impl MoveRow {
                 pin,
                 &self.ordered_files,
                 &self.evidence.stamps,
-                self.evidence.sidecar.as_ref(),
+                &self.evidence.sidecars,
             )
+            && self
+                .evidence
+                .directories
+                .iter()
+                .all(|(path, stamp)| files::directory_matches(pin, path, stamp))
             && self
                 .old_dir
                 .as_deref()

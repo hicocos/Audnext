@@ -14,10 +14,8 @@ use tokio::sync::Semaphore;
 use uuid::Uuid;
 
 use super::{Problem, Runtime, abs, accounts, books, catalog, listening, playback};
-use crate::pg::identity::{
-    self, Credential, CredentialKind, Issued, Principal, Transport, WebPasswordOnly,
-};
-use crate::pg::{self, mfa, plugins};
+use crate::pg::identity::{self, Credential, CredentialKind, Issued, Principal, Transport};
+use crate::pg::{self, plugins};
 
 const ACCESS_COOKIE: &str = "__Secure-audiobook-access";
 const REFRESH_COOKIE: &str = "__Secure-audiobook-refresh";
@@ -28,24 +26,35 @@ const REFRESH_PATH: &str = "/api/v1/auth/refresh";
 pub(super) struct Api {
     pub runtime: Runtime,
     origin: Arc<str>,
+    pub(super) invite_key: Arc<ring::hmac::Key>,
+    pub(super) geetest: Arc<super::geetest::Service>,
+    pub(super) reporting_zones: Arc<pg::operations::ReportingZones>,
     passwords: Arc<Semaphore>,
     dummy_hash: Arc<str>,
-    pub(super) mfa: Option<Arc<mfa::Key>>,
-    web_password_only: Option<WebPasswordOnly>,
     audiobookshelf: bool,
 }
 
 pub(super) fn routes(runtime: Runtime, origin: String) -> anyhow::Result<Router> {
     let config = runtime.config();
+    let invite_secret = crate::config::secret_key("AB_INVITE_KEY_FILE")?;
+    let geetest = super::geetest::Service::new(invite_secret.as_ref())?;
+    let invite_key = match invite_secret {
+        Some(bytes) => ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &bytes),
+        None => {
+            tracing::warn!(
+                "AB_INVITE_KEY_FILE unset. Issued codes still work after restart but cannot be copied again."
+            );
+            ring::hmac::Key::generate(ring::hmac::HMAC_SHA256, &ring::rand::SystemRandom::new())
+                .map_err(|_| anyhow::anyhow!("could not generate invitation signing key"))?
+        }
+    };
     let api = Api {
+        geetest,
+        reporting_zones: Arc::default(),
+        invite_key: Arc::new(invite_key),
         origin: origin.into(),
         passwords: Arc::new(Semaphore::new(config.password_jobs)),
         dummy_hash: identity::hash_password(b"unused dummy account")?.into(),
-        mfa: std::env::var_os("AB_MFA_KEY_FILE")
-            .map(|file| mfa::Key::from_file(std::path::Path::new(&file)))
-            .transpose()?
-            .map(Arc::new),
-        web_password_only: web_password_only_from_env()?,
         audiobookshelf: false,
         runtime: runtime.clone(),
     };
@@ -53,54 +62,42 @@ pub(super) fn routes(runtime: Runtime, origin: String) -> anyhow::Result<Router>
         .route("/api/v1/auth/login", post(login))
         .route("/api/v1/auth/refresh", post(refresh))
         .route("/api/v1/auth/logout", post(logout))
-        .route("/api/v1/devices", get(catalog::devices))
+        .route(
+            "/api/v1/devices",
+            get(catalog::devices).delete(catalog::clear_devices),
+        )
+        .route(
+            "/api/v1/devices/{device_id}",
+            axum::routing::delete(catalog::remove_device),
+        )
         .route("/api/v1/devices/{device_id}/revoke", post(catalog::revoke))
         .route("/api/v1/libraries", get(catalog::libraries))
         .route("/api/v1/libraries/{library_id}", get(catalog::library))
         .route("/api/v1/ops/maintenance", get(maintenance))
         .route("/metrics", get(metrics))
         .merge(accounts::routes())
+        .merge(super::geetest::routes())
         .merge(books::routes(crate::scan::max_queue()?))
         .merge(playback::routes())
         .merge(listening::routes())
         .merge(super::plugin_packages::routes())
         .method_not_allowed_fallback(|| async { Problem::Invalid })
         .nest("/abs", abs::routes(api.clone()))
-        .layer(axum::Extension(books::BodyBudget(config.body_limit)))
+        .layer(axum::Extension(super::input::BodyBudget(config.body_limit)))
         .layer(DefaultBodyLimit::max(config.body_limit))
         .with_state(api))
-}
-
-fn web_password_only_from_env() -> anyhow::Result<Option<WebPasswordOnly>> {
-    const NAME: &str = "AB_WEB_PASSWORD_ONLY_OPERATOR";
-    let value = match std::env::var(NAME) {
-        Ok(value) => value,
-        Err(std::env::VarError::NotPresent) => return Ok(None),
-        Err(error) => return Err(anyhow::anyhow!("{NAME}: {error}")),
-    };
-    let policy = value
-        .split_once(':')
-        .and_then(|(operator, activation)| {
-            Some(WebPasswordOnly {
-                operator: uuid(operator).ok()?,
-                activation: uuid(activation).ok()?,
-            })
-        })
-        .filter(|policy| !policy.operator.is_nil() && !policy.activation.is_nil())
-        .ok_or_else(|| anyhow::anyhow!("{NAME} must contain operator UUID:activation UUID"))?;
-    Ok(Some(policy))
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Login {
+    geetest: Option<crate::http::geetest::Proof>,
     username: String,
     password: String,
     transport: Transport,
     device_name: String,
     #[serde(default, deserialize_with = "present_string")]
     device_id: Option<String>,
-    second_factor: Option<String>,
 }
 
 fn present_string<'de, D: Deserializer<'de>>(de: D) -> Result<Option<String>, D::Error> {
@@ -134,15 +131,26 @@ async fn login(State(api): State<Api>, request: Request) -> Result<Response, Pro
         .map(uuid)
         .transpose()
         .map_err(|_| Problem::InvalidFields)?;
-    if input
-        .second_factor
-        .as_ref()
-        .is_some_and(|code| code.len() != 6 || !code.bytes().all(|byte| byte.is_ascii_digit()))
-    {
-        return Err(Problem::InvalidFields);
-    }
-    api.budget("login", &input.username).await?;
-    let account = api.verify(&input.username, input.password).await?;
+    let account = api
+        .guarded_password("login", &input.username, input.password, input.geetest)
+        .await?;
+    issue_session(
+        &api,
+        &account,
+        device_id,
+        &input.device_name,
+        input.transport,
+    )
+    .await
+}
+
+pub(super) async fn issue_session(
+    api: &Api,
+    account: &identity::Account,
+    device_id: Option<Uuid>,
+    device_name: &str,
+    transport: Transport,
+) -> Result<Response, Problem> {
     let pg = api.runtime.pg();
     let ttl = api.runtime.config();
     let mut conn = pg.acquire().await?;
@@ -152,15 +160,12 @@ async fn login(State(api): State<Api>, request: Request) -> Result<Response, Pro
             identity::login(
                 &mut conn,
                 identity::SignIn {
-                    account: &account,
+                    account,
                     device_id,
-                    device_name: &input.device_name,
-                    channel: identity::SignInChannel::Native(input.transport),
+                    device_name,
+                    channel: identity::SignInChannel::Native(transport),
                     access_ttl: ttl.access_ttl,
                     family_ttl: ttl.refresh_ttl,
-                    second_factor: input.second_factor.as_deref(),
-                    mfa: api.mfa.as_deref(),
-                    web_password_only: api.web_password_only,
                 },
             ),
         )
@@ -174,17 +179,7 @@ async fn refresh(State(api): State<Api>, request: Request) -> Result<Response, P
     check_encoding(headers)?;
     let cookie = cookie(headers, REFRESH_COOKIE)?;
     let origin_matches = api.check_origin(headers);
-    let bytes = axum::body::to_bytes(body, api.runtime.config().body_limit)
-        .await
-        .map_err(|error| {
-            if std::error::Error::source(&error)
-                .is_some_and(|source| source.is::<http_body_util::LengthLimitError>())
-            {
-                Problem::TooLarge
-            } else {
-                Problem::Invalid
-            }
-        })?;
+    let bytes = super::input::bytes(body, api.runtime.config().body_limit).await?;
     if headers.contains_key(header::AUTHORIZATION) || (cookie.is_some() && !bytes.is_empty()) {
         return Err(Problem::Invalid);
     }
@@ -205,7 +200,7 @@ async fn refresh(State(api): State<Api>, request: Request) -> Result<Response, P
             (Transport::Bearer, input.refresh_token)
         }
     };
-    let credential = api.session_credential(transport, &value)?;
+    let credential = session_credential(transport, &value)?;
     let pg = api.runtime.pg();
     let ttl = api.runtime.config().access_ttl;
     let mut conn = pg.acquire().await?;
@@ -296,15 +291,46 @@ impl Api {
         self
     }
 
-    pub(super) async fn budget(&self, lane: &str, identity: &str) -> Result<(), Problem> {
-        let mut conn = self.runtime.pg().acquire().await?;
-        Ok(pg::accounts::auth_budget(&mut conn, lane, identity).await?)
+    // A login must not reveal operator names. When a challenge is required,
+    // a wrong operator password, a reader and an unknown name all get the
+    // same challenge. Only a verified, active operator can skip it.
+    pub(super) async fn guarded_password(
+        &self,
+        lane: &str,
+        username: &str,
+        password: String,
+        proof: Option<super::geetest::Proof>,
+    ) -> Result<identity::Account, Problem> {
+        match self
+            .guard(super::geetest::Scene::Login, lane, username, proof)
+            .await
+        {
+            Err(challenge @ Problem::Domain(_, "GEETEST_REQUIRED", _)) => {
+                match self.verify_account(username, password, true).await {
+                    Err(Problem::Unauthorized) => Err(challenge),
+                    result => result,
+                }
+            }
+            result => {
+                result?;
+                self.verify(username, password).await
+            }
+        }
     }
 
     pub(super) async fn verify(
         &self,
         username: &str,
         password: String,
+    ) -> Result<identity::Account, Problem> {
+        self.verify_account(username, password, false).await
+    }
+
+    async fn verify_account(
+        &self,
+        username: &str,
+        password: String,
+        operator_only: bool,
     ) -> Result<identity::Account, Problem> {
         let permit = self
             .passwords
@@ -317,6 +343,7 @@ impl Api {
             pg.measure("account", identity::account(&mut conn, username))
                 .await?
         };
+        let account = account.filter(|a| !operator_only || a.is_operator);
         let hash: Arc<str> = account.as_ref().map_or_else(
             || self.dummy_hash.clone(),
             |account| account.password_hash.as_str().into(),
@@ -392,25 +419,8 @@ impl Api {
         if self.audiobookshelf {
             audiobookshelf_credential(value)
         } else {
-            self.session_credential(transport, value)
+            session_credential(transport, value)
         }
-    }
-
-    fn session_credential(&self, transport: Transport, value: &str) -> Result<Credential, Problem> {
-        let (kind, token) = if transport == Transport::Web
-            && let Some(policy) = self.web_password_only
-            && let Some(token) = value.strip_prefix(&policy.cookie_prefix())
-        {
-            (CredentialKind::WebPasswordOnly(policy), token)
-        } else {
-            (CredentialKind::Standard(transport), value)
-        };
-        check_credential_token(token)?;
-        // Include the prefix in the digest so stripping it or changing its activation never works.
-        Ok(Credential {
-            kind,
-            hash: identity::digest(value),
-        })
     }
 
     pub(super) async fn lock_write(
@@ -418,14 +428,20 @@ impl Api {
         conn: &mut sqlx::PgConnection,
         headers: &HeaderMap,
         principal: &Principal,
-    ) -> Result<(), Problem> {
+    ) -> Result<Principal, Problem> {
         let credential = self.credential(headers, true, false)?;
         if self.audiobookshelf {
             plugins::lock_enabled(conn, plugins::AUDIOBOOKSHELF).await?;
         }
         pg::accounts::lock_user(conn, principal.user_id).await?;
-        self.authenticate_credential(conn, &credential).await?;
-        Ok(())
+        let current = self.authenticate_credential(conn, &credential).await?;
+        if current.user_id != principal.user_id
+            || current.device_id != principal.device_id
+            || current.family_id != principal.family_id
+        {
+            return Err(Problem::Unauthorized);
+        }
+        Ok(current)
     }
 
     pub(super) async fn authenticate_credential(
@@ -520,6 +536,14 @@ pub(super) fn check_encoding(headers: &HeaderMap) -> Result<(), Problem> {
 pub(super) fn credential_digest(value: &str) -> Result<[u8; 32], Problem> {
     check_credential_token(value)?;
     Ok(identity::digest(value))
+}
+
+fn session_credential(transport: Transport, value: &str) -> Result<Credential, Problem> {
+    check_credential_token(value)?;
+    Ok(Credential {
+        kind: CredentialKind::Standard(transport),
+        hash: identity::digest(value),
+    })
 }
 
 pub(super) fn audiobookshelf_credential(value: &str) -> Result<Credential, Problem> {

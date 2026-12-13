@@ -3,13 +3,40 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use sqlx::{PgConnection, types::Json};
+use sqlx::{Connection, PgConnection, Postgres, Transaction, types::Json};
 use unicode_normalization::UnicodeNormalization;
 use uuid::Uuid;
 
 use super::Error;
 
 pub const MAX_SAFE: i64 = 9_007_199_254_740_991;
+
+/// Keep authorization, cursor validation and hydration on one snapshot.
+/// Bound parameters can radically change the best plan (e.g. one author
+/// vs. the entire library). Send both settings in the same round trip.
+pub(crate) async fn read_snapshot(
+    conn: &mut PgConnection,
+) -> Result<Transaction<'_, Postgres>, Error> {
+    Ok(conn
+        .begin_with(
+            "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;
+             SET LOCAL plan_cache_mode = force_custom_plan",
+        )
+        .await?)
+}
+
+/// Shared literal search for native and ABS queries (item alias i, term $3).
+/// A newline cannot bridge two fields for single-line terms. If the literal
+/// contains a newline, check each field individually to preserve boundaries.
+pub(crate) fn literal_predicate(term: Option<&str>) -> &'static str {
+    match term {
+        None => "true",
+        Some(text) if text.contains('\n') => {
+            "EXISTS (SELECT FROM unnest(i.search_fields) field WHERE strpos(field,$3)>0)"
+        }
+        Some(_) => r"strpos(array_to_string(i.search_fields,E'\n'),$3)>0",
+    }
+}
 
 pub fn normalized(text: &str) -> String {
     let nfc: String = text.nfc().collect();
@@ -89,13 +116,81 @@ impl Fields {
     }
 }
 
+/// Additional book data from a scan. Keep it separate from the editable
+/// Fields contract and never expose arbitrary source tags or file paths.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Bibliography {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subtitle: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub published_year: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub published_date: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub publisher: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub isbn: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub asin: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub explicit: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub abridged: Option<bool>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub genres: Vec<String>,
+}
+
+impl Bibliography {
+    fn is_empty(&self) -> bool {
+        self == &Self::default()
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct Metadata {
     pub fields: Fields,
     pub sources: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Bibliography::is_empty")]
+    pub bibliography: Bibliography,
+    /// ABS accepts sequences such as "0.5" or "1a". Preserve the original
+    /// even when the native integer volume cannot represent it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub sequences: BTreeMap<String, String>,
 }
 
 impl Metadata {
+    pub fn overlay_scan(&mut self, input: Metadata, source: &str) {
+        if input.fields.series.is_some() {
+            self.sequences = input.sequences;
+        }
+        self.overlay(input.fields, source);
+        macro_rules! detail {
+            ($name:ident) => {
+                if input.bibliography.$name.is_some() {
+                    self.bibliography.$name = input.bibliography.$name;
+                    self.sources.insert(stringify!($name).into(), source.into());
+                }
+            };
+        }
+        detail!(subtitle);
+        detail!(published_year);
+        detail!(published_date);
+        detail!(publisher);
+        detail!(language);
+        detail!(isbn);
+        detail!(asin);
+        detail!(explicit);
+        detail!(abridged);
+        if !input.bibliography.genres.is_empty() {
+            self.bibliography.genres = input.bibliography.genres;
+            self.sources.insert("genres".into(), source.into());
+        }
+        self.sources.extend(input.sources);
+    }
+
     pub fn overlay(&mut self, input: Fields, source: &str) {
         macro_rules! field {
             ($name:ident) => {
@@ -121,66 +216,97 @@ pub struct Projection {
     pub key: String,
     pub search: Vec<String>,
     pub entities: Vec<Uuid>,
+    pub volumes: Vec<Option<i32>>,
+}
+
+fn volume(sequence: &str) -> Option<i32> {
+    let n: i32 = sequence.parse().ok()?;
+    (1..=1_000_000).contains(&n).then_some(n)
+}
+
+impl Metadata {
+    /// The title must stay first for discovery ranking. A tags-only batch
+    /// updates this document without resolving or touching entity rows.
+    pub(crate) fn search_fields(&self) -> Result<Vec<String>, Error> {
+        let title = self.fields.title.as_deref().ok_or(Error::Schema)?;
+        let mut search = vec![normalized(title)];
+        for (_, names) in self.fields.lists() {
+            search.extend(names.iter().map(|name| normalized(name)));
+        }
+        for names in [&self.fields.tags, &self.fields.aliases]
+            .into_iter()
+            .flatten()
+        {
+            search.extend(names.iter().map(|name| normalized(name)));
+        }
+        // Split subtitles and genres remain searchable even when not in tags.
+        for field in self
+            .bibliography
+            .subtitle
+            .iter()
+            .chain(&self.bibliography.genres)
+        {
+            let field = normalized(field);
+            if !search.contains(&field) {
+                search.push(field);
+            }
+        }
+        Ok(search)
+    }
 }
 
 pub async fn project(
     conn: &mut PgConnection,
-    metadata: Metadata,
+    mut metadata: Metadata,
     overrides: Fields,
 ) -> Result<Projection, Error> {
-    let mut display = metadata;
-    display.overlay(overrides, "manual");
-    let title = display.fields.title.clone().ok_or(Error::Schema)?;
-    let key = normalized(&title);
-    let mut search = vec![key.clone()];
-    let mut entities = Vec::new();
-    for (kind, names) in display.fields.lists() {
-        for name in names {
-            search.push(normalized(name));
-            let existing = sqlx::query_scalar(
-                "SELECT entity_id FROM named_entities WHERE kind=$1 AND name=$2",
-            )
-            .bind(kind)
-            .bind(name)
-            .fetch_optional(&mut *conn)
-            .await?;
-            let id = match existing {
-                Some(id) => id,
-                None => {
-                    sqlx::query_scalar(
-                        "INSERT INTO named_entities(kind,name) VALUES($1,$2)
-                     ON CONFLICT(kind,name) DO UPDATE SET name=excluded.name RETURNING entity_id",
-                    )
-                    .bind(kind)
-                    .bind(name)
-                    .fetch_one(&mut *conn)
-                    .await?
-                }
-            };
-            entities.push(id);
+    metadata.overlay(overrides, "manual");
+    let search = metadata.search_fields()?;
+    let mut kinds = Vec::new();
+    let mut names = Vec::new();
+    let mut volumes = Vec::new();
+    for (kind, entries) in metadata.fields.lists() {
+        for name in entries {
+            kinds.push(kind);
+            names.push(name.as_str());
+            volumes.push(if kind == "series" {
+                metadata.sequences.get(name).and_then(|v| volume(v))
+            } else {
+                None
+            });
         }
     }
-    search.extend(
-        display
-            .fields
-            .tags
-            .into_iter()
-            .flatten()
-            .map(|tag| normalized(&tag)),
-    );
-    search.extend(
-        display
-            .fields
-            .aliases
-            .into_iter()
-            .flatten()
-            .map(|name| normalized(&name)),
-    );
+    let entities = if names.is_empty() {
+        Vec::new()
+    } else {
+        // Only insert absent names. Order competing inserts consistently and
+        // use RETURNING for a concurrent first writer invisible to our snapshot.
+        // Restore input order so the parallel volume array stays aligned.
+        sqlx::query_scalar(
+            "WITH wanted AS MATERIALIZED (
+                 SELECT w.kind,w.name,w.ord,n.entity_id
+                 FROM unnest($1::text[],$2::text[]) WITH ORDINALITY AS w(kind,name,ord)
+                 LEFT JOIN named_entities n USING(kind,name)
+             ), created AS (
+                 INSERT INTO named_entities(kind,name)
+                 SELECT DISTINCT kind,name FROM wanted WHERE entity_id IS NULL ORDER BY kind,name
+                 ON CONFLICT(kind,name) DO UPDATE SET name=excluded.name
+                 RETURNING kind,name,entity_id
+             )
+             SELECT coalesce(w.entity_id,c.entity_id)
+             FROM wanted w LEFT JOIN created c USING(kind,name) ORDER BY w.ord",
+        )
+        .bind(kinds)
+        .bind(names)
+        .fetch_all(conn)
+        .await?
+    };
     Ok(Projection {
-        title,
-        key,
+        title: metadata.fields.title.ok_or(Error::Schema)?,
+        key: search[0].clone(),
         search,
         entities,
+        volumes,
     })
 }
 
@@ -188,17 +314,23 @@ pub async fn set_entities(
     conn: &mut PgConnection,
     item: Uuid,
     entities: &[Uuid],
+    volumes: &[Option<i32>],
 ) -> Result<(), Error> {
-    sqlx::query("DELETE FROM item_entities WHERE item_id=$1 AND NOT(entity_id=ANY($2))")
-        .bind(item)
-        .bind(entities)
-        .execute(&mut *conn)
-        .await?;
-    sqlx::query("INSERT INTO item_entities(item_id,entity_id) SELECT $1, unnest($2::uuid[]) ON CONFLICT DO NOTHING")
-        .bind(item)
-        .bind(entities)
-        .execute(conn)
-        .await?;
+    // Removed and retained IDs are disjoint, including an empty replacement.
+    sqlx::query(
+        "WITH removed AS (
+            DELETE FROM item_entities WHERE item_id=$1 AND NOT(entity_id=ANY($2))
+         )
+         INSERT INTO item_entities(item_id,entity_id,volume)
+         SELECT $1,* FROM unnest($2::uuid[],$3::int[])
+         ON CONFLICT(item_id,entity_id) DO UPDATE SET volume=excluded.volume
+         WHERE NOT item_entities.volume_manual AND item_entities.volume IS DISTINCT FROM excluded.volume",
+    )
+    .bind(item)
+    .bind(entities)
+    .bind(volumes)
+    .execute(conn)
+    .await?;
     Ok(())
 }
 
@@ -223,28 +355,45 @@ pub async fn authorized_library(
     }
 }
 
-pub const ITEM_VIEW: &str = "
-    SELECT i.item_id, i.library_id, i.revision, i.title, i.title_key,
-           CASE WHEN health.reason='available' THEN 'available'
-                WHEN health.reason IN ('processing','snapshot_unverified') THEN 'processing'
-                ELSE 'unavailable' END AS availability,
-           health.reason AS status_reason, i.version_id AS media_version_id, v.duration_ms, i.cover_id
-    FROM catalog_items i
-    LEFT JOIN scan_locations l ON l.item_id=i.item_id
-    LEFT JOIN library_roots r USING(root_id)
-    LEFT JOIN media_versions v ON v.version_id=i.version_id
-    LEFT JOIN media_version_snapshot_states snapshot ON snapshot.version_id=i.version_id
-    CROSS JOIN LATERAL (
-        SELECT CASE WHEN snapshot.state='faulted' THEN 'playback_unavailable'
-                    WHEN i.snapshot_only AND snapshot.state='installed' THEN 'available'
-                    WHEN NOT i.snapshot_only AND r.availability<>'online' THEN 'root_offline'
-                    WHEN l.state='missing' THEN 'missing'
-                    WHEN l.state='invalid' THEN 'invalid'
-                    WHEN l.state='pending' OR snapshot.state='uninstalled' THEN 'processing'
-                    WHEN snapshot.state='unknown' THEN 'snapshot_unverified'
-                    WHEN l.state='available' AND snapshot.state='installed' THEN 'available'
-                    ELSE 'unavailable' END AS reason
-    ) health WHERE i.snapshot_only OR l.item_id IS NOT NULL";
+// Both query shapes use the same location, root and availability rules.
+// Join the exception set once for catalog-wide scans. Look up only selected
+// versions for bounded pages, individual books and small detail batches.
+macro_rules! item_health {
+    (catalog) => {
+        concat!(
+            " LEFT JOIN media_version_snapshot_states snapshot ON snapshot.version_id=i.version_id ",
+            include_str!("../../queries/item_health.sql")
+        )
+    };
+    (page) => {
+        concat!(
+            include_str!("../../queries/page_snapshot.sql"),
+            include_str!("../../queries/item_health.sql")
+        )
+    };
+}
+
+macro_rules! item_view {
+    ($scope:ident) => {
+        concat!(
+            "SELECT i.item_id, i.library_id, i.revision, i.title, i.title_key,
+                    status.availability, health.reason AS status_reason,
+                    i.version_id AS media_version_id, v.duration_ms, i.cover_id
+             FROM catalog_items i
+             LEFT JOIN media_versions v ON v.version_id=i.version_id ",
+            item_health!($scope),
+            " WHERE (i.snapshot_only OR l.item_id IS NOT NULL)",
+        )
+    };
+}
+
+pub(crate) const ITEM_HEALTH: &str = item_health!(catalog);
+pub(crate) const PAGE_HEALTH: &str = item_health!(page);
+// For callers supplying a snapshot.state column from a shared status set.
+pub(crate) const ITEM_STATUS: &str = include_str!("../../queries/item_health.sql");
+pub(crate) const RECENT_PAGE: &str = include_str!("../../queries/recent_page.sql");
+pub const ITEM_VIEW: &str = item_view!(catalog);
+pub(crate) const PAGE_VIEW: &str = item_view!(page);
 
 #[derive(Deserialize, sqlx::FromRow)]
 pub struct ItemSummary {
@@ -285,9 +434,12 @@ pub async fn get_item(
     manage: bool,
 ) -> Result<Value, Error> {
     // All parts come from one MVCC snapshot, including the version selected for this response.
+    // Aggregate the two ordered projections directly as JSON. Building JSONB
+    // for every track and re-encoding it in each parent can exhaust the
+    // statement budget for multi-thousand-track titles.
     let statement = format!(
-        "WITH visible AS ({ITEM_VIEW})
-         SELECT jsonb_build_object(
+        "WITH visible AS ({PAGE_VIEW})
+         SELECT json_build_object(
             'item_id', s.item_id, 'library_id', s.library_id, 'revision', s.revision,
             'title', s.title, 'availability', s.availability,
             'status_reason', CASE WHEN i.hidden THEN 'hidden' ELSE s.status_reason END,
@@ -299,6 +451,7 @@ pub async fn get_item(
             'cover', CASE WHEN s.cover_id IS NOT NULL THEN jsonb_build_object(
                 'resource_id', s.cover_id, 'media_version_id', s.media_version_id,
                 'url', format('/api/v1/media/%s/covers/%s',s.media_version_id,s.cover_id)) END,
+            'bibliography', COALESCE(i.metadata->'bibliography','{{}}'),
             'tags', COALESCE(i.overrides->'tags',i.metadata->'fields'->'tags','[]'),
             'aliases', COALESCE(i.overrides->'aliases',i.metadata->'fields'->'aliases','[]'),
             'favorite', EXISTS(SELECT 1 FROM user_shelf WHERE user_id=$1 AND item_id=$2),
@@ -308,13 +461,15 @@ pub async fn get_item(
             'authors', COALESCE(e.authors,'[]'),
             'narrators', COALESCE(e.narrators,'[]'),
             'series', COALESCE(e.series,'[]'),
-            'timeline', CASE WHEN s.media_version_id IS NOT NULL THEN jsonb_build_object(
+            'timeline', CASE WHEN EXISTS (SELECT FROM media_tracks WHERE version_id=s.media_version_id)
+                THEN json_build_object(
                 'media_version_id',s.media_version_id,'duration_ms',s.duration_ms,
-                'tracks', (SELECT jsonb_agg(jsonb_build_object('track_id',track_id,'ordinal',ordinal,
-                    'offset_ms',offset_ms,'duration_ms',duration_ms,'label',label) ORDER BY ordinal)
-                    FROM media_tracks WHERE version_id=s.media_version_id),
-                'chapters', COALESCE((SELECT jsonb_agg(to_jsonb(c)-'version_id' ORDER BY start_ms,chapter_id)
-                    FROM media_chapters c WHERE version_id=s.media_version_id),'[]')) END)
+                'tracks', (SELECT json_agg(t) FROM (
+                    SELECT track_id,ordinal,offset_ms,duration_ms,label FROM media_tracks
+                    WHERE version_id=s.media_version_id ORDER BY ordinal) t),
+                'chapters', COALESCE((SELECT json_agg(c) FROM (
+                    SELECT chapter_id,title,start_ms,end_ms FROM media_chapters
+                    WHERE version_id=s.media_version_id ORDER BY start_ms,chapter_id) c),'[]')) END)
          FROM visible s JOIN catalog_items i USING(item_id)
          JOIN library_grants g ON g.library_id=s.library_id AND g.user_id=$1
          LEFT JOIN library_downloaders d ON d.library_id=g.library_id AND d.user_id=g.user_id
@@ -323,7 +478,9 @@ pub async fn get_item(
                    jsonb_agg(record ORDER BY name, entity_id) FILTER (WHERE kind='narrators') AS narrators,
                    jsonb_agg(record ORDER BY name, entity_id) FILTER (WHERE kind='series') AS series
             FROM (SELECT e.*, jsonb_build_object('id',entity_id,'name',name)
-                       || CASE WHEN e.kind='series' THEN jsonb_build_object('volume',a.volume) ELSE '{{}}' END AS record
+                       || CASE WHEN e.kind='series' THEN jsonb_build_object('volume',a.volume,
+                           'sequence',CASE WHEN a.volume_manual THEN a.volume::text
+                               ELSE coalesce(i.metadata->'sequences'->>e.name,a.volume::text) END) ELSE '{{}}' END AS record
                   FROM item_entities a JOIN named_entities e USING(entity_id) WHERE item_id=$2) names
          ) e ON true
          WHERE s.item_id=$2 AND CASE WHEN $3 THEN COALESCE(g.can_edit,g.can_manage) ELSE g.can_read AND NOT i.hidden END"

@@ -14,7 +14,12 @@ use super::{
     Problem,
     auth::{Api, uuid},
 };
-use crate::pg::identity::{self, Device, Library};
+use crate::pg::{
+    self,
+    identity::{self, Device, Library},
+};
+use axum::http::StatusCode;
+use sqlx::Connection;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -34,12 +39,32 @@ pub(super) struct Page<T> {
     pub(super) next_cursor: Option<String>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Devices {
+    #[serde(default = "default_limit")]
+    limit: usize,
+    cursor: Option<String>,
+    state: Option<String>,
+}
+
 pub(super) async fn devices(
     State(api): State<Api>,
     headers: HeaderMap,
-    query: Result<Query<PageQuery>, QueryRejection>,
+    query: Result<Query<Devices>, QueryRejection>,
 ) -> Result<Json<Page<Device>>, Problem> {
-    let PageQuery { limit, cursor } = page_query(query)?;
+    let Query(Devices {
+        limit,
+        cursor,
+        state,
+    }) = query.map_err(|_| Problem::Invalid)?;
+    check_page(limit, cursor.as_deref())?;
+    let revoked = match state.as_deref() {
+        None => None,
+        Some("active") => Some(false),
+        Some("revoked") => Some(true),
+        _ => return Err(Problem::Invalid),
+    };
     let after = cursor.as_deref().map(device_cursor).transpose()?;
     let (mut conn, principal, _) = api.authenticate(&headers, false, false).await?;
     let rows = api
@@ -47,7 +72,13 @@ pub(super) async fn devices(
         .pg()
         .measure(
             "devices",
-            identity::devices(&mut conn, principal.user_id, after, (limit + 1) as i64),
+            identity::devices(
+                &mut conn,
+                principal.user_id,
+                after,
+                (limit + 1) as i64,
+                revoked,
+            ),
         )
         .await?;
     Ok(Json(page(rows, limit, |device| {
@@ -97,6 +128,51 @@ pub(super) async fn library(
         )
         .await?;
     Ok(Json(library))
+}
+
+pub(super) async fn remove_device(
+    State(api): State<Api>,
+    headers: HeaderMap,
+    path: Result<Path<String>, PathRejection>,
+) -> Result<StatusCode, Problem> {
+    let id = uuid(&path.map_err(|_| Problem::Invalid)?.0)?;
+    let (mut conn, principal, _) = api.authenticate(&headers, true, false).await?;
+    let mut tx = conn.begin().await.map_err(pg::Error::from)?;
+    api.lock_write(&mut tx, &headers, &principal).await?;
+    identity::remove_device(&mut tx, principal.user_id, id).await?;
+    tx.commit().await.map_err(pg::Error::from)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ClearDevices {
+    state: String,
+}
+
+pub(super) async fn clear_devices(
+    State(api): State<Api>,
+    headers: HeaderMap,
+    query: Result<Query<ClearDevices>, QueryRejection>,
+) -> Result<Json<serde_json::Value>, Problem> {
+    let Query(input) = query.map_err(|_| Problem::Invalid)?;
+    if input.state != "revoked" {
+        return Err(Problem::Invalid);
+    }
+    let (mut conn, principal, _) = api.authenticate(&headers, true, false).await?;
+    let mut tx = conn.begin().await.map_err(pg::Error::from)?;
+    api.lock_write(&mut tx, &headers, &principal).await?;
+    let count = sqlx::query(
+        "UPDATE devices SET name='已删除设备',removed_at=clock_timestamp()
+        WHERE user_id=$1 AND revoked_at IS NOT NULL AND removed_at IS NULL",
+    )
+    .bind(principal.user_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(pg::Error::from)?
+    .rows_affected();
+    tx.commit().await.map_err(pg::Error::from)?;
+    Ok(Json(serde_json::json!({"removed":count})))
 }
 
 pub(super) async fn revoke(

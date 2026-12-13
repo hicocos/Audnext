@@ -1,0 +1,192 @@
+.wall-heading,
+.wall-heading h2 {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+.wall-heading {
+  justify-content: space-between;
+  flex-wrap: wrap;
+  margin-bottom: 0.875rem;
+  font-size: 0.82rem;
+  color: var(--ink-muted);
+}
+.wall-heading h2 {
+  font-size: 1rem;
+  color: var(--ink-primary);
+  font-weight: 640;
+}
+.wall-heading svg {
+  color: var(--accent);
+}
+.wall-progress {
+  position: absolute;
+  height: 4px;
+  inset-inline: 0;
+  transform: translateY(-100%);
+  background: #ffffffa6;
+}
+.wall-progress > span {
+  display: block;
+  height: 100%;
+  background: var(--button-bg);
+  transform-origin: left;
+}
+.wall-items {
+  position: relative;
+}
+.wall-tile {
+  position: absolute;
+  border-radius: 1.1rem;
+  background: var(--paper);
+  box-shadow:
+    var(--glass-shadow),
+    0 0 0 1px var(--glass-border-subtle);
+  container-type: inline-size;
+  transition: box-shadow 180ms ease;
+}
+.wall-tile > a {
+  display: flex;
+  height: 100%;
+  flex-direction: column;
+  border-radius: inherit;
+}
+.wall-art {
+  position: relative;
+  isolation: isolate;
+  overflow: hidden;
+  flex: none;
+  border-radius: inherit;
+  border-bottom-left-radius: 0;
+  border-bottom-right-radius: 0;
+  background: linear-gradient(145deg, var(--canvas-bg-2), var(--input-border));
+  display: grid;
+  place-items: center;
+}
+.wall-tones {
+  position: absolute;
+  left: -18%;
+  top: -18%;
+  width: 136%;
+  max-width: none;
+  height: 136%;
+  object-fit: cover;
+  filter: blur(1.4rem) saturate(0.82);
+  opacity: 0.79;
+}
+.wall-art::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  background: linear-gradient(145deg, #fff5, #fff1 48%, #0001);
+}
+.wall-art .book-cover {
+  width: auto;
+  height: 82%;
+  aspect-ratio: 0.72;
+  box-shadow:
+    1px 3px 4px #0f201c38,
+    6px 12px 16px -4px #1c1c1757;
+  transform: rotate(4deg);
+  transition: transform 230ms var(--ease-out);
+}
+.wall-art .book-cover img {
+  object-fit: contain;
+}
+.wall-tile[data-frame="cover"] .book-cover {
+  width: 100%;
+  height: 100%;
+  border-radius: 0;
+  transform: none;
+  box-shadow: none;
+}
+.wall-tile[data-frame="shelf"] .book-cover {
+  transform: rotate(-6deg);
+  height: 78%;
+}
+.wall-caption {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  padding-inline: min(0.95rem, 6cqi) 0.7rem;
+  gap: 0.18rem;
+  font-size: 0.935rem;
+  font-weight: 630;
+  line-height: 1.4;
+}
+.wall-caption p {
+  display: flex;
+  align-items: center;
+  color: var(--ink-muted);
+  font-size: 0.8rem;
+  font-weight: 400;
+  line-height: 1.35;
+}
+.wall-caption p > span + span {
+  flex: none;
+}
+.wall-caption p > span + span::before {
+  content: "·";
+  margin-inline: 0.3em;
+}
+@container (width < 11rem) {
+  .wall-caption p > span + span {
+    display: none;
+  }
+}
+.wall-tile:has(> button) .wall-caption {
+  padding-right: max(46px, 3.125rem);
+}
+.wall-tile > button {
+  position: absolute;
+  bottom: max(9px, 0.875rem);
+  right: min(0.35rem, 2cqi);
+  width: max(44px, 2.75rem);
+  height: max(44px, 2.75rem);
+}
+.wall-end {
+  display: flex;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  margin-top: 1.25rem;
+  font-size: 0.83rem;
+  color: var(--ink-muted);
+}
+.wall-end > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+}
+@container (width < 11rem) {
+  .wall-tile .wall-caption {
+    font-size: min(0.925rem, 18px);
+  }
+  .wall-tile .wall-caption p {
+    font-size: min(0.79rem, 15px);
+  }
+  .wall-tile > button {
+    right: 0;
+  }
+}
+@media (hover: hover) and (pointer: fine) {
+  .wall-tile:has(> a:hover) {
+    box-shadow:
+      var(--glass-shadow-lg),
+      0 0 0 1px var(--accent-border);
+  }
+  .wall-tile > a:hover {
+    color: var(--accent-strong);
+  }
+}
+@media (hover: hover) and (pointer: fine) and (prefers-reduced-motion: no-preference) {
+  .wall-tile:not([data-frame="cover"]) > a:hover .book-cover {
+    transform: translateY(-2px) rotate(0) scale(1.045);
+  }
+  .wall-tile[data-frame="cover"] > a:hover .book-cover {
+    transform: scale(1.025);
+  }
+}

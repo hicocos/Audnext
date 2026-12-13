@@ -60,12 +60,17 @@ pub(super) async fn apply(
                 ("saved", Some(revision))
             } else {
                 overrides.0.tags = Some(batch.tags.clone());
-                let projection = catalog::project(&mut tx, base.0, overrides.0.clone()).await?;
-                let revision=sqlx::query_scalar(
-                    "UPDATE catalog_items SET revision=revision+1,title=$2,title_key=$3,search_fields=$4,overrides=$5
+                let Json(mut display) = base;
+                display.overlay(overrides.0.clone(), "manual");
+                let revision = sqlx::query_scalar(
+                    "UPDATE catalog_items SET revision=revision+1,search_fields=$2,overrides=$3
                      WHERE item_id=$1 RETURNING revision",
-                ).bind(target.item_id).bind(projection.title).bind(projection.key).bind(projection.search)
-                 .bind(overrides).fetch_one(&mut *tx).await?;
+                )
+                .bind(target.item_id)
+                .bind(display.search_fields()?)
+                .bind(overrides)
+                .fetch_one(&mut *tx)
+                .await?;
                 pg::accounts::audit(&mut tx,None,Some(batch.actor),"catalog_batch_item_saved",
                     json!({"item_id":target.item_id,"job_id":job.job_id,"generation":job.generation,"revision":revision})).await?;
                 counts.catalog_writes += 1;

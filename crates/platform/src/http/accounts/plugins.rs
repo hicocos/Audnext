@@ -20,7 +20,7 @@ struct Update {
 
 async fn update(State(api): State<Api>, request: Request) -> Result<Json<Plugin>, Problem> {
     let headers = request.headers().clone();
-    let (input, _) = typed_input::<Update>(request).await?;
+    let input = typed_input::<Update>(request).await?;
     let (mut conn, principal) = admin(&api, &headers, true).await?;
     let mut tx = conn.begin().await.map_err(pg::Error::from)?;
     lock_admin_write(&api, &mut tx, &headers, &principal).await?;

@@ -43,7 +43,7 @@ async fn update(
     request: Request,
 ) -> Result<Json<Value>, Problem> {
     let headers = request.headers().clone();
-    let (content, _) = typed_input::<Content>(request).await?;
+    let content = typed_input::<Content>(request).await?;
     write(api, &kind, &headers, Some(content)).await
 }
 
@@ -67,14 +67,14 @@ async fn write(
     let custom = content
         .as_ref()
         .map(|c| (c.subject.as_str(), c.body.as_str()));
-    if let Some((subject, body)) = custom {
-        if !template.validate(subject, body) {
-            return Err(Problem::Domain(
-                StatusCode::BAD_REQUEST,
-                "INVALID_MAIL_TEMPLATE",
-                "请检查标题、正文和模板变量。邮箱验证的正文须包含验证码。",
-            ));
-        }
+    if let Some((subject, body)) = custom
+        && !template.validate(subject, body)
+    {
+        return Err(Problem::Domain(
+            StatusCode::BAD_REQUEST,
+            "INVALID_MAIL_TEMPLATE",
+            "请检查标题、正文和模板变量。邮箱验证的正文须包含验证码。",
+        ));
     }
     let mut tx = conn.begin().await.map_err(pg::Error::from)?;
     lock_admin_write(&api, &mut tx, headers, &principal).await?;

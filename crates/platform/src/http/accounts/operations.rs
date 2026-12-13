@@ -17,7 +17,10 @@ use sqlx::types::Json as SqlJson;
 pub(super) fn routes() -> Router<Api> {
     Router::new()
         .route("/api/v1/me/presence", put(presence))
+        .route("/api/v1/me/listening", get(personal_listening))
         .route("/api/v1/admin/operations", get(overview))
+        .route("/api/v1/admin/operations/listening", get(listening))
+        .route("/api/v1/admin/operations/attention", get(attention))
         .route(
             "/api/v1/admin/operations/playback-faults",
             get(playback_faults),
@@ -46,8 +49,6 @@ pub(super) fn routes() -> Router<Api> {
             "/api/v1/operations/batches/{job_id}/retry",
             post(retry_batch),
         )
-        .route("/api/v1/operations/items/{item_id}/feature", put(feature))
-        .route("/api/v1/featured", get(featured))
 }
 
 #[derive(Deserialize)]
@@ -74,17 +75,26 @@ async fn overview(State(api): State<Api>, headers: HeaderMap) -> Result<Json<Val
     let (mut conn, principal) = admin(&api, &headers, false).await?;
     let mut value: Value = sqlx::query_scalar(
         "WITH tick AS (SELECT statement_timestamp() AS ts), scoped AS (
-            SELECT i.hidden,i.version_id,l.state,r.availability,snapshot.state AS snapshot_state
+            SELECT i.hidden,i.publication,i.snapshot_only,i.version_id,l.state,r.availability,
+                   snapshot.state AS snapshot_state,audio.present AS has_audio
             FROM catalog_items i
             JOIN library_grants g USING(library_id) LEFT JOIN scan_locations l USING(item_id)
             LEFT JOIN library_roots r USING(root_id)
             LEFT JOIN media_version_snapshot_states snapshot ON snapshot.version_id=i.version_id
+            LEFT JOIN LATERAL (
+                SELECT true AS present FROM media_tracks t
+                WHERE NOT i.hidden AND t.version_id=i.version_id LIMIT 1
+            ) audio ON true
             WHERE g.user_id=$1 AND g.can_manage
          ), content AS (
-            SELECT count(*) FILTER (WHERE NOT hidden AND snapshot_state='installed') AS playable,
+            SELECT count(*) AS total,
+                   count(*) FILTER (WHERE NOT hidden AND has_audio IS NULL) AS without_audio,
+                   count(*) FILTER (WHERE NOT hidden AND snapshot_state='installed' AND has_audio) AS playable,
                    count(*) FILTER (WHERE NOT hidden AND version_id IS NOT NULL) AS verified_versions,
                    count(*) FILTER (WHERE NOT hidden AND snapshot_state='faulted') AS playback_unavailable,
                    count(*) FILTER (WHERE hidden) AS hidden,
+                   count(*) FILTER (WHERE publication='draft' AND snapshot_state='installed'
+                     AND (snapshot_only OR (state='available' AND availability='online'))) AS ready,
                    count(*) FILTER (WHERE state='invalid') AS invalid,
                    count(*) FILTER (WHERE state='missing' OR availability='offline') AS missing_or_offline,
                    count(*) FILTER (WHERE state='missing') AS missing
@@ -92,24 +102,39 @@ async fn overview(State(api): State<Api>, headers: HeaderMap) -> Result<Json<Val
          ), activity AS (
             SELECT count(DISTINCT user_id) AS active_users,coalesce(sum(listened_ms),0) AS listened_ms
             FROM playback_events,tick WHERE entry IS NOT NULL AND committed_at>=ts-interval '15 minutes'
+         ), jobs AS (
+            SELECT j.job_id,j.kind,j.state,j.library_id,j.processed,j.total,j.available_at,j.started_at,
+              CASE WHEN j.kind='catalog_batch' THEN 'items' WHEN j.version_id IS NOT NULL THEN 'milliseconds'
+                   ELSE 'files' END AS unit
+            FROM scan_jobs j WHERE j.state IN ('queued','retry_wait','running','cancel_requested','failed')
+              AND NOT EXISTS (SELECT FROM hidden_job_records h WHERE h.user_id=$1 AND h.job_id=j.job_id)
+              AND (j.kind='cleanup' OR EXISTS (
+                SELECT FROM library_grants g WHERE g.library_id=j.library_id AND g.user_id=$1 AND g.can_manage))
          ), backlog AS (
             SELECT kind,state,count(*) AS count,
               CASE WHEN state IN ('queued','retry_wait') THEN
                 greatest(0,extract(epoch FROM statement_timestamp()-min(available_at)))::bigint END AS oldest_wait_seconds
-            FROM scan_jobs j WHERE j.state IN ('queued','retry_wait','running','cancel_requested','failed')
-              AND (j.kind='cleanup' OR EXISTS (
-                SELECT FROM library_grants g WHERE g.library_id=j.library_id AND g.user_id=$1 AND g.can_manage))
-            GROUP BY kind,state
+            FROM jobs GROUP BY kind,state
+         ), running AS (
+            SELECT j.job_id,j.kind,j.state,l.name AS library,
+              jsonb_build_object('processed',j.processed,'total',j.total,'unit',j.unit) AS progress
+            FROM jobs j LEFT JOIN libraries l USING(library_id)
+            WHERE j.state IN ('running','cancel_requested')
+            ORDER BY j.started_at,j.job_id LIMIT 3
          )
          SELECT jsonb_build_object('as_of',ts,'content',to_jsonb(content),
             'accounts',(SELECT jsonb_build_object('enabled',count(*) FILTER(WHERE disabled_at IS NULL),
                 'disabled',count(*) FILTER(WHERE disabled_at IS NOT NULL AND erased_at IS NULL)) FROM users),
             'scan_roots',(SELECT jsonb_build_object(
+                'total',count(*),
+                'unbound',(SELECT count(*) FROM library_grants m WHERE m.user_id=$1 AND m.can_manage
+                    AND NOT EXISTS(SELECT FROM library_roots b WHERE b.library_id=m.library_id AND b.detached_at IS NULL)),
                 'offline',count(*) FILTER (WHERE availability='offline'),
                 'interrupted',count(*) FILTER (WHERE scan_coverage='interrupted'))
-                FROM library_roots r JOIN library_grants g USING(library_id) WHERE g.user_id=$1 AND g.can_manage),
+                FROM library_roots r JOIN library_grants g USING(library_id) WHERE r.detached_at IS NULL AND g.user_id=$1 AND g.can_manage),
             'feedback_pending',(SELECT count(*) FROM feedback WHERE status=ANY($2::text[])),
             'queues',coalesce((SELECT jsonb_agg(to_jsonb(backlog) ORDER BY kind,state) FROM backlog),'[]'),
+            'running',coalesce((SELECT jsonb_agg(to_jsonb(running)) FROM running),'[]'),
             'paused',(SELECT paused FROM operations_queue),
             'worker_claiming',EXISTS(SELECT FROM scan_workers WHERE claiming_until>ts),
             'activity',to_jsonb(activity) || jsonb_build_object('window_seconds',900,
@@ -130,6 +155,109 @@ async fn overview(State(api): State<Api>, headers: HeaderMap) -> Result<Json<Val
     value["space"] = crate::pg::operations::space().await;
     value["requests"] = api.runtime.metrics().operation_requests();
     Ok(Json(value))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ListeningWindow {
+    days: i32,
+    time_zone: String,
+}
+
+async fn listening(
+    State(api): State<Api>,
+    headers: HeaderMap,
+    query: Result<Query<ListeningWindow>, QueryRejection>,
+) -> Result<Json<Value>, Problem> {
+    let (mut conn, principal) = admin(&api, &headers, false).await?;
+    listening_report(
+        &api,
+        &mut conn,
+        principal.user_id,
+        query,
+        ListeningScope::Managed,
+    )
+    .await
+}
+
+async fn personal_listening(
+    State(api): State<Api>,
+    headers: HeaderMap,
+    query: Result<Query<ListeningWindow>, QueryRejection>,
+) -> Result<Json<Value>, Problem> {
+    let (mut conn, principal, _) = api.authenticate(&headers, false, false).await?;
+    listening_report(
+        &api,
+        &mut conn,
+        principal.user_id,
+        query,
+        ListeningScope::Personal,
+    )
+    .await
+}
+
+enum ListeningScope {
+    Personal,
+    Managed,
+}
+
+async fn listening_report(
+    api: &Api,
+    conn: &mut sqlx::PgConnection,
+    viewer: Uuid,
+    query: Result<Query<ListeningWindow>, QueryRejection>,
+    scope: ListeningScope,
+) -> Result<Json<Value>, Problem> {
+    let Query(window) = query.map_err(|_| Problem::Invalid)?;
+    if !matches!(window.days, 1 | 7 | 30) || !(1..=128).contains(&window.time_zone.len()) {
+        return Err(Problem::Invalid);
+    }
+    let known = api.reporting_zones.known(&window.time_zone);
+    let result = sqlx::query_scalar(include_str!("../../../queries/overview_listening.sql"))
+        .bind(viewer)
+        .bind(&window.time_zone)
+        .bind(window.days)
+        .bind(matches!(scope, ListeningScope::Personal))
+        .bind(known)
+        .fetch_optional(conn)
+        .await
+        .map_err(pg::Error::from)?
+        .ok_or(Problem::Invalid)?;
+    if !known {
+        api.reporting_zones.confirm(window.time_zone);
+    }
+    Ok(Json(result))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AttentionPage {
+    kind: String,
+    after: Option<Uuid>,
+}
+
+async fn attention(
+    State(api): State<Api>,
+    headers: HeaderMap,
+    query: Result<Query<AttentionPage>, QueryRejection>,
+) -> Result<Json<Vec<Value>>, Problem> {
+    let Query(page) = query.map_err(|_| Problem::Invalid)?;
+    if !matches!(
+        page.kind.as_str(),
+        "unbound" | "offline" | "interrupted" | "ready" | "unrecorded"
+    ) {
+        return Err(Problem::Invalid);
+    }
+    let (mut conn, principal) = admin(&api, &headers, false).await?;
+    Ok(Json(
+        sqlx::query_scalar(include_str!("../../../queries/overview_attention.sql"))
+            .bind(principal.user_id)
+            .bind(page.kind)
+            .bind(page.after)
+            .fetch_all(&mut *conn)
+            .await
+            .map_err(pg::Error::from)?,
+    ))
 }
 
 async fn playback_faults(
@@ -210,10 +338,10 @@ struct Pause {
 async fn pause(State(api): State<Api>, request: Request) -> Result<Json<Value>, Problem> {
     let headers = request.headers().clone();
     let request_id = request.extensions().get::<RequestId>().map(|r| r.0);
-    let (input, _) = typed_input::<Pause>(request).await?;
+    let input = typed_input::<Pause>(request).await?;
     let (mut conn, principal) = admin(&api, &headers, true).await?;
     let mut tx = conn.begin().await.map_err(pg::Error::from)?;
-    api.lock_write(&mut tx, &headers, &principal).await?;
+    super::lock_admin_write(&api, &mut tx, &headers, &principal).await?;
     jobs::lane_lock(&mut tx, false).await?;
     jobs::lane_lock(&mut tx, true).await?;
     let changed = sqlx::query("UPDATE operations_queue SET paused=$1 WHERE paused<>$1")
@@ -244,8 +372,11 @@ async fn libraries(
     let (mut conn, principal, _) = api.authenticate(&headers, false, false).await?;
     Ok(Json(sqlx::query_scalar(
         "SELECT jsonb_build_object('library_id',l.library_id,'name',l.name,'availability',l.availability,
-          'review_new_items',l.review_new_items,'manage',g.can_manage,'edit',coalesce(g.can_edit,g.can_manage),
-          'publish',coalesce(g.can_publish,g.can_manage))
+          'review_new_items',l.review_new_items,'metadata_precedence',l.metadata_precedence,
+          'manage',g.can_manage,'edit',coalesce(g.can_edit,g.can_manage),
+          'publish',coalesce(g.can_publish,g.can_manage),
+          'item_count',(SELECT count(*) FROM catalog_items i WHERE i.library_id=l.library_id),
+          'root_count',(SELECT count(*) FROM library_roots r WHERE r.library_id=l.library_id AND detached_at IS NULL))
          FROM libraries l JOIN library_grants g USING(library_id)
          WHERE g.user_id=$1 AND (g.can_manage OR coalesce(g.can_edit,false) OR coalesce(g.can_publish,false))
            AND ($2::uuid IS NULL OR l.library_id>$2) ORDER BY l.library_id LIMIT 100",
@@ -256,6 +387,7 @@ async fn libraries(
 #[serde(deny_unknown_fields)]
 struct ReviewPolicy {
     review_new_items: bool,
+    metadata_precedence: Option<Vec<String>>,
 }
 
 async fn review_policy(
@@ -265,34 +397,50 @@ async fn review_policy(
 ) -> Result<Json<Value>, Problem> {
     let library = id(path)?;
     let headers = request.headers().clone();
-    let (input, _) = typed_input::<ReviewPolicy>(request).await?;
+    let input = typed_input::<ReviewPolicy>(request).await?;
+    let expected = crate::scan::METADATA_SOURCES;
+    if input.metadata_precedence.as_ref().is_some_and(|order| {
+        order.len() != expected.len()
+            || !expected.iter().all(|name| order.iter().any(|v| v == name))
+    }) {
+        return Err(Problem::InvalidFields);
+    }
     let (mut conn, principal, _) = api.authenticate(&headers, true, false).await?;
     let mut tx = conn.begin().await.map_err(pg::Error::from)?;
     api.lock_write(&mut tx, &headers, &principal).await?;
     catalog::authorized_library(&mut tx, principal.user_id, library, true).await?;
     let changed = sqlx::query(
-        "UPDATE libraries SET review_new_items=$2 WHERE library_id=$1 AND review_new_items<>$2",
+        "UPDATE libraries SET review_new_items=$2,metadata_precedence=coalesce($3,metadata_precedence)
+         WHERE library_id=$1 AND (review_new_items<>$2 OR metadata_precedence<>$3)",
     )
     .bind(library)
     .bind(input.review_new_items)
+    .bind(&input.metadata_precedence)
     .execute(&mut *tx)
     .await
     .map_err(pg::Error::from)?
     .rows_affected();
+    let policy: Value = sqlx::query_scalar(
+        "SELECT jsonb_build_object('library_id',library_id,'review_new_items',review_new_items,
+            'metadata_precedence',metadata_precedence)
+            FROM libraries WHERE library_id=$1",
+    )
+    .bind(library)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(pg::Error::from)?;
     if changed > 0 {
         store::audit(
             &mut tx,
             None,
             Some(principal.user_id),
             "library_review_policy",
-            json!({"library_id":library,"review_new_items":input.review_new_items}),
+            policy.clone(),
         )
         .await?;
     }
     tx.commit().await.map_err(pg::Error::from)?;
-    Ok(Json(
-        json!({"library_id":library,"review_new_items":input.review_new_items}),
-    ))
+    Ok(Json(policy))
 }
 
 #[derive(Deserialize)]
@@ -302,11 +450,24 @@ struct Filter {
     after: Option<Uuid>,
     status: Option<String>,
     quality: Option<String>,
+    q: Option<String>,
+    #[serde(default)]
+    include_audio: bool,
+    #[serde(default)]
+    include_cover: bool,
+}
+
+#[derive(Deserialize)]
+struct ItemOptions {
+    #[serde(default)]
+    include_audio: bool,
+    #[serde(default)]
+    include_cover: bool,
 }
 
 const ITEM_VIEW: &str = "
     SELECT i.item_id,i.library_id,i.revision,i.title,i.publication,i.version_id AS media_version_id,
-        CASE WHEN fault.playback_fault IS NOT NULL THEN 'playback_unavailable'
+        CASE WHEN snapshot.state='faulted' THEN 'playback_unavailable'
              WHEN r.availability='offline' THEN 'root_offline' WHEN l.state='missing' THEN 'missing'
              WHEN l.state='invalid' THEN 'invalid' WHEN l.state='pending' OR snapshot.state='uninstalled' THEN 'processing'
              WHEN snapshot.state='unknown' THEN 'snapshot_unverified'
@@ -315,10 +476,13 @@ const ITEM_VIEW: &str = "
         CASE WHEN i.publication='draft' THEN CASE WHEN (i.snapshot_only OR (l.state='available' AND r.availability='online'))
                   AND snapshot.state='installed'
                   THEN 'ready' ELSE 'pending' END ELSE i.publication END AS status,
-        l.state AS scan_state,l.diagnostic AS error_code,f.topic,fault.playback_fault,
+        l.state AS scan_state,l.diagnostic AS error_code,fault.playback_fault,
         coalesce(r.availability,'unknown') AS source_reachability,
         coalesce(r.scan_coverage,'unknown') AS scan_coverage,
         i.version_id IS NOT NULL AS media_verified,
+        EXISTS(SELECT FROM media_tracks t WHERE t.version_id=i.version_id) AS has_audio,
+        CASE WHEN g.can_read AND NOT i.hidden AND i.cover_id IS NOT NULL AND i.version_id IS NOT NULL
+             THEN format('/api/v1/media/%s/covers/%s',i.version_id,i.cover_id) END AS cover_url,
         coalesce((i.metadata->'fields') || i.overrides,'{}') AS fields,
         i.metadata->'fields' AS base_fields,i.metadata->'sources' AS base_sources,i.overrides,
         ARRAY(SELECT field FROM unnest(ARRAY['authors','narrators','description']) AS field
@@ -328,13 +492,13 @@ const ITEM_VIEW: &str = "
         coalesce(g.can_edit,g.can_manage) AS can_edit,coalesce(g.can_publish,g.can_manage) AS can_publish,
         g.can_manage AS can_manage
     FROM catalog_items i JOIN library_grants g USING(library_id) LEFT JOIN scan_locations l USING(item_id)
-    LEFT JOIN library_roots r USING(root_id) LEFT JOIN featured_books f USING(item_id)
+    LEFT JOIN library_roots r USING(root_id)
     LEFT JOIN media_version_snapshot_states snapshot ON snapshot.version_id=i.version_id
     LEFT JOIN LATERAL (
         SELECT jsonb_build_object('error_code',p.error_code,
                                   'request_id',CASE WHEN p.version_id=i.version_id THEN p.request_id END,
                                   'observed_at',p.observed_at) AS playback_fault
-        FROM version_snapshot_faults p WHERE EXISTS (
+        FROM version_snapshot_faults p WHERE snapshot.state='faulted' AND EXISTS (
             SELECT FROM media_tracks t WHERE t.version_id=i.version_id
                 AND t.sha256=p.sha256 AND t.size_bytes=p.size_bytes)
         ORDER BY (p.version_id=i.version_id) DESC,p.observed_at,p.sha256,p.size_bytes LIMIT 1
@@ -347,6 +511,10 @@ async fn items(
     query: Result<Query<Filter>, QueryRejection>,
 ) -> Result<Json<Vec<Value>>, Problem> {
     let Query(filter) = query.map_err(|_| Problem::Invalid)?;
+    let search = filter.q.as_deref().map(str::trim);
+    if search.is_some_and(|q| !catalog::valid_text(q, 128)) {
+        return Err(Problem::Invalid);
+    }
     if filter.status.as_deref().is_some_and(|s| {
         !matches!(
             s,
@@ -364,18 +532,23 @@ async fn items(
     }) || filter
         .quality
         .as_deref()
-        .is_some_and(|s| !matches!(s, "missing" | "duplicate"))
+        .is_some_and(|s| !matches!(s, "missing" | "duplicate" | "unrecorded"))
     {
         return Err(Problem::Invalid);
     }
     let (mut conn, principal, _) = api.authenticate(&headers, false, false).await?;
     Ok(Json(sqlx::query_scalar(&format!(
-        "SELECT to_jsonb(v) FROM ({ITEM_VIEW} AND i.library_id=$2 AND ($3::uuid IS NULL OR i.item_id>$3)) v
+        "SELECT to_jsonb(v) - array_remove(ARRAY[
+             CASE WHEN NOT $7 THEN 'has_audio' END,CASE WHEN NOT $8 THEN 'cover_url' END],NULL)
+         FROM ({ITEM_VIEW} AND i.library_id=$2 AND ($3::uuid IS NULL OR i.item_id>$3)
+           AND ($6::text IS NULL OR strpos(i.item_id::text,$6)>0
+                OR EXISTS (SELECT FROM unnest(i.search_fields) field WHERE strpos(field,$6)>0))) v
          WHERE ($4::text IS NULL OR v.status=$4 OR v.health=$4)
            AND ($5::text IS NULL OR ($5='missing' AND cardinality(v.missing_fields)>0)
-                OR ($5='duplicate' AND v.duplicate_candidate))
+                OR ($5='duplicate' AND v.duplicate_candidate) OR ($5='unrecorded' AND NOT v.has_audio))
          ORDER BY v.item_id LIMIT 50",
     )).bind(principal.user_id).bind(filter.library_id).bind(filter.after).bind(filter.status).bind(filter.quality)
+       .bind(search.map(catalog::normalized)).bind(filter.include_audio).bind(filter.include_cover)
        .fetch_all(&mut *conn).await.map_err(pg::Error::from)?))
 }
 
@@ -383,15 +556,21 @@ async fn item(
     State(api): State<Api>,
     headers: HeaderMap,
     path: Result<Path<String>, PathRejection>,
+    options: Result<Query<ItemOptions>, QueryRejection>,
 ) -> Result<Json<Value>, Problem> {
     let item = id(path)?;
+    let Query(options) = options.map_err(|_| Problem::Invalid)?;
     let (mut conn, principal, _) = api.authenticate(&headers, false, false).await?;
     Ok(Json(
         sqlx::query_scalar(&format!(
-            "SELECT to_jsonb(v) FROM ({ITEM_VIEW} AND i.item_id=$2) v"
+            "SELECT to_jsonb(v) - array_remove(ARRAY[
+                 CASE WHEN NOT $3 THEN 'has_audio' END,CASE WHEN NOT $4 THEN 'cover_url' END],NULL)
+             FROM ({ITEM_VIEW} AND i.item_id=$2) v"
         ))
         .bind(principal.user_id)
         .bind(item)
+        .bind(options.include_audio)
+        .bind(options.include_cover)
         .fetch_optional(&mut *conn)
         .await
         .map_err(pg::Error::from)?
@@ -431,12 +610,15 @@ async fn retry(
     }
     let job = jobs::enqueue(
         &mut tx,
-        library,
-        "incremental",
-        None,
-        50,
-        crate::scan::max_queue().map_err(|_| Problem::InvalidFields)?,
-        Some(item),
+        jobs::ScanSubmission {
+            actor: principal.user_id,
+            library,
+            mode: "incremental",
+            retry_of: None,
+            priority: 50,
+            max_queue: crate::scan::max_queue().map_err(|_| Problem::InvalidFields)?,
+            target: jobs::ScanTarget::Item(item),
+        },
     )
     .await?;
     let result = job.value();
@@ -512,99 +694,6 @@ async fn diagnostics(
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Feature {
-    topic: Option<String>,
-}
-
-async fn feature(
-    State(api): State<Api>,
-    path: Result<Path<String>, PathRejection>,
-    request: Request,
-) -> Result<StatusCode, Problem> {
-    let item = id(path)?;
-    let headers = request.headers().clone();
-    let (feature, _) = typed_input::<Feature>(request).await?;
-    let topic = feature.topic.as_deref().map(str::trim);
-    if topic.is_some_and(|topic| !length(topic, 120) || topic.chars().any(char::is_control)) {
-        return Err(Problem::InvalidFields);
-    }
-    let (mut conn, principal, _) = api.authenticate(&headers, true, false).await?;
-    let mut tx = conn.begin().await.map_err(pg::Error::from)?;
-    api.lock_write(&mut tx, &headers, &principal).await?;
-    let allowed: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT FROM catalog_items i JOIN library_grants g USING(library_id)
-            WHERE i.item_id=$1 AND g.user_id=$2 AND coalesce(g.can_publish,g.can_manage))",
-    )
-    .bind(item)
-    .bind(principal.user_id)
-    .fetch_one(&mut *tx)
-    .await
-    .map_err(pg::Error::from)?;
-    if !allowed {
-        return Err(Problem::Missing);
-    }
-    let changed = if let Some(topic) = topic {
-        sqlx::query(
-            "INSERT INTO featured_books(item_id,topic) VALUES($1,$2) ON CONFLICT(item_id)
-            DO UPDATE SET topic=excluded.topic WHERE featured_books.topic<>excluded.topic",
-        )
-        .bind(item)
-        .bind(topic)
-        .execute(&mut *tx)
-        .await
-    } else {
-        sqlx::query("DELETE FROM featured_books WHERE item_id=$1")
-            .bind(item)
-            .execute(&mut *tx)
-            .await
-    }
-    .map_err(pg::Error::from)?
-    .rows_affected();
-    if changed > 0 {
-        store::audit(
-            &mut tx,
-            None,
-            Some(principal.user_id),
-            "featured_updated",
-            json!({"item_id":item,"featured":topic.is_some()}),
-        )
-        .await?;
-    }
-    tx.commit().await.map_err(pg::Error::from)?;
-    Ok(StatusCode::NO_CONTENT)
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct FeaturedFilter {
-    after: Option<Uuid>,
-    topic: Option<String>,
-}
-
-async fn featured(
-    State(api): State<Api>,
-    headers: HeaderMap,
-    Query(query): Query<FeaturedFilter>,
-) -> Result<Json<Vec<Value>>, Problem> {
-    if query
-        .topic
-        .as_deref()
-        .is_some_and(|topic| !length(topic, 120) || topic.chars().any(char::is_control))
-    {
-        return Err(Problem::Invalid);
-    }
-    let (mut conn, principal, _) = api.authenticate(&headers, false, false).await?;
-    Ok(Json(sqlx::query_scalar(
-        "SELECT jsonb_build_object('item_id',i.item_id,'title',i.title,'topic',f.topic)
-         FROM featured_books f JOIN catalog_items i USING(item_id) JOIN library_grants g USING(library_id)
-         WHERE g.user_id=$1 AND g.can_read AND NOT i.hidden
-           AND ($2::uuid IS NULL OR f.item_id>$2) AND ($3::text IS NULL OR f.topic=$3)
-         ORDER BY f.item_id LIMIT 50",
-    ).bind(principal.user_id).bind(query.after).bind(query.topic).fetch_all(&mut *conn).await.map_err(pg::Error::from)?))
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct BatchPreview {
     library_id: Uuid,
     selected: Vec<Selected>,
@@ -638,7 +727,7 @@ async fn preview_batch(
     request: Request,
 ) -> Result<(StatusCode, Json<Value>), Problem> {
     let headers = request.headers().clone();
-    let (input, _) = typed_input::<BatchPreview>(request).await?;
+    let input = typed_input::<BatchPreview>(request).await?;
     if input.selected.is_empty()
         || input.selected.len() > 50
         || input
@@ -666,7 +755,7 @@ async fn preview_batch(
     edit_library(&mut tx, principal.user_id, input.library_id).await?;
     let (limit,pending):(i32,i64)=sqlx::query_as(
         "SELECT admin_batch,(SELECT count(*) FROM catalog_batch_previews
-            WHERE actor=$1 AND created_at>=statement_timestamp()-interval '1 hour') FROM site_rules",
+            WHERE actor=$1 AND created_at>=statement_timestamp()-interval '1 hour') FROM account_limits($1)",
     ).bind(principal.user_id).fetch_one(&mut *tx).await.map_err(pg::Error::from)?;
     if input.selected.len() > limit as usize {
         return Err(pg::Error::Quota("admin_batch", limit.into(), 1).into());
@@ -726,13 +815,24 @@ async fn preview_batch(
 
 async fn enqueue_batch(
     conn: &mut sqlx::PgConnection,
+    actor: Uuid,
     library: Uuid,
     snapshot: &Batch,
     previous: Option<Uuid>,
 ) -> Result<jobs::Job, Problem> {
     jobs::queue_lock(conn).await?;
-    let count:i64=sqlx::query_scalar("SELECT count(*) FROM scan_jobs WHERE kind='catalog_batch' AND state IN ('queued','retry_wait')")
-        .fetch_one(&mut *conn).await.map_err(pg::Error::from)?;
+    // A group or its limits may have changed since preview or a prior run.
+    let (count, limit): (i64, i32) = sqlx::query_as(
+        "SELECT count(*), (SELECT admin_batch FROM account_limits($1))
+         FROM scan_jobs WHERE kind='catalog_batch' AND state IN ('queued','retry_wait')",
+    )
+    .bind(actor)
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(pg::Error::from)?;
+    if snapshot.targets.len() > limit as usize {
+        return Err(pg::Error::Quota("admin_batch", limit.into(), 1).into());
+    }
     if count >= 32 {
         return Err(pg::Error::Quota("batch_queue", 32, 2).into());
     }
@@ -766,7 +866,7 @@ async fn submit_batch(
     let result = if let Some(existing) = existing {
         job_access(&mut tx, &principal, existing).await?.value()
     } else {
-        let job = enqueue_batch(&mut tx, library, &snapshot, None).await?;
+        let job = enqueue_batch(&mut tx, principal.user_id, library, &snapshot, None).await?;
         sqlx::query("UPDATE catalog_batch_previews SET job_id=$2 WHERE preview_id=$1")
             .bind(preview)
             .bind(job.job_id)
@@ -853,6 +953,7 @@ async fn retry_batch(
     } else {
         let retry = enqueue_batch(
             &mut tx,
+            principal.user_id,
             job.library_id.ok_or(Problem::Missing)?,
             &snapshot,
             Some(id),

@@ -1,0 +1,368 @@
+.points-admin {
+  container: points / inline-size;
+}
+.points-layout {
+  display: grid;
+  align-items: start;
+  gap: 1rem;
+}
+@container points (width >= 45rem) {
+  .points-layout {
+    grid-template-columns: minmax(0, 1.32fr) minmax(0, 1fr);
+  }
+}
+.points-admin h2,
+.reader-rewards h3 {
+  font-size: 1rem;
+  font-weight: 650;
+}
+.points-subhead,
+.points-pulse dt,
+.points-heading,
+.points-costs > div,
+.reward-title,
+.reward-week,
+.reward-medal summary {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+}
+.points-subhead,
+.reward-title h4 {
+  font-weight: 620;
+  font-size: 0.875rem;
+}
+.points-rule-link {
+  display: inline-flex;
+  align-items: center;
+  min-height: max(44px, 2.75rem);
+  gap: 0.35rem;
+  color: var(--accent-strong);
+  font-size: 0.875rem;
+  font-weight: 600;
+}
+.points-rule-link:hover {
+  text-decoration: underline;
+}
+.points-balance {
+  border: 1px solid var(--accent-border);
+  border-radius: 1.15rem;
+  padding: 0.55rem 1rem 0.8rem;
+  background: linear-gradient(115deg, var(--accent-soft), var(--glass-bg-subtle));
+  font-variant-numeric: tabular-nums;
+}
+.points-balance .refresh-action {
+  margin-right: -0.5rem;
+}
+.points-balance strong {
+  font-size: 1.45rem;
+  font-weight: 670;
+  color: var(--accent-strong);
+  overflow-wrap: anywhere;
+}
+.points-balance .points-heading > span {
+  font-size: 0.8125rem;
+}
+.points-balance .points-heading > span {
+  color: var(--ink-secondary);
+}
+.points-balance .balance-renewal {
+  margin-top: 0.3rem;
+  font-size: 0.875rem;
+  font-weight: 550;
+}
+.balance-renewal .points-help {
+  font-weight: 400;
+  margin-top: 0.15rem;
+}
+.points-guide h3,
+.earning-rules dt {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  font-weight: 620;
+}
+.points-guide h3 svg,
+.earning-rules dt svg {
+  color: var(--accent-strong);
+  flex: none;
+}
+.points-guide .points-heading > span,
+.reward-total,
+.earning-rules dt + dd {
+  color: var(--accent-strong);
+  font-weight: 620;
+  font-size: 0.875rem;
+  font-variant-numeric: tabular-nums;
+}
+.earning-rules dt:not(:has(svg)) {
+  padding-left: calc(17px + 0.5rem);
+}
+.earning-rules dd {
+  margin-left: auto;
+}
+.points-guide .points-help {
+  font-size: 0.78rem;
+}
+.points-subhead svg,
+.points-pulse dt svg,
+.reward-medal svg {
+  color: var(--accent);
+  flex-shrink: 0;
+}
+.points-heading,
+.points-costs > div {
+  justify-content: space-between;
+  flex-wrap: wrap;
+}
+.points-help,
+.reward-title p,
+.reward-medal p {
+  color: var(--ink-muted);
+  font-size: 0.8125rem;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+.points-error {
+  font-size: 0.875rem;
+  color: var(--danger);
+}
+.points-pulse dl {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 0.875rem;
+  margin: 1rem 0 0.8rem;
+}
+.points-pulse dt,
+.points-plan-edit small {
+  color: var(--ink-secondary);
+  font-size: 0.8125rem;
+}
+.points-pulse dd {
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+  font-size: 1.38rem;
+  margin-top: 0.3rem;
+  overflow-wrap: anywhere;
+}
+.points-pulse dd span {
+  font-size: 0.75rem;
+  color: var(--ink-muted);
+  font-weight: 500;
+}
+@container points (width < 29rem) {
+  .points-pulse dl {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .points-pulse dd {
+    margin-top: 0;
+    font-size: 1.23rem;
+  }
+}
+.points-presets,
+.renew-plans {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 0.45rem;
+}
+:is(.points-presets, .renew-plans) button {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 0.16rem;
+  min-height: 4.4rem;
+  padding: 0.65rem 0.26rem;
+  background: var(--glass-bg-subtle);
+  border: 1px solid var(--glass-border);
+  border-radius: 0.92rem;
+  font-size: 0.75rem;
+  color: var(--ink-secondary);
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+  transition:
+    background-color 150ms,
+    border-color 150ms,
+    transform 130ms cubic-bezier(0.23, 1, 0.32, 1);
+}
+:is(.points-presets, .renew-plans) button strong {
+  font-size: 0.875rem;
+  font-weight: 650;
+  color: var(--ink-primary);
+}
+:is(.points-presets, .renew-plans) button[aria-pressed="true"] {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+:is(.points-presets, .renew-plans) button[aria-pressed="true"] strong,
+.renew-plans small {
+  color: var(--accent-strong);
+}
+.renew-plans small {
+  font-size: 0.75rem;
+}
+@media (hover: hover) and (pointer: fine) {
+  :is(.points-presets, .renew-plans) button:enabled:hover {
+    border-color: var(--accent);
+  }
+}
+@media (prefers-reduced-motion: no-preference) {
+  :is(.points-presets, .renew-plans) button:enabled:active {
+    transform: scale(0.97);
+  }
+}
+.points-inputs,
+.points-plan-edit {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.72rem;
+  align-items: end;
+}
+.points-plan-edit > div:last-child {
+  align-self: center;
+  text-align: right;
+}
+.points-plan-edit strong {
+  display: block;
+  font-size: 1rem;
+  overflow-wrap: anywhere;
+}
+.points-estimate {
+  display: grid;
+  gap: 0.2rem;
+  border-radius: 1rem;
+  padding: 1rem;
+  color: var(--ink-secondary);
+  font-size: 0.82rem;
+  background: linear-gradient(115deg, var(--accent-soft), var(--glass-bg-subtle));
+}
+.points-estimate strong {
+  color: var(--accent-strong);
+  font-size: 1.55rem;
+  font-weight: 660;
+}
+.points-costs {
+  font-size: 0.875rem;
+  font-variant-numeric: tabular-nums;
+}
+.points-costs > div {
+  padding-block: 0.72rem;
+}
+.points-costs > div + div {
+  border-top: 1px solid var(--glass-border-subtle);
+}
+.points-costs dt {
+  color: var(--ink-secondary);
+}
+.points-costs dd {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+  align-items: center;
+}
+.points-costs small {
+  font-size: 0.75rem;
+  color: var(--accent-strong);
+}
+.reward-title {
+  gap: 0.65rem;
+  flex-wrap: wrap;
+  padding-block: 0.85rem;
+}
+.reward-title + .reward-title {
+  border-top: 1px solid var(--glass-border-subtle);
+}
+.reward-title > div {
+  flex: 1;
+  min-width: min(100%, 8.25rem);
+}
+.reward-title > .glass-button {
+  min-height: 44px;
+  margin-left: auto;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+.reward-icon {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 2.25rem;
+  height: 2.25rem;
+  color: var(--accent-strong);
+  border-radius: 0.82rem;
+  background: var(--accent-soft);
+}
+.reward-meter {
+  appearance: none;
+  display: block;
+  width: 100%;
+  margin-top: 0.32rem;
+  height: 0.35rem;
+  border: 0;
+  border-radius: 2rem;
+  overflow: hidden;
+  color: var(--accent);
+  background: var(--glass-border);
+}
+.reward-meter::-webkit-progress-bar {
+  background: var(--glass-border);
+}
+.reward-meter::-webkit-progress-value {
+  background: var(--accent);
+  border-radius: 2rem;
+}
+.reward-meter::-moz-progress-bar {
+  background: var(--accent);
+  border-radius: 2rem;
+}
+.reward-week,
+.reward-medal summary {
+  font-size: 0.8125rem;
+  flex-wrap: wrap;
+  min-height: max(44px, 2.75rem);
+  color: var(--ink-secondary);
+}
+.reward-week {
+  padding: 0.55rem 0.75rem;
+  background: var(--glass-bg-subtle);
+  border-radius: 0.8rem;
+}
+.reward-week svg {
+  color: var(--accent-strong);
+}
+.reward-week strong,
+.reward-medal strong {
+  margin-left: auto;
+  color: var(--accent-strong);
+}
+.reward-medal summary {
+  list-style: none;
+  cursor: pointer;
+  padding-inline: 0.75rem;
+}
+.reward-medal summary::-webkit-details-marker {
+  display: none;
+}
+.reward-medal summary::after {
+  content: "";
+  width: 0.42rem;
+  height: 0.42rem;
+  border-bottom: 1.5px solid currentColor;
+  border-right: 1.5px solid currentColor;
+  transform: rotate(45deg);
+}
+.reward-medal[open] summary::after {
+  transform: rotate(225deg);
+}
+.reward-medal p {
+  padding: 0 0.75rem 0.5rem;
+}
+@media (max-width: 370px) {
+  .reward-icon {
+    display: none;
+  }
+  :is(.points-presets, .renew-plans) button strong {
+    font-size: 0.8rem;
+  }
+}

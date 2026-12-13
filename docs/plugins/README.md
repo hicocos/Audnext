@@ -32,7 +32,7 @@
 | `match` | 可省略。可声明最多 8 个 `{ "field": "…", "operator": "…", "value": "…" }`，各条件均须满足 |
 | `fields` | 至少声明一个 `{ "name": "…", "source": "…" }`。每个名称和来源只使用一次。名称以字母开头，最多 48 个 ASCII 字母、数字或下划线。`constructor` 和 `prototype` 保留 |
 
-`match.field` 可取 `title` 或 `catalog`。`catalog` 检索标题、作者、演播者、系列、标签及别名中的独立值。`match.operator` 可取 `equals` 或 `contains`。每个 `value` 含 1–128 字符。匹配采用 Unicode 规范化和大小写折叠，标点和通配符按字面值比较。
+`match.field` 可取 `title` 或 `catalog`。`catalog` 检索标题、副标题、作者、演播者、系列、分类、标签及别名中的独立值。`match.operator` 可取 `equals` 或 `contains`。每个 `value` 含 1–128 字符。匹配采用 Unicode 规范化和大小写折叠，标点和通配符按字面值比较。
 
 | `fields.source` | JSON 值 |
 | --- | --- |
