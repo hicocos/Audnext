@@ -103,10 +103,8 @@ def keep_primary_web(previous_root, web):
 
 
 def release_ledger(release, schema):
-    migrations = release / "migrations"
-    ledger = expected_ledger(schema, migrations)
-    latest = max((int(path.name.split("_", 1)[0]) for path in migrations.glob("[0-9]*.sql")), default=0)
-    require(len(ledger) == latest == schema and ledger == expected_ledger(schema), "release ledger mismatch")
+    ledger = expected_ledger(migrations=release / "migrations")
+    require(len(ledger) == schema and ledger == expected_ledger(schema), "release ledger mismatch")
     return ledger
 
 

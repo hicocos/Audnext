@@ -1,4 +1,5 @@
 """Upgrade a populated cluster, reapply grants and run SQL and Rust database tests."""
+import hashlib
 import json
 from pathlib import Path
 import runpy
@@ -15,6 +16,38 @@ def check_release_ledger(sql, version=None):
     ledger = json.loads(sql(tools["LEDGER"]))
     tools["check_ledger"](ledger)
     assert len(ledger) == (version if version is not None else tools["CURRENT_SCHEMA"])
+
+
+def check_history(work, env, sql):
+    # Fingerprint of the version, description and SHA-384 rows produced by v0.1.0.
+    history = sql("""
+        SELECT json_agg(json_build_array(version, description, encode(checksum, 'hex')) ORDER BY version)
+        FROM _sqlx_migrations WHERE version <= 49
+    """)
+    canonical = json.dumps(json.loads(history), separators=(",", ":")).encode()
+    assert hashlib.sha256(canonical).hexdigest() == (
+        "4ec26e45e933da96c31ae5db25f41b31d8a7074d26a0d2af04a5fe5ac8c58fc1")
+    query = "SELECT * FROM _sqlx_migrations ORDER BY version"
+    before = sql(query)
+    run(BIN / "audiobook-api", "migrate", env=env)
+    assert sql(query) == before
+
+    tools = runpy.run_path(str(REPO / "deploy/ops/backup.py"))
+    legacy = work / "legacy"
+    legacy.mkdir()
+    for name, body in tools["migration_sections"](REPO / "migrations"):
+        if int(name[:4]) <= 49:
+            (legacy / (name.decode() + ".sql")).write_bytes(body)
+    ledger = tools["expected_ledger"](migrations=legacy)
+    tools["check_ledger"](ledger)
+    ledger[0][1] = "0" * 96
+    try:
+        tools["check_ledger"](ledger)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("restore accepted an invalid historical checksum")
+    print("v0.1.0 migration history, repeat migration and legacy release checks passed", flush=True)
 
 
 def upgrade(work, env, sql):
@@ -53,6 +86,7 @@ def upgrade(work, env, sql):
 
 def checks(work, env, sql):
     check_release_ledger(sql)
+    check_history(work, env, sql)
     for path in sorted(Path(__file__).parent.glob("*.sql")):
         print("SQL", path.name, flush=True)
         sql(path.read_text())

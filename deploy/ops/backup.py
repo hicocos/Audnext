@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import stat
 import subprocess
@@ -19,10 +20,6 @@ from uuid import UUID, uuid4
 
 DEFAULT_SQL_LIMIT = 8 * 1024**3
 SQL_CHUNK = 128 * 1024
-# Release verification and restore must agree on every supported migration boundary.
-CURRENT_SCHEMA = 49
-MANIFEST_SCHEMAS = (27, 28, 29, 30, 31, 34, *range(36, CURRENT_SCHEMA + 1))
-SUPPORTED_SCHEMAS = (13, 14, 26, *MANIFEST_SCHEMAS)
 MIGRATIONS = Path(__file__).resolve().parents[2] / "migrations"
 LEDGER = """SELECT coalesce(json_agg(json_build_array(version,encode(checksum,'hex'))
                          ORDER BY version), '[]') FROM public._sqlx_migrations"""
@@ -121,10 +118,35 @@ def digest(file):
         return hashlib.file_digest(handle, "sha256").hexdigest()
 
 
-def expected_ledger(version, migrations=MIGRATIONS):
-    return [[int(path.name.split("_", 1)[0]), hashlib.sha384(path.read_bytes()).hexdigest()]
-            for path in sorted(migrations.glob("[0-9][0-9][0-9][0-9]_*.sql"))
-            if int(path.name.split("_", 1)[0]) <= version]
+def migration_sections(migrations):
+    files = sorted(migrations.glob("*.sql"))
+    require(files, "missing migration SQL")
+    if files == [migrations / "schema.sql"]:
+        prefix, *sections = files[0].read_bytes().split(b"-- migration: ")
+        require(not prefix and sections, "missing first migration header")
+        for section in sections:
+            name, _, sql = section.partition(b"\n")
+            yield name, sql
+    else:
+        # v0.1.0 and older releases store one file per SQLx version.
+        for path in files:
+            yield path.stem.encode(), path.read_bytes()
+
+
+def expected_ledger(version=None, migrations=MIGRATIONS):
+    ledger = []
+    for n, (name, sql) in enumerate(migration_sections(migrations), 1):
+        require(re.fullmatch(rb"%04d_[a-z0-9_]+" % n, name)
+                and sql.strip() and sql.endswith(b"\n") and b"\r" not in sql,
+                f"invalid migration at version {n}")
+        ledger.append([n, hashlib.sha384(sql).hexdigest()])
+    return ledger[:version]
+
+
+# Release verification and restore must agree on every supported migration boundary.
+CURRENT_SCHEMA = len(expected_ledger())
+MANIFEST_SCHEMAS = (27, 28, 29, 30, 31, 34, *range(36, CURRENT_SCHEMA + 1))
+SUPPORTED_SCHEMAS = (13, 14, 26, *MANIFEST_SCHEMAS)
 
 
 def check_ledger(ledger):

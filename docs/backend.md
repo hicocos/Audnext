@@ -6,10 +6,21 @@
 | --- | --- |
 | `audiobook-api` | 处理原生与 Audiobookshelf 请求，校验用户、设备、书库权限和媒体范围。迁移与维护命令使用独立连接。 |
 | `audiobook-worker` | 在 PostgreSQL 中领取和续租任务，扫描只读原件，生成媒体副本、HLS 与 MP4，并执行账号和邮件任务。 |
-| [PostgreSQL](../migrations) | 保存授权、书目版本、播放进度、回执和任务状态。两个进程各用自己的数据库角色与连接池。 |
+| [PostgreSQL](../migrations/schema.sql) | 保存授权、书目版本、播放进度、回执和任务状态。两个进程各用自己的数据库角色与连接池。 |
 | [Nginx](../deploy/nginx.conf.in) | 对外提供 HTTPS，通过内部路径发送 API 授权的音频字节，并记录下载完成状态。 |
 
 排查书目差异时先区分当前书目与会话选中的媒体版本。重新扫描可能发布新版本，既有会话仍绑定旧时间轴。回执引用原版本，保存当时的会话字段和可变校验信息。重试仍检查访问权限和副本可用性。
+
+## 何时添加数据库迁移
+
+只维护 [migrations/schema.sql](../migrations/schema.sql)。普通界面、业务逻辑和查询调整无需迁移。需要持久变更表、索引、视图、函数或已有数据时才追加一节。
+
+- 同一轮开发中，还没发布、也没应用到需要保留的数据库的关联改动，尽量合在一节。必须分阶段上线或分开提交的改动可分节。
+- 下一节从独立一行 `-- migration: 0050_short_name` 开始，替换为简短的小写英文名称。编号连续递增，使用 LF 换行，SQL 末尾保留换行。段标记只用于划分版本。
+- 已发布或已部署的段保持原样，包括注释、空行和结尾换行。修正时追加新段。个人开发库已执行过仍在编辑的段时，使用新的临时库复测。
+- 构建时会检查编号和已发布部分的摘要。发布含新迁移的版本前，核对旧段未改，运行下方测试，再将 `crates/platform/build.rs` 的 `PUBLISHED_THROUGH` 与 `PUBLISHED_SHA256` 更新为新的最后版本和 `sha256sum migrations/schema.sql` 的结果。重新构建并验证后发布。
+
+部署使用 `audiobook-api migrate` 或 Compose 的 `migrate` 服务。SQLx 逐段执行、记录和校验，已有站点只补缺少的版本。详见[部署步骤](../deploy/README.md#升级到-0049)。
 
 ## 本地检查
 
@@ -25,7 +36,7 @@ python3 crates/platform/tests/run_backend.py
 
 | 检查 | 主要覆盖范围 |
 | --- | --- |
-| Rust、SQL 与迁移 | 格式、Clippy、包含数据库用例的 Rust 测试、空库安装、带数据的 0048 升级、重复迁移和授权、共享副本状态 |
+| Rust、SQL 与迁移 | 格式、Clippy、包含数据库用例的 Rust 测试、空库安装、带数据的 0048 升级、v0.1.0 迁移校验、旧发行包识别、重复迁移和授权、共享副本状态 |
 | HTTP 与账号 | 请求大小、提前拒收请求体时的 HTTP/1 连接处理、排队和过载、登录轮换、等待锁期间撤销凭据、重复写入、权限、邀请、积分、极验、邮件规则 |
 | 书库与播放 | 书目授权、排序、分页、组合筛选、并发编辑、时间轴边界、跨版本映射、幂等重试、原生及 Audiobookshelf 接口 |
 | [ABS 导入](abs-import.md) | 预览与提交、显式绑定、时间取整、书签冲突、重复收据、预览后撤权、恢复权限后重试 |
@@ -64,7 +75,7 @@ SCAN_LONG_TRACKS=4096 python3 crates/platform/tests/scan_recognition.py
 ## 排查运行问题
 
 - 先看 API 和 worker 各自的 `/readyz`。worker 的数据库校验失败时暂停领取任务、账号维护和邮件投递。只有媒体卷未就绪时，依赖数据库的账号与邮件任务仍可执行。
-- 目录统计使用[全库视图](../migrations/0049_catalog_lookup.sql)，单书和分页结果使用按版本查询（`crates/platform/queries/page_snapshot.sql`）。两者都按故障、未安装、未知、已安装的优先级判断共享副本。修改状态逻辑时，运行带数据的升级测试并检查原生与 ABS 详情。
+- 目录统计使用[迁移 0049](../migrations/schema.sql) 中的 `media_version_snapshot_states` 视图，单书和分页结果使用按版本查询（`crates/platform/queries/page_snapshot.sql`）。两者都按故障、未安装、未知、已安装的优先级判断共享副本。修改状态逻辑时，运行带数据的升级测试并检查原生与 ABS 详情。
 - 首页在同一次查询内复用异常版本列表。核对续听系列时，先确认书库播放权、已完成卷序和未完成的收听记录。尚无音轨或副本未就绪的卷会被跳过。
 - 按 `cause` 汇总 `ab_http_unavailable_total`，对照 `ab_http_waiting` 和 `ab_pg_acquire_seconds`。队列等待、连接池超时、锁等待和语句超时需要分别排查。API 与 Nginx 都把 304 计作成功。
 - 按 `result` 查看 `ab_cover_requests_total`。`hit` 表示直接命中，`coalesced` 表示等候同一缩略图的生成后命中，`miss` 表示需要生成。该指标仅统计经过授权的缩略图请求。

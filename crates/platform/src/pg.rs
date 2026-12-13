@@ -11,13 +11,14 @@ pub(crate) mod transfers;
 
 use std::{
     borrow::Cow,
+    sync::LazyLock,
     time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, ensure};
 use sqlx::{
     ConnectOptions, Connection, PgConnection, PgPool, Postgres,
-    migrate::Migrator,
+    migrate::{Migration, MigrationType, Migrator},
     pool::PoolConnection,
     postgres::{PgConnectOptions, PgPoolOptions},
 };
@@ -28,7 +29,25 @@ use crate::{
     metrics::Metrics,
 };
 
-static MIGRATOR: Migrator = sqlx::migrate!("../../migrations");
+static MIGRATOR: LazyLock<Migrator> = LazyLock::new(|| {
+    let sections: &[(i64, &str, &str)] = include!(concat!(env!("OUT_DIR"), "/migrations.rs"));
+    let migrations = sections
+        .iter()
+        .map(|&(version, description, sql)| {
+            Migration::new(
+                version,
+                description.into(),
+                MigrationType::Simple,
+                sql.into(),
+                false,
+            )
+        })
+        .collect();
+    Migrator {
+        migrations: Cow::Owned(migrations),
+        ..Migrator::DEFAULT
+    }
+});
 
 #[derive(Debug)]
 pub enum Error {

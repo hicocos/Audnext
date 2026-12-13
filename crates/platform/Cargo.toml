@@ -6,6 +6,9 @@ edition.workspace = true
 rust-version.workspace = true
 publish = false
 
+[build-dependencies]
+sha2 = "0.10"
+
 [dependencies]
 anyhow = "1"
 argon2 = { version = "0.5.3", features = ["std"] }
