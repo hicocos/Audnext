@@ -20,7 +20,13 @@
 - 已发布或已部署的段保持原样，包括注释、空行和结尾换行。修正时追加新段。个人开发库已执行过仍在编辑的段时，使用新的临时库复测。
 - 构建时会检查编号和已发布部分的摘要。发布含新迁移的版本前，核对旧段未改，运行下方测试，再将 `crates/platform/build.rs` 的 `PUBLISHED_THROUGH` 与 `PUBLISHED_SHA256` 更新为新的最后版本和 `sha256sum migrations/schema.sql` 的结果。重新构建并验证后发布。
 
-部署使用 `audiobook-api migrate` 或 Compose 的 `migrate` 服务。SQLx 逐段执行、记录和校验，已有站点只补缺少的版本。详见[部署步骤](../deploy/README.md#升级到-0049)。
+部署使用 `audiobook-api migrate` 或 Compose 的 `migrate` 服务。详见[部署步骤](../deploy/README.md#升级到-0049)。
+
+### 空库初始化与旧库升级
+
+空库直接使用编译进 API 的 `crates/platform/queries/bootstrap_0049.sql`。它在同一事务内建立最终结构和初始数据，并按原始 SQLx 版本登记校验值。这些记录的 `execution_time` 为 0，代表由快照覆盖。新装成功时输出 `database_initialized`。已有迁移记录的库按原历史升级，指定 `migrate --through 47` 等早期目标时也走历史路径。后续追加的版本在两条路径上使用同一份 SQL。
+
+日常变更只追加到 `migrations/schema.sql`，无需同步编辑 0049 快照。更新快照时，在独立的 PostgreSQL 17 空库先执行 `migrate --through 1`，再迁移到目标版本。应用服务角色授权前用 `pg_dump --schema-only --no-owner --no-security-labels --exclude-table=public._sqlx_migrations` 导出结构，保留列注释和函数的权限撤销语句，去掉 psql 指令、会话设置及环境信息。根据原迁移补齐初始行，现场生成 UUID 和时间，避免复制任何实例数据。更新 `pg.rs` 的 `BASELINE` 和引用路径后，运行下方检查。
 
 ## 本地检查
 
@@ -36,7 +42,7 @@ python3 crates/platform/tests/run_backend.py
 
 | 检查 | 主要覆盖范围 |
 | --- | --- |
-| Rust、SQL 与迁移 | 格式、Clippy、包含数据库用例的 Rust 测试、空库安装、带数据的 0048 升级、v0.1.0 迁移校验、旧发行包识别、重复迁移和授权、共享副本状态 |
+| Rust、SQL 与迁移 | 格式、Clippy、数据库用例、空库与历史升级的结构、权限和默认数据对比、并发初始化与失败回滚、带数据的 0048 升级、v0.1.0 兼容校验、重复迁移和授权、共享副本状态 |
 | HTTP 与账号 | 请求大小、提前拒收请求体时的 HTTP/1 连接处理、排队和过载、登录轮换、等待锁期间撤销凭据、重复写入、权限、邀请、积分、极验、邮件规则 |
 | 书库与播放 | 书目授权、排序、分页、组合筛选、并发编辑、时间轴边界、跨版本映射、幂等重试、原生及 Audiobookshelf 接口 |
 | [ABS 导入](abs-import.md) | 预览与提交、显式绑定、时间取整、书签冲突、重复收据、预览后撤权、恢复权限后重试 |

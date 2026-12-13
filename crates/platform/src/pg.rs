@@ -18,7 +18,7 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use sqlx::{
     ConnectOptions, Connection, PgConnection, PgPool, Postgres,
-    migrate::{Migration, MigrationType, Migrator},
+    migrate::{Migrate, Migration, MigrationType, Migrator},
     pool::PoolConnection,
     postgres::{PgConnectOptions, PgPoolOptions},
 };
@@ -314,29 +314,75 @@ pub async fn migration_connection() -> Result<PgConnection> {
     connection.map_err(|_| anyhow::anyhow!("migration database connection failed"))
 }
 
-pub async fn migrate(through: Option<i64>) -> Result<()> {
-    let mut conn = migration_connection().await?;
-    if let Some(version) = through {
-        ensure!(
-            MIGRATOR.version_exists(version),
-            "unknown migration version"
-        );
-        let migrations = MIGRATOR
-            .iter()
-            .take_while(|migration| migration.version <= version)
-            .cloned()
-            .collect();
-        let subset = Migrator {
-            migrations: Cow::Owned(migrations),
-            ..Migrator::DEFAULT
-        };
-        subset.run_direct(&mut conn).await?;
-    } else {
-        MIGRATOR.run_direct(&mut conn).await?;
+const BASELINE: usize = 49;
+
+// The caller holds SQLx's database lock, including across simultaneous first starts.
+async fn initialize_empty_database(conn: &mut PgConnection) -> Result<()> {
+    let mut tx = conn.begin().await?;
+    tx.ensure_migrations_table().await?;
+    let has_history: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT FROM public._sqlx_migrations)")
+            .fetch_one(&mut *tx)
+            .await?;
+    if has_history {
+        tx.commit().await?;
+        return Ok(());
     }
-    tracing::info!(
-        event = "migration_complete",
-        version = through.unwrap_or_else(|| MIGRATOR.iter().last().unwrap().version)
+
+    let occupied: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT FROM pg_catalog.pg_class
+         WHERE relnamespace = 'public'::regnamespace
+           AND relkind IN ('r','p','f','v','m','S')
+           AND oid <> 'public._sqlx_migrations'::regclass)",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    ensure!(!occupied, "nonempty public schema has no migration history");
+
+    sqlx::raw_sql(include_str!("../queries/bootstrap_0049.sql"))
+        .execute(&mut *tx)
+        .await?;
+
+    // Keep the original identities for older binaries, readiness and restore.
+    // Zero elapsed time denotes a version covered by the snapshot.
+    let covered = &MIGRATOR.migrations[..BASELINE];
+    sqlx::query(
+        "INSERT INTO public._sqlx_migrations (version, description, success, checksum, execution_time)
+         SELECT version, description, true, checksum, 0
+         FROM unnest($1::bigint[], $2::text[], $3::bytea[]) AS m(version, description, checksum)",
+    )
+    .bind(covered.iter().map(|m| m.version).collect::<Vec<_>>())
+    .bind(covered.iter().map(|m| m.description.as_ref()).collect::<Vec<_>>())
+    .bind(covered.iter().map(|m| m.checksum.as_ref()).collect::<Vec<_>>())
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    tracing::info!(event = "database_initialized", version = BASELINE);
+    Ok(())
+}
+
+pub async fn migrate(through: Option<i64>) -> Result<()> {
+    let version = through.unwrap_or_else(|| MIGRATOR.iter().last().unwrap().version);
+    ensure!(
+        MIGRATOR.version_exists(version),
+        "unknown migration version"
     );
+    // Versions start at 1 and are checked for continuity at build time.
+    let target = version as usize;
+    let plan = Migrator {
+        migrations: Cow::Borrowed(&MIGRATOR.migrations[..target]),
+        locking: false,
+        ..Migrator::DEFAULT
+    };
+    let mut conn = migration_connection().await?;
+    conn.lock().await?;
+    if target >= BASELINE {
+        initialize_empty_database(&mut conn).await?;
+    }
+    // Validate the ledger and apply any versions after the snapshot, or all
+    // pending historical changes for databases that already had a ledger.
+    plan.run_direct(&mut conn).await?;
+    conn.unlock().await?;
+    tracing::info!(event = "migration_complete", version);
     Ok(())
 }

@@ -1,4 +1,5 @@
 """Upgrade a populated cluster, reapply grants and run SQL and Rust database tests."""
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 from pathlib import Path
@@ -6,7 +7,7 @@ import runpy
 import subprocess
 import tempfile
 
-from backend_support import BIN, REPO, cluster, grant_roles, run, server
+from backend_support import BIN, PG, REPO, cluster, grant_roles, run, server
 from catalog import seed
 
 
@@ -50,6 +51,93 @@ def check_history(work, env, sql):
     print("v0.1.0 migration history, repeat migration and legacy release checks passed", flush=True)
 
 
+def initial_rows(sql):
+    tables = sql("SELECT quote_ident(tablename) FROM pg_tables "
+                 "WHERE schemaname='public' AND tablename <> '_sqlx_migrations'").splitlines()
+    rows = sql(" UNION ALL ".join(
+        f"SELECT '{table}', jsonb_agg(to_jsonb(t) ORDER BY to_jsonb(t)) FROM public.{table} t "
+        "HAVING count(*) > 0" for table in tables))
+    data = {name: json.loads(value) for name, value in (line.split("|", 1) for line in rows.splitlines())}
+    # Each install generates its own UUID and timestamp. Check references before normalizing.
+    group, = data["access_groups"]
+    group_id = group.pop("group_id")
+    assert group.pop("updated_at") and group["is_default"] and group_id
+    assert data["site_rules"][0].pop("default_group_id") == group_id
+    assert data["access_group_limits"][0].pop("group_id") == group_id
+    return data
+
+
+def check_bootstrap(env, sql):
+    api = BIN / "audiobook-api"
+
+    def database(name):
+        sql(f"CREATE DATABASE {name} OWNER ab_owner ENCODING 'UTF8'", "-U", "postgres")
+        dsn = env["AB_MIGRATE_DATABASE_URL"].replace("/audiobook?", f"/{name}?")
+        assert dsn != env["AB_MIGRATE_DATABASE_URL"]
+        return dict(env, PGDATABASE=name, AB_MIGRATE_DATABASE_URL=dsn)
+
+    def schema(config):
+        dump = run(PG / "pg_dump", "--schema-only", "--no-owner", env=config)
+        # PostgreSQL randomizes the psql restriction key for each dump.
+        return [line for line in dump.splitlines() if not line.startswith(("\\restrict ", "\\unrestrict "))]
+
+    # Force the historical path. This includes the old table and its later removal.
+    historical = database("historical")
+
+    def replay(query, *args):
+        return sql(query, "-d", "historical", *args)
+
+    run(api, "migrate", "--through", "47", env=historical)
+    assert replay("SELECT to_regclass('public.featured_books') IS NOT NULL") == "t"
+    run(api, "migrate", env=historical)
+    grant_roles(replay)
+    assert replay("SELECT to_regclass('public.featured_books') IS NULL") == "t"
+    assert schema(env) == schema(historical), "bootstrap schema or privileges differ from migration history"
+    assert initial_rows(sql) == initial_rows(replay)
+
+    concurrent = database("concurrent_init")
+
+    def admin(query):
+        return sql(query, "-d", "concurrent_init", "-U", "postgres")
+
+    admin("CREATE TABLE existing_data (value text); INSERT INTO existing_data VALUES ('preserve')")
+    failed = subprocess.run([api, "migrate"], env=concurrent, capture_output=True)
+    assert failed.returncode != 0
+    assert admin("SELECT value FROM existing_data") == "preserve"
+    assert admin("SELECT to_regclass('public._sqlx_migrations') IS NULL") == "t"
+    admin("DROP TABLE existing_data")
+
+    # Catch even a short-lived CREATE followed by a DROP. Also inject a late
+    # failure once, before retrying with two simultaneous first starts.
+    admin("""
+        CREATE FUNCTION reject_obsolete_table() RETURNS event_trigger LANGUAGE plpgsql AS $$
+        BEGIN
+            IF EXISTS (SELECT FROM pg_event_trigger_ddl_commands()
+                       WHERE object_identity = 'public.featured_books') THEN
+                RAISE EXCEPTION 'obsolete table created';
+            END IF;
+            IF current_setting('test.fail_init', true) = 'on' AND EXISTS (
+                SELECT FROM pg_event_trigger_ddl_commands() WHERE object_identity = 'public.user_shelf'
+            ) THEN
+                RAISE EXCEPTION 'injected bootstrap failure';
+            END IF;
+        END $$;
+        CREATE EVENT TRIGGER check_initial_tables ON ddl_command_end WHEN TAG IN ('CREATE TABLE')
+            EXECUTE FUNCTION reject_obsolete_table();
+        ALTER DATABASE concurrent_init SET test.fail_init = 'on';
+    """)
+    failed = subprocess.run([api, "migrate"], env=concurrent, capture_output=True)
+    assert failed.returncode != 0
+    assert admin("SELECT count(*) FROM pg_tables WHERE schemaname='public'") == "0"
+    admin("ALTER DATABASE concurrent_init RESET test.fail_init")
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        list(pool.map(lambda _: run(api, "migrate", env=concurrent), range(2)))
+    assert initial_rows(admin) == initial_rows(sql)
+    assert admin("SELECT count(*) FROM _sqlx_migrations WHERE version<=49 "
+                 "AND success AND execution_time=0") == "49"
+    print("Fresh schema, grants, seed rows, transient DDL, rollback and concurrent startup passed", flush=True)
+
+
 def upgrade(work, env, sql):
     check_release_ledger(sql, 48)
     seed(sql, 60, 3)
@@ -87,6 +175,7 @@ def upgrade(work, env, sql):
 def checks(work, env, sql):
     check_release_ledger(sql)
     check_history(work, env, sql)
+    check_bootstrap(env, sql)
     for path in sorted(Path(__file__).parent.glob("*.sql")):
         print("SQL", path.name, flush=True)
         sql(path.read_text())

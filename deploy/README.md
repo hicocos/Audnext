@@ -73,7 +73,10 @@ psql -h 127.0.0.1 -U ab_owner -d audiobook -v ON_ERROR_STOP=1 \
   -v api_role=ab_api -v worker_role=ab_worker -f deploy/grants.sql
 ```
 
-空库安装和已有版本升级都使用上述入口。SQLx 在 PostgreSQL 上取得同库 advisory lock，校验已有记录，再为每个待执行的版本单独开启事务。迁移和授权脚本可分别重跑。
+空库安装和已有版本升级都使用上述入口。初始化和升级共用 SQLx 的 PostgreSQL 迁移锁，迁移和授权脚本可分别重跑。
+
+- **首次安装**请提供空的专用数据库。程序在一个事务内直接建立 0049 的最终结构、写入默认数据并登记兼容的 49 条版本记录。新库不创建旧精选专题表。没有迁移记录但 `public` 中已有业务表时，程序会停止，请先核对数据库地址及恢复状态。
+- **已有实例**继续校验原来的版本和校验值，只执行未应用的迁移。已处于 0049 的实例不需要重新初始化。更早的库仍会执行适用的升级步骤，包括 0048 对旧精选专题表的清理。
 
 请用 `audiobook-api migrate` 或 Compose 的 `migrate` 服务执行迁移。通用的 `sqlx migrate run` 无法识别单文件内的版本分段，直接用 psql 执行整个 `schema.sql` 会绕过迁移记录。
 

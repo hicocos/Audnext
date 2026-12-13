@@ -47,6 +47,11 @@ jobs:
         run: |
           mkdir -p library
           docker compose up -d --no-build --wait --wait-timeout 180
+          # A fresh installation covers 0001..0049 in one transaction on both architectures.
+          docker compose exec -T db psql -XqAt -v ON_ERROR_STOP=1 -U postgres -d audiobook \
+            -c "SELECT count(*) = 49 AND bool_and(success AND execution_time = 0)
+                  AND to_regclass('public.featured_books') IS NULL
+                FROM public._sqlx_migrations WHERE version BETWEEN 1 AND 49" | grep -Fx t
           docker compose exec -T edge cat /run/audiobook-tls/active/cert.pem > "$RUNNER_TEMP/ca.pem"
           for path in / /app/ /api/v1/site; do
             curl --cacert "$RUNNER_TEMP/ca.pem" --fail --silent --show-error --max-time 10 \
