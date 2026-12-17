@@ -1,7 +1,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::OpenOptions,
-    io::ErrorKind,
+    io::{self, BufReader, Read},
     os::unix::fs::OpenOptionsExt,
     path::{Component, Path, PathBuf},
 };
@@ -14,7 +14,20 @@ use uuid::Uuid;
 
 use crate::pg::catalog::{Fields, MAX_SAFE};
 
-pub(super) const LIMIT: usize = 64 * 1024 * 1024;
+// Hash the exact input bytes while decoding. No second full-size byte buffer
+// and no fixed byte quota on a local operator-provided migration bundle.
+struct HashReader<R> {
+    source: R,
+    digest: Sha256,
+}
+
+impl<R: Read> Read for HashReader<R> {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        let n = self.source.read(bytes)?;
+        self.digest.update(&bytes[..n]);
+        Ok(n)
+    }
+}
 
 pub(super) fn read<T: serde::de::DeserializeOwned>(path: &str) -> Result<(T, String)> {
     let file = OpenOptions::new()
@@ -22,21 +35,25 @@ pub(super) fn read<T: serde::de::DeserializeOwned>(path: &str) -> Result<(T, Str
         .custom_flags(libc::O_NONBLOCK)
         .open(path)
         .context("open import input")?;
-    let bytes =
-        crate::local_file::read_handle(file, LIMIT).map_err(|error| match error.kind() {
-            ErrorKind::InvalidData => anyhow::anyhow!("import input must be a regular file"),
-            ErrorKind::FileTooLarge => anyhow::anyhow!("import input exceeds 64 MiB limit"),
-            _ => error.into(),
-        })?;
-    let digest = hex(&Sha256::digest(&bytes));
-    let value = serde_json::from_slice(&bytes).map_err(|error| {
+    let meta = file.metadata()?;
+    ensure!(meta.is_file(), "import input must be a regular file");
+    let before = crate::scan::files::Stamp::from(meta);
+    let mut reader = HashReader {
+        source: (&file).take(before.size()),
+        digest: Sha256::new(),
+    };
+    let value = serde_json::from_reader(BufReader::new(&mut reader)).map_err(|error| {
         anyhow::anyhow!(
             "invalid import JSON at line {}, column {}",
             error.line(),
             error.column()
         )
     })?;
-    Ok((value, digest))
+    ensure!(
+        reader.source.limit() == 0 && before == crate::scan::files::Stamp::from(file.metadata()?),
+        "import input changed during read"
+    );
+    Ok((value, hex(&reader.digest.finalize())))
 }
 
 pub(super) fn hex(bytes: &[u8]) -> String {
@@ -64,13 +81,7 @@ impl Bundle {
             !self.source_instance.is_nil() && self.source_instance == map.source_instance,
             "source instance mismatch"
         );
-        ensure!(
-            !self.libraries.is_empty()
-                && self.libraries.len() <= 256
-                && self.items.len() <= 10_000
-                && self.users.len() <= 1024,
-            "bundle exceeds the supported library, book or account limit"
-        );
+        ensure!(!self.libraries.is_empty(), "missing source libraries");
         let mut libraries = BTreeSet::new();
         let mut folders = BTreeMap::new();
         for library in &self.libraries {
@@ -105,10 +116,6 @@ impl Bundle {
         for user in &self.users {
             ensure!(users.insert(user.id), "duplicate source user");
         }
-        ensure!(
-            map.users.len() <= 64,
-            "at most 64 explicitly bound accounts per bundle"
-        );
         ensure!(
             map.users.keys().all(|id| users.contains(id)),
             "mapping contains an unknown source user"

@@ -39,7 +39,7 @@ def seed(work, sql, count):
     INSERT INTO media_formats(sha256,size_bytes,stream_index,container,codec,content_type)
         SELECT sha256,size_bytes,0,'mp3','mp3','audio/mpeg' FROM media_contents;
     INSERT INTO media_tracks(version_id,ordinal,offset_ms,duration_ms,label,stream_index,sha256,size_bytes)
-        SELECT '{version}',n,(n-1)*60000,60000,'第'||n||'集',0,sha256(int4send(n)),4
+        SELECT '{version}',n,(n-1)::bigint*60000,60000,'第'||n||'集',0,sha256(int4send(n)),4
         FROM generate_series(1,{count}) n;
     INSERT INTO media_chapters(version_id,title,start_ms,end_ms)
         SELECT version_id,label,offset_ms,offset_ms+duration_ms FROM media_tracks;
@@ -110,6 +110,9 @@ def sessions(public, private, sql, password, item, version, count, runs, last_fi
                   capabilities=dict(formats=[dict(container="mp3", codec="mp3")], hls=False))
     path = "/api/v1/playback/sessions"
     public.request(path, token, body=create, status=403)
+    # The public listener can reject the bearer request before consuming the
+    # body and close this socket. The next request tests a separate route.
+    public.http.close()
     if open_runs:
         # A fresh idempotency key and explicit close on each iteration ensure
         # that these are new sessions, not cached responses or quota failures.
@@ -176,6 +179,10 @@ def sessions(public, private, sql, password, item, version, count, runs, last_fi
     bookmarks = f"/api/v1/items/{item}/bookmarks"
     for pos in [position(0), position(59999), position(60000), position(last_ms)]:
         public.request(bookmarks, token, body=dict(note="Boundary", position=pos), status=201)
+    first = public.request(bookmarks + "?include_total=true&limit=2", token)
+    assert first["total_pages"] == 2 and first["current_page"] == 1
+    last = public.request(bookmarks + "?include_total=true&limit=2&cursor=" + first["next_cursor"], token)
+    assert last["total_pages"] == 2 and last["current_page"] == 2 and last["next_cursor"] is None
     invalid = [dict(position(0), book_ms=60000, track_ms=60000),
                dict(position(0), book_ms=-1, track_ms=-1),
                dict(position(0), book_ms=2**63 - 1, track_ms=2**63 - 1),
@@ -260,24 +267,44 @@ def sessions(public, private, sql, password, item, version, count, runs, last_fi
         private.request(path + "/cancel-creation", token, body=create, headers=key, status=204)
         assert private.request(path, token, body=create, headers=key, status=409)["code"] == "SESSION_CLOSED"
 
+    for base in ("/abs", "/abs/"):
+        assert public.request(base) == public.request("/abs/status")
+        html, headers = public.raw(base, headers={"Accept": "text/html,application/xhtml+xml"})
+        assert "复制服务器地址" in html.decode() and "nonce-" in headers["Content-Security-Policy"]
     abs_token = public.login("listener", password, abs_client=True)
     play = f"/abs/api/items/{item}/play"
-    public.request(play, abs_token, body={}, status=403)
-    abs_session = private.request(play, abs_token, body={})
+    public.request(play, method="POST", status=401)
+    public.request(play, token, method="POST", status=401)
+    abs_session = public.request(play, abs_token, body=dict(forceDirectPlay=True, mediaPlayer="android"))
     assert len(abs_session["audioTracks"]) == count
     path = "/abs/api/session/" + abs_session["id"]
+    track_path = path + "/track/1"
+    direct = track_path.replace("/abs/api/", "/abs/public/")
+    public.raw(track_path, status=401)
+    public.raw(track_path, abs_token)
+    public.raw(track_path + "?token=" + abs_token)
+    public.raw(direct, token, status=401)
+    public.raw(direct + "?token=invalid", status=401)
+    public.raw(direct, method="HEAD")
+    _, headers = public.raw(direct, headers={"Range": "bytes=0-1"})
+    assert "slice=0-1" in headers["x-accel-redirect"]
+    public.raw(direct.replace(abs_session["id"], session["session_id"]), status=404)
+    assert public.request(path, abs_token)["id"] == abs_session["id"]
     if count <= 20:
         detail_url = f"/abs/api/items/{item}?expanded=1"
         detail = public.request(detail_url, abs_token)
         assert abs_session["libraryItem"] == detail and private.request(path, abs_token)["libraryItem"] == detail
         files = detail["media"]["audioFiles"]
-        assert files == detail["media"]["tracks"] and detail["libraryFiles"] == []
+        assert files == detail["media"]["tracks"] and len(detail["libraryFiles"]) == count
         assert detail["media"]["ebookFile"] is None
         for n, (file, track, chapter) in enumerate(zip(files, abs_session["audioTracks"], abs_session["chapters"])):
             assert file["index"] == track["index"] == n + 1 and file["ino"] == layout["tracks"][n]["track_id"]
             assert file["title"] == track["title"] == f"第{n+1}集" and not track["isLocal"]
             assert file["duration"] == track["duration"] == 60 and file["startOffset"] == 60 * n
-            assert file["metadata"] == dict(size=4, filename="", ext="", path="", relPath="")
+            assert file["metadata"] == dict(size=4, filename=f"第{n+1}集.mp3", ext=".mp3", path="", relPath="")
+            library_file = detail["libraryFiles"][n]
+            assert library_file["fileType"] == "audio" and library_file["ino"] == file["ino"]
+            assert library_file["metadata"] == file["metadata"] and file["mimeType"] == "audio/mpeg"
             assert track["mimeType"] == "audio/mpeg" and track["metadata"] is None
             assert chapter == dict(detail["media"]["chapters"][n], id=n + 1)
             assert detail["media"]["chapters"][n]["id"] == n
@@ -292,11 +319,13 @@ def sessions(public, private, sql, password, item, version, count, runs, last_fi
     costs = []
     for i in range(runs + 1):
         started = time.perf_counter()
-        private.request(path + "/sync", abs_token, body=dict(currentTime=60 + i, timeListened=1))
+        public.request(path + "/sync", abs_token, body=dict(currentTime=60 + i, timeListened=1))
         costs.append((time.perf_counter() - started) * 1000)
     print(f"ABS sync median {statistics.median(costs[1:]):.2f} ms", flush=True)
     private.request(path + "/sync", abs_token, body=dict(currentTime=last_ms / 1000 + 1.1), status=422)
-    private.request(path + "/close", abs_token, body=dict(currentTime=last_ms / 1000 + .5))
+    public.request(path + "/close", abs_token, body=dict(currentTime=last_ms / 1000 + .5))
+    public.raw(direct, status=404)
+    public.request(track_path, abs_token, status=409)
     assert public.request(f"/api/v1/items/{item}/progress", token)["position"] == position(last_ms)
     assert public.request(f"/api/v1/items/{item}/completion", token)["completed"]
     archive_manifest(last_file.parents[1], sql, public, token, version, download, count)
@@ -315,8 +344,8 @@ if __name__ == "__main__":
     parser.add_argument("--runs", type=int, default=5)
     parser.add_argument("--open-runs", type=int, default=0, help="also measure independent session creations")
     args = parser.parse_args()
-    if not 2 <= args.tracks <= 10000 or not 1 <= args.runs < 60 or not 0 <= args.open_runs < 60:
-        parser.error("Use 2–10000 tracks, 1–59 sync runs and 0–59 additional session creations")
+    if args.tracks < 2 or not 1 <= args.runs < 60 or not 0 <= args.open_runs < 60:
+        parser.error("Use at least 2 tracks, 1–59 sync runs and 0–59 additional session creations")
     with tempfile.TemporaryDirectory(prefix="audnext-playback-") as directory:
         work = Path(directory)
         with cluster(work) as settings:

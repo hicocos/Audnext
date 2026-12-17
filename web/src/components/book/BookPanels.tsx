@@ -1,12 +1,12 @@
 import { useCallback, useId, useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
 import { Link } from "react-router";
-import { ChevronDown, Library } from "lucide-react";
+import { Library } from "lucide-react";
 import { usePlayer } from "@/contexts/PlayerContext";
-import { useClampedText } from "@/hooks/useClampedText";
 import { linkToEntity } from "@/lib/catalog";
 import type { BookDetail, Chapter } from "@/lib/types";
 import { BookProgressSection } from "./BookProgressSection";
 import { ChapterList } from "./ChapterList";
+import { Synopsis } from "./Synopsis";
 
 type PanelsProps = {
   book: BookDetail;
@@ -134,35 +134,7 @@ function Chapters({
   );
 }
 
-function Synopsis({ text }: { text: string }) {
-  const { ref, expanded, canExpand, toggle } = useClampedText<HTMLParagraphElement>(text);
-  return (
-    <section className="detail-description">
-      <h2>内容简介</h2>
-      <p ref={ref} className={expanded ? "" : "detail-clamp"}>
-        {text}
-      </p>
-      {canExpand && (
-        <button className="detail-expand" type="button" aria-expanded={expanded} onClick={toggle}>
-          {expanded ? "收起简介" : "展开全文"}
-          <ChevronDown size={16} aria-hidden="true" />
-        </button>
-      )}
-    </section>
-  );
-}
-
 function About({ book, library, scopeLink }: Pick<PanelsProps, "book" | "library" | "scopeLink">) {
-  const info = book.bibliography;
-  const publication = [
-    ["出版时间", info?.publishedDate || info?.publishedYear],
-    ["出版社", info?.publisher],
-    ["语言", info?.language],
-    ["分类", info?.genres?.filter((g) => !book.tags.includes(g)).join("、")],
-    ["ISBN", info?.isbn],
-    ["ASIN", info?.asin],
-    ["版本", info?.abridged == null ? undefined : info.abridged ? "删节版" : "完整版"],
-  ].filter((entry) => entry[1]);
   return (
     <>
       {book.description && <Synopsis key={book.description} text={book.description} />}
@@ -192,22 +164,6 @@ function About({ book, library, scopeLink }: Pick<PanelsProps, "book" | "library
             </Link>
           ))}
         </div>
-      )}
-      {publication.length > 0 && (
-        <details className="detail-publication">
-          <summary>
-            出版信息
-            <ChevronDown size={18} />
-          </summary>
-          <dl>
-            {publication.map(([label, value]) => (
-              <div key={label}>
-                <dt>{label}</dt>
-                <dd>{value}</dd>
-              </div>
-            ))}
-          </dl>
-        </details>
       )}
     </>
   );

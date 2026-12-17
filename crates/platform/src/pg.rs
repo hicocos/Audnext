@@ -7,6 +7,7 @@ pub(crate) mod operations;
 pub mod playback;
 pub(crate) mod plugins;
 pub(crate) mod reader_email;
+pub(crate) mod telegram;
 pub(crate) mod transfers;
 
 use std::{
@@ -57,6 +58,10 @@ pub enum Error {
     MediaStore,
     Credentials,
     MembershipExpired,
+    TelegramRequired,
+    TelegramCommunity,
+    TelegramBound,
+    TelegramExpired,
     EmailRestricted,
     Quota(&'static str, i64, u32),
     Maintenance,
@@ -95,6 +100,10 @@ impl Error {
             Self::Quota(reason, _, _) => reason,
             Self::Maintenance => "maintenance",
             Self::Credentials
+            | Self::TelegramRequired
+            | Self::TelegramCommunity
+            | Self::TelegramBound
+            | Self::TelegramExpired
             | Self::MembershipExpired
             | Self::EmailRestricted
             | Self::Conflict

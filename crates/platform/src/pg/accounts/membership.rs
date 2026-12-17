@@ -30,7 +30,7 @@ pub struct UpdatePolicy {
 }
 
 impl Policy {
-    fn price(&self, days: i32) -> i64 {
+    pub(crate) fn price(&self, days: i32) -> i64 {
         let discount = match days {
             7 => self.rewards.week_discount,
             30 => self.rewards.month_discount,
@@ -50,7 +50,7 @@ pub async fn policy(conn: &mut PgConnection) -> Result<Policy, Error> {
     Ok(sqlx::query_as(POLICY).fetch_one(conn).await?)
 }
 
-async fn locked_policy(conn: &mut PgConnection) -> Result<Policy, Error> {
+pub(crate) async fn locked_policy(conn: &mut PgConnection) -> Result<Policy, Error> {
     Ok(sqlx::query_as(&format!("{POLICY} FOR SHARE"))
         .fetch_one(conn)
         .await?)
@@ -185,10 +185,10 @@ pub struct Receipt {
     idempotency_key: Uuid,
     kind: String,
     delta: i64,
-    balance_after: i64,
+    pub(crate) balance_after: i64,
     reason: Option<String>,
     days: Option<i32>,
-    membership_expires_at: Option<DateTime<Utc>>,
+    pub(crate) membership_expires_at: Option<DateTime<Utc>>,
     grace_ends_at: Option<DateTime<Utc>>,
     created_at: DateTime<Utc>,
 }

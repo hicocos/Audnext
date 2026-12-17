@@ -1,6 +1,9 @@
 use std::collections::BTreeMap;
 
-use serde::Deserialize;
+use serde::{
+    Deserialize, Deserializer,
+    de::{IgnoredAny, MapAccess, Visitor},
+};
 use serde_json::{Value, value::RawValue};
 
 use super::{Chapter, Source, genres, list, nonempty, series, text};
@@ -32,10 +35,43 @@ fn markers(value: &RawValue, limit: usize) -> Option<Vec<Chapter>> {
         .collect()
 }
 
-pub(super) fn parse(value: &str, limit: usize) -> Option<Source> {
-    let mut fields: BTreeMap<String, &RawValue> = serde_json::from_str(value).ok()?;
+// Exporters can embed a full track inventory. Never materialize unrelated
+// fields. Keep exact decimal spelling for chapter times and preserve the
+// distinction between null, missing and malformed optional fields.
+struct Fields(BTreeMap<String, Box<RawValue>>);
+
+impl<'de> Deserialize<'de> for Fields {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Known;
+        impl<'de> Visitor<'de> for Known {
+            type Value = Fields;
+            fn expecting(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                out.write_str("ABS metadata object")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Fields, A::Error> {
+                let mut fields = BTreeMap::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "metadata" | "title" | "description" | "authors" | "narrators"
+                        | "series" | "genres" | "tags" | "subtitle" | "explicit" | "chapters" => {
+                            fields.insert(key, map.next_value()?);
+                        }
+                        _ => {
+                            map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(Fields(fields))
+            }
+        }
+        deserializer.deserialize_map(Known)
+    }
+}
+
+pub(super) fn read(input: impl std::io::Read, limit: usize) -> serde_json::Result<Source> {
+    let Fields(mut fields) = serde_json::from_reader(input)?;
     if let Some(raw) = fields.remove("metadata")
-        && let Ok(nested) = serde_json::from_str::<BTreeMap<String, &RawValue>>(raw.get())
+        && let Ok(Fields(nested)) = serde_json::from_str(raw.get())
     {
         fields.extend(nested);
     }
@@ -79,26 +115,22 @@ pub(super) fn parse(value: &str, limit: usize) -> Option<Source> {
         data.fields.tags = Some(tags);
     }
     data.bibliography.subtitle = string("subtitle", 512);
-    data.bibliography.published_year = string("publishedYear", 32);
-    data.bibliography.published_date = string("publishedDate", 64);
-    data.bibliography.publisher = string("publisher", 256);
-    data.bibliography.language = string("language", 64);
-    data.bibliography.isbn = string("isbn", 64);
-    data.bibliography.asin = string("asin", 64);
     data.bibliography.explicit = flag("explicit");
-    data.bibliography.abridged = flag("abridged");
     if let Some(raw) = fields.get("chapters").filter(|v| v.get() != "null") {
         match markers(raw, limit) {
             Some(chapters) => layer.chapters = nonempty(chapters),
             None => layer.invalid_chapters = true,
         }
     }
-    Some(layer)
+    Ok(layer)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn parse(value: &str, limit: usize) -> Option<Source> {
+        read(value.as_bytes(), limit).ok()
+    }
     #[test]
     fn legacy_flat_and_nested_metadata_are_merged() {
         let layer = parse(r##"{"title":"无效旧值","authors":["甲"," 甲 ",null,"乙"],
@@ -110,7 +142,10 @@ mod tests {
         assert_eq!(layer.data.fields.narrators.unwrap(), ["张三"]);
         assert_eq!(layer.data.fields.tags.unwrap(), ["读书"]);
         assert_eq!(layer.data.bibliography.genres, ["小说"]);
-        assert_eq!(layer.data.bibliography.published_year.unwrap(), "1934");
+        assert_eq!(
+            serde_json::to_value(&layer.data.bibliography).unwrap(),
+            serde_json::json!({"genres":["小说"]})
+        );
         assert_eq!(layer.data.fields.series.unwrap(), ["经典", "文集"]);
         assert_eq!(layer.data.sequences["经典"], "2");
         assert_eq!(layer.data.sequences["文集"], "1a");

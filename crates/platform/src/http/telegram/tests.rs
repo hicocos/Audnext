@@ -1,0 +1,227 @@
+use super::*;
+use cards::{Buttons, clip};
+use std::sync::Arc;
+
+// Entry point for tests/telegram.py. Only this test binary has a loopback
+// transport and the Python harness creates its own disposable cluster.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "started by tests/telegram.py"]
+async fn fixture() {
+    let Ok(port) = std::env::var("AUDNEXT_TEST_TELEGRAM_PORT") else {
+        return;
+    };
+    crate::init_logging();
+    let mut runtime = Runtime::new(crate::config::Config::from_env().unwrap(), false).unwrap();
+    Arc::get_mut(&mut runtime.0)
+        .unwrap()
+        .telegram
+        .as_mut()
+        .unwrap()
+        .client = Client::fixture(port.parse().unwrap());
+    let bind = crate::config::listen("AB_API_LISTEN", "127.0.0.1:0").unwrap();
+    assert!(bind.ip().is_loopback());
+    let listener = tokio::net::TcpListener::bind(bind).await.unwrap();
+    crate::service::serve(runtime, listener, Some("https://localhost".into()))
+        .await
+        .unwrap();
+}
+
+fn binding() -> Binding {
+    Binding {
+        owner: Uuid::new_v4(),
+        chat: 4_500_000_000,
+        bot: 5_000_000_001,
+    }
+}
+
+#[test]
+fn token_syntax_rejects_paths_and_oversized_ids() {
+    let sample = "5000000001:abcdefghijklmnopqrstuvwxyz_-A1";
+    assert_eq!(token_id(sample), Some(5_000_000_001));
+    for bad in [
+        "",
+        "-1",
+        "0",
+        "01",
+        " 1",
+        "4503599627370496",
+        "@alias",
+        "1e8",
+        "１",
+    ] {
+        assert!(numeric_id(bad).is_none());
+    }
+    for suffix in ["/getMe", "\n", "?x=1", "#", " :", ":", "@", "%2f", "\\x"] {
+        assert_eq!(token_id(&format!("{sample}{suffix}")), None);
+    }
+}
+
+#[test]
+fn token_and_buttons_are_bound_to_the_site_account_and_recipient() {
+    let key = Key::new(&[0; 32]).unwrap();
+    let who = binding();
+    let token = "5000000001:abcdefghijklmnopqrstuvwxyz_-A1";
+    let mut cipher = key.seal(who, token).unwrap();
+    assert_ne!(cipher, key.seal(who, token).unwrap());
+    assert_eq!(key.open(who, &cipher).as_deref(), Some(token));
+    let buttons = Buttons {
+        key: &key,
+        revision: 7,
+        binding: who,
+        scope: None,
+    };
+    let data = "cancel:acb51dd0-3e7d-4cb4-bc97-c93720655024";
+    let callback = buttons.encode(data);
+    assert_eq!(buttons.decode(&callback), Some(data));
+    assert_eq!(buttons.decode(&format!("{callback}a")), None);
+    assert_eq!(
+        Buttons {
+            revision: 8,
+            ..buttons
+        }
+        .decode(&callback),
+        None
+    );
+    for other in [
+        Binding { chat: 1, ..who },
+        Binding { bot: 1, ..who },
+        Binding {
+            owner: Uuid::new_v4(),
+            ..who
+        },
+    ] {
+        assert!(key.open(other, &cipher).is_none());
+        assert!(
+            Buttons {
+                binding: other,
+                ..buttons
+            }
+            .decode(&callback)
+            .is_none()
+        );
+    }
+    assert!(Key::new(&[1; 32]).unwrap().open(who, &cipher).is_none());
+    cipher[14] ^= 0x10;
+    assert!(key.open(who, &cipher).is_none());
+}
+
+#[test]
+fn command_routing_and_untrusted_text() {
+    use commands::{Input, parse};
+    assert_eq!(
+        parse("/start@AB_bot  register ", "ab_Bot"),
+        Some(Input::Register)
+    );
+    assert_eq!(parse("/start@unrelated_bot", "ab_Bot"), None);
+    assert_eq!(parse("绑定", "ab_Bot"), Some(Input::Bind));
+    assert_eq!(parse("  ABC-abc ", "bot"), Some(Input::Text("ABC-abc")));
+    assert_eq!(parse("x\0y", "bot"), None);
+    assert_eq!(clip("🌙\n山\u{202e}海\t经", 5), "🌙 山海…");
+    assert_eq!(
+        handoff::code_digest("abcd-2345-6efg"),
+        handoff::code_digest(" ABCD23456EFG ")
+    );
+    assert!(handoff::code_digest("ABCD-2345-6EFG").is_some());
+    assert!(handoff::code_digest("ABCD-2345-60lG").is_none());
+}
+
+#[test]
+fn menus_require_safe_defaults_and_single_binding_across_customizations() {
+    let menu = menu::Menu::default();
+    assert!(menu.valid());
+    let mut json = json!(menu);
+    let valid =
+        |json: &Value| serde_json::from_value::<menu::Menu>(json.clone()).is_ok_and(|m| m.valid());
+    json["buttons"][1]["enabled"] = json!(false);
+    assert!(!valid(&json));
+    json["buttons"][1]["enabled"] = json!(true);
+    json["welcome"] = json!("欢迎来到 {站名}\n{公告}\n{联系方式}");
+    assert!(valid(&json));
+    for text in [
+        "{用户名}",
+        "{到期时间}",
+        "{missing}",
+        "{站名}}",
+        "{公告}{公告}{公告}{公告}",
+        "{站名}\u{202e}",
+        "https://api.telegram.org/bot5000000001:abcdefghijklmnopqrstuvwxyz_-A1/getMe",
+    ] {
+        json["welcome"] = json!(text);
+        assert!(!valid(&json));
+    }
+    let mut json = json!(menu);
+    json["buttons"][2] = json["buttons"][1].clone();
+    assert!(!valid(&json));
+    let mut json = json!(menu);
+    for field in ["token", "enabled", "chat_id", "owner_id", "url"] {
+        json[field] = json!(true);
+        assert!(!valid(&json));
+        json.as_object_mut().unwrap().remove(field);
+    }
+}
+
+#[test]
+fn keyboards_and_rendered_templates_are_scoped_to_the_reader() {
+    let key = Key::new(&[1; 32]).unwrap();
+    let buttons = Buttons {
+        key: &key,
+        revision: 9,
+        binding: binding(),
+        scope: Some(Uuid::new_v4()),
+    };
+    for action in [
+        "checkin:2026-12-16",
+        "pay:8a1d908b-5a8e-454f-8c9c-d820deb96acb",
+        "pick:8a1d908b5a8e454f8c9cd820deb96acb:2",
+        "discover:8a1d908b-5a8e-454f-8c9c-d820deb96acb",
+    ] {
+        let data = buttons.encode(action);
+        assert!(data.len() <= 64);
+        assert_eq!(buttons.decode(&data), Some(action));
+        assert_eq!(
+            Buttons {
+                scope: None,
+                ..buttons
+            }
+            .decode(&data),
+            None
+        );
+        assert_eq!(
+            Buttons {
+                scope: Some(Uuid::new_v4()),
+                ..buttons
+            }
+            .decode(&data),
+            None
+        );
+    }
+    let site = pg::accounts::Rules {
+        version: 1,
+        name: "测试{积分}".into(),
+        announcement: "".into(),
+        help: "".into(),
+        contact: "".into(),
+        registration: "invite".into(),
+        maintenance: false,
+        scanner_parse_subtitle: None,
+        default_group_id: Uuid::new_v4(),
+    };
+    let reader = menu::Person {
+        name: "Read{站名}",
+        balance: 34,
+        expiry: Some("2026-12-31T20:30:00Z".parse().unwrap()),
+    };
+    assert_eq!(
+        menu::render(
+            "{站名}\n{用户名} · {积分} · {到期时间}",
+            &site,
+            Some(&reader),
+            true
+        ),
+        "测试{积分}\nRead{站名} · 34 · 2027-01-01 04:30"
+    );
+    assert_eq!(
+        menu::render("{积分}", &site, Some(&reader), false),
+        "未开放"
+    );
+}

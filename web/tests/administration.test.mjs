@@ -123,11 +123,11 @@ test("书目覆盖的写入字段与解锁字段不同，空简介提交 null", 
   assert.equal(validateMetadata({ title: "🌿".repeat(512) }), "");
 });
 
-test("管理端区别无录音版本、故障和可用媒体，任务时长按毫秒显示", () => {
-  assert.equal(itemHealth({ health: "available", has_audio: false }), "暂无录音");
+test("管理端区别无音频版本、故障和可用媒体，任务时长按毫秒显示", () => {
+  assert.equal(itemHealth({ health: "available", has_audio: false }), "暂无音频");
   assert.equal(itemHealth({ health: "invalid", has_audio: false }), "文件无效");
   assert.equal(itemHealth({ health: "available", has_audio: true }), "媒体可用");
-  assert.equal(itemHealth({ health: "processing", media_version_id: null, scan_state: null }), "暂无录音");
+  assert.equal(itemHealth({ health: "processing", media_version_id: null, scan_state: null }), "暂无音频");
   assert.equal(jobProgress({ processed: 1500, total: 76000, unit: "milliseconds" }), "0:01 / 1:16");
 });
 

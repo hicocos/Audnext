@@ -14,14 +14,14 @@ pub(super) fn routes() -> Router<Api> {
 // Shared by the list, the preview and the write. A finished task is still
 // addressable by ID for diagnostics, retry receipts and dependent artifacts.
 pub(super) const VISIBLE: &str = "
-    FROM scan_jobs j
+    FROM current_jobs j
     LEFT JOIN library_grants g ON g.library_id=j.library_id AND g.user_id=$1
     WHERE ((j.kind<>'catalog_batch' AND g.can_manage) OR
           (j.kind='catalog_batch' AND coalesce(g.can_edit,g.can_manage)
             AND j.generation_spec->>'actor'=$1::uuid::text)
           OR (j.kind='cleanup' AND $2))
       AND NOT EXISTS (SELECT FROM hidden_job_records h WHERE h.user_id=$1 AND h.job_id=j.job_id)";
-const FINISHED: &str = "AND j.state IN ('succeeded','failed','cancelled')";
+const FINISHED: &str = "AND j.state IN ('succeeded','failed','cancelled','deferred')";
 
 pub(super) fn valid_kind(kind: Option<&str>) -> bool {
     matches!(
@@ -36,9 +36,10 @@ async fn insert(
     ids: &[Uuid],
 ) -> Result<u64, Problem> {
     let count = sqlx::query(&format!(
-        "INSERT INTO hidden_job_records(user_id,job_id)
+        "{} INSERT INTO hidden_job_records(user_id,job_id)
          SELECT $1,j.job_id {VISIBLE} {FINISHED} AND j.job_id=ANY($3)
-         ON CONFLICT DO NOTHING"
+         ON CONFLICT DO NOTHING",
+        jobs::HISTORY
     ))
     .bind(principal.user_id)
     .bind(principal.is_operator)
@@ -60,7 +61,10 @@ async fn remove(
     let mut tx = conn.begin().await.map_err(pg::Error::from)?;
     api.lock_write(&mut tx, &headers, &principal).await?;
     let job = job_access(&mut tx, &principal, id).await?;
-    if !matches!(job.state.as_str(), "succeeded" | "failed" | "cancelled") {
+    if !matches!(
+        job.state.as_str(),
+        "succeeded" | "failed" | "cancelled" | "deferred"
+    ) {
         return Err(Problem::Domain(
             StatusCode::CONFLICT,
             "JOB_STILL_ACTIVE",
@@ -91,7 +95,7 @@ async fn cleanup(State(api): State<Api>, request: Request) -> Result<Json<Previe
     if !valid_kind(input.kind.as_deref())
         || !matches!(
             input.state.as_deref(),
-            None | Some("succeeded" | "cancelled" | "failed")
+            None | Some("succeeded" | "cancelled" | "failed" | "deferred")
         )
     {
         return Err(Problem::InvalidFields);
@@ -100,10 +104,11 @@ async fn cleanup(State(api): State<Api>, request: Request) -> Result<Json<Previe
     let mut tx = conn.begin().await.map_err(pg::Error::from)?;
     api.lock_write(&mut tx, &headers, &principal).await?;
     let mut ids: Vec<Uuid> = sqlx::query_scalar(&format!(
-        "SELECT j.job_id {VISIBLE} {FINISHED}
+        "{} SELECT j.job_id {VISIBLE} {FINISHED}
           AND ($3::text IS NULL OR j.state=$3) AND ($4::text IS NULL OR j.kind=$4)
           AND ($5::uuid IS NULL OR j.library_id=$5) AND (NOT $6 OR NOT j.quiet)
-          ORDER BY j.submitted_at,j.job_id LIMIT $7"
+          ORDER BY j.submitted_at,j.job_id LIMIT $7",
+        jobs::HISTORY
     ))
     .bind(principal.user_id)
     .bind(principal.is_operator)

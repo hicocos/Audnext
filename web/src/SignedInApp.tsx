@@ -1,3 +1,4 @@
+import { takeTelegramLink } from "@/lib/telegram";
 import { lazy, Suspense, useEffect, useLayoutEffect, useRef } from "react";
 import {
   HashRouter,
@@ -191,6 +192,8 @@ export default function SignedInApp() {
   const { notify } = useToast();
   useEffect(() => {
     const discard = () => {
+      if (takeTelegramLink())
+        notify("当前已登录。请在未登录的浏览器中打开 Telegram 链接。", "info");
       if (takeCapturedInviteLink() !== undefined)
         notify("当前已登录。请在未登录的浏览器中打开邀请链接注册新账号。", "info");
     };

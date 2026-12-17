@@ -284,8 +284,15 @@ pub(crate) async fn join(
     hash: &str,
     invite: Option<&[u8]>,
     email: verification::Email<'_>,
+    telegram: Option<crate::pg::telegram::Proof>,
 ) -> Result<Uuid, JoinError> {
     let mut tx = conn.begin().await?;
+    let pending =
+        crate::pg::telegram::registration(&mut tx, telegram, Some(username), true).await?;
+    let invite = match pending.as_ref() {
+        Some(draft) => draft.invitation(invite)?,
+        None => invite,
+    };
     let site: Rules = sqlx::query_as("SELECT * FROM site_rules FOR SHARE")
         .fetch_one(&mut *tx)
         .await?;
@@ -360,6 +367,9 @@ pub(crate) async fn join(
     }
     if let Some(address) = email.address {
         reader_email::register(&mut tx, user, address, verified).await?;
+    }
+    if let Some(draft) = pending {
+        crate::pg::telegram::finish(&mut tx, &draft, user, true).await?;
     }
     tx.commit().await?;
     Ok(user)

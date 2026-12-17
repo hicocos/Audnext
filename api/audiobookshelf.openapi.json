@@ -2,14 +2,57 @@
   "openapi": "3.1.1",
   "info": {
     "title": "Audnext Audiobookshelf 兼容 API",
-    "version": "0.1.0",
-    "description": "Audnext 对照 Audiobookshelf 2.38.0 提供的接口子集。兼容插件默认关闭，管理员在「账户 → 插件中心」开启后才可访问。停用时接口返回 404，并撤销该插件发放的设备会话与播放会话。重新开启后需要登录。\n\n连接使用 HTTPS。普通读者使用本地账号密码登录。访问令牌默认有效 15 分钟，凭据族默认自登录起有效 30 天，部署可缩短这两个时限。插件凭据仅可在 /abs 使用，访问、刷新凭据须分别用于对应操作。受保护的 GET 和 HEAD 接受单个 token 查询参数作为兼容方式，Authorization 头始终优先。其他受保护方法使用 Bearer 头，刷新与退出使用各自列出的凭据。\n\n浏览与进度读取遵循 Audnext 的书库读权限。播放使用直接音轨，创建、读取、同步、结束播放会话及请求音轨要求另行配置的 mTLS App 入口。客户端应将响应中的 coverPath 和 contentUrl 拼接在完整服务器地址（含 /abs）之后。未实现转码、播客、电子书、离线下载、媒体上传、上游管理 API 或实时 Socket.IO。部分上游客户端对认证封面、音轨或 mTLS 的支持有限。\n\n应用错误使用 X-Error-Code 和 JSON 对象，X-Request-ID 可用于排查。HEAD 无正文。入口可以拒绝无有效客户端证书的请求，连接失败时可能收不到应用 JSON。POST /login 需要 JSON，受部署请求体上限约束（默认 256 KiB）。播放控制及进度更新的 JSON 上限为 32 KiB，部署可进一步降低。读取正文的接口仅支持 identity 编码。"
+    "version": "0.2.0",
+    "description": "Audnext 对照 Audiobookshelf 2.39.0 提供的接口子集。兼容插件默认关闭，管理员在「管理后台 → 插件中心」开启后才可访问。停用时接口返回 404，并撤销该插件发放的设备会话与播放会话。重新开启后需要登录。\n\n连接使用 HTTPS。普通读者使用本地账号密码登录。访问令牌默认有效 15 分钟，凭据族默认自登录起有效 30 天，部署可缩短这两个时限。插件凭据仅可在 /abs 使用，访问、刷新凭据须分别用于对应操作。受保护的 GET 和 HEAD 接受单个 token 查询参数作为兼容方式，Authorization 头始终优先。其他受保护方法使用 Bearer 头，刷新与退出使用各自列出的凭据。\n\n浏览与进度读取遵循 Audnext 的书库读权限。普通读者登录后可通过同一 HTTPS 地址直接播放获准的音轨，无需设备证书。管理播放会话需要有效访问凭据。请保护会话 ID，它也用作播放器读取本次音轨的临时凭据。媒体策略启用时还须允许 audiobookshelf 通道。客户端应将响应中的 coverPath 和 contentUrl 拼接在完整服务器地址（含 /abs）之后。支持作者作品及系列、个人书签、单库播放列表及按授权下载音轨。还支持批量进度、个人合集、离线同步、个人听书统计、整书及同库多书下载和 HLS 转码。未实现播客、电子书、媒体上传、上游管理 API 或实时 Socket.IO。部分上游客户端无法为封面附加访问凭据，可能显示占位图。\n\n应用错误使用 X-Error-Code 和 JSON 对象，X-Request-ID 可用于排查。HEAD 无正文。POST /login 需要 JSON，受部署请求体上限约束（默认 256 KiB）。单次播放控制及单本进度更新的 JSON 上限为 32 KiB，部署可进一步降低。读取正文的接口仅支持 identity 编码。"
   },
   "externalDocs": {"description": "配置指引和请求示例", "url": "../docs/plugins/audiobookshelf.md"},
-  "servers": [{"url": "/abs", "description": "站点 HTTPS 入口或同部署的 mTLS App HTTPS 入口。"}],
-  "tags": [{"name": "连接与凭据"}, {"name": "书库与书目"}, {"name": "收听进度"}, {"name": "播放会话"}],
+  "servers": [{"url": "/abs", "description": "站点 HTTPS 地址加 /abs，登录、浏览和播放共用。"}],
+  "tags": [{"name": "连接与凭据"}, {"name": "书库与书目"}, {"name": "收听进度"}, {"name": "播放列表"}, {"name": "播放会话"}],
   "security": [{"absAccessBearer": []}],
   "paths": {
+    "/": {
+      "get": {
+        "operationId": "getAbsConnection",
+        "tags": ["连接与凭据"],
+        "summary": "打开连接说明或读取服务状态",
+        "description": "同时接受 /abs 和 /abs/。浏览器指定 Accept: text/html 时返回服务器地址和连接说明，其他请求返回与 /status 一致的 JSON。",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "读取成功。",
+            "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}},
+            "content": {
+              "text/html": {"schema": {"type": "string"}},
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/Status"},
+                "example": {
+                  "app": "audiobookshelf",
+                  "serverVersion": "2.39.0",
+                  "isInit": true,
+                  "language": "en-us",
+                  "authMethods": ["local"],
+                  "authFormData": {"authLoginCustomMessage": null}
+                }
+              }
+            }
+          },
+          "404": {"$ref": "#/components/responses/Error404"},
+          "503": {"$ref": "#/components/responses/Error503"}
+        }
+      },
+      "head": {
+        "operationId": "headAbsConnection",
+        "summary": "打开连接说明或读取服务状态的响应头",
+        "tags": ["连接与凭据"],
+        "security": [],
+        "description": "沿用 GET 的鉴权和参数，响应无正文。",
+        "responses": {
+          "200": {"$ref": "#/components/responses/HeadSuccess"},
+          "404": {"$ref": "#/components/responses/HeadError404"},
+          "503": {"$ref": "#/components/responses/HeadError503"}
+        }
+      }
+    },
     "/status": {
       "get": {
         "operationId": "getAbsStatus",
@@ -26,7 +69,7 @@
                 "schema": {"$ref": "#/components/schemas/Status"},
                 "example": {
                   "app": "audiobookshelf",
-                  "serverVersion": "2.38.0",
+                  "serverVersion": "2.39.0",
                   "isInit": true,
                   "language": "en-us",
                   "authMethods": ["local"],
@@ -95,7 +138,7 @@
         "operationId": "postAbsLogin",
         "tags": ["连接与凭据"],
         "summary": "以普通读者账号登录",
-        "description": "每次登录登记一个 Audiobookshelf 设备，受账号服务期及设备数限制。仅当 x-return-tokens 的值为 true 时在 JSON 返回 refreshToken。默认通过 Set-Cookie 设置 refresh_token，user.refreshToken 为 null。两种模式都在 user.accessToken 返回访问令牌。Cookie 模式如果提供 Origin，必须与部署配置的站点 Origin 完全一致。 站点开启登录验证后，触发时需提供 geetest。未适配的客户端将无法完成此登录。",
+        "description": "每次登录登记一个 Audiobookshelf 设备，受账号服务期及设备数限制。仅当 x-return-tokens 的值为 true 时在 JSON 返回 refreshToken。默认通过 Set-Cookie 设置 refresh_token，user.refreshToken 为 null。两种模式都在 user.accessToken 返回访问令牌。登录和刷新时 user.token 为同一短期令牌，兼容旧版客户端。Cookie 模式如果提供 Origin，必须与部署配置的站点 Origin 完全一致。 站点开启登录验证后，触发时需提供 geetest。未适配的客户端将无法完成此登录。启用 Telegram 强制绑定后，未绑定读者须先在网站完成绑定。",
         "security": [],
         "parameters": [
           {
@@ -284,6 +327,20 @@
                   "type": "object",
                   "required": ["libraries"],
                   "properties": {"libraries": {"type": "array", "items": {"$ref": "#/components/schemas/Library"}}}
+                },
+                "example": {
+                  "libraries": [
+                    {
+                      "id": "10000000-0000-4000-8000-000000000002",
+                      "name": "示例书库",
+                      "mediaType": "book",
+                      "icon": "books-1",
+                      "displayOrder": 0,
+                      "folders": [],
+                      "provider": null,
+                      "settings": {"audiobooksOnly": true, "coverAspectRatio": 0}
+                    }
+                  ]
                 }
               }
             }
@@ -348,7 +405,7 @@
                         "library": {"$ref": "#/components/schemas/Library"},
                         "issues": {"type": "integer", "minimum": 0},
                         "filterdata": {"$ref": "#/components/schemas/FilterData"},
-                        "numUserPlaylists": {"type": "integer", "const": 0}
+                        "numUserPlaylists": {"type": "integer", "minimum": 0}
                       }
                     }
                   ]
@@ -379,13 +436,7 @@
     },
     "/api/libraries/{id}/items": {
       "parameters": [
-        {
-          "name": "id",
-          "in": "path",
-          "required": true,
-          "description": "书库 UUID。",
-          "schema": {"$ref": "#/components/schemas/Id"}
-        },
+        {"name": "id", "in": "path", "required": true, "description": "书库 UUID。", "schema": {"$ref": "#/components/schemas/Id"}},
         {
           "name": "limit",
           "in": "query",
@@ -433,7 +484,7 @@
         {
           "name": "filter",
           "in": "query",
-          "description": "默认 all。带值的格式为 <分组>.<标准 Base64（可省略填充）>，值为 UTF-8，最多 512 字符且不含 NUL，编码部分最多 1,500 字符。通过查询串传输时应将 + 等字符做百分号编码。支持 authors（作者 UUID）、series（系列 UUID 或 no-series）、narrators（名称）、tags（标签）、genres（分类）、languages（语言）、publishers（出版社）、publishedDecades（年代，如 1990）、issues、tracks（none、single、multi）、ebooks（no-ebook）、missing（description、cover、tags、chapters、authors、narrators、series、asin、isbn、subtitle、publishedYear、publisher、language、genres）、progress（finished、not-finished、not-started、in-progress、audio-in-progress）、continue 和 finished-playable。未知分组返回空结果。",
+          "description": "默认 all。带值的格式为 <分组>.<标准 Base64（可省略填充）>，值为 UTF-8，最多 512 字符且不含 NUL，编码部分最多 1,500 字符。通过查询串传输时应将 + 等字符做百分号编码。支持 authors（作者 UUID）、series（系列 UUID 或 no-series）、narrators（名称）、tags（标签）、genres（分类）、issues、tracks（none、single、multi）、ebooks（no-ebook）、missing（description、cover、tags、chapters、authors、narrators、series、subtitle、genres）、progress（finished、not-finished、not-started、in-progress、audio-in-progress）、continue 和 finished-playable。未知分组返回空结果。",
           "schema": {"type": "string"}
         },
         {
@@ -443,18 +494,19 @@
           "schema": {"type": "string"},
           "example": "1"
         },
+        {"name": "include", "in": "query", "description": "原样返回在分页响应的 include 字段。", "schema": {"type": "string", "default": ""}},
         {
-          "name": "include",
+          "name": "collapseseries",
           "in": "query",
-          "description": "原样返回在分页响应的 include 字段。",
-          "schema": {"type": "string", "default": ""}
+          "description": "设为 1 时先按系列折叠，再统计和分页。",
+          "schema": {"type": "string", "enum": ["0", "1"]}
         }
       ],
       "get": {
         "operationId": "getAbsLibraryItems",
         "tags": ["书库与书目"],
         "summary": "列出书库内的书目",
-        "description": "包括没有可用音频的已发布书目。返回逐本结果。sequence 以 series 筛选指定的系列排序。random 在读者和日期范围内保持稳定；media.metadata.publishedYear、birthtimeMs 和 mtimeMs 回退为标题排序。",
+        "description": "包括没有可用音频的已发布书目。sequence 以当前系列排序，系列筛选时 metadata.series 是单个对象。random 在读者和日期范围内保持稳定。birthtimeMs 和 mtimeMs 分别按首次添加及最近版本时间排序。",
         "security": [{"absAccessBearer": []}, {"absAccessQuery": []}],
         "responses": {
           "200": {
@@ -582,13 +634,7 @@
     },
     "/api/libraries/{id}/personalized": {
       "parameters": [
-        {
-          "name": "id",
-          "in": "path",
-          "required": true,
-          "description": "书库 UUID。",
-          "schema": {"$ref": "#/components/schemas/Id"}
-        },
+        {"name": "id", "in": "path", "required": true, "description": "书库 UUID。", "schema": {"$ref": "#/components/schemas/Id"}},
         {
           "name": "limit",
           "in": "query",
@@ -600,7 +646,7 @@
         "operationId": "getAbsLibraryPersonalized",
         "tags": ["书库与书目"],
         "summary": "读取个性化书架",
-        "description": "返回有内容的继续收听、最近添加和再次收听书架。每个书架的 total 为该组匹配总数。",
+        "description": "只返回非空书架。按 type 区分书目、系列和作者，total 为该组匹配总数。",
         "security": [{"absAccessBearer": []}, {"absAccessQuery": []}],
         "responses": {
           "200": {
@@ -625,6 +671,699 @@
           "400": {"$ref": "#/components/responses/HeadError400"},
           "401": {"$ref": "#/components/responses/HeadError401"},
           "404": {"$ref": "#/components/responses/HeadError404"},
+          "503": {"$ref": "#/components/responses/HeadError503"}
+        }
+      }
+    },
+    "/api/authors/{id}": {
+      "parameters": [
+        {"name": "id", "in": "path", "required": true, "description": "作者 UUID。", "schema": {"$ref": "#/components/schemas/Id"}},
+        {"name": "include", "in": "query", "description": "传 items 附加作品，传 items,series 同时按系列和卷序分组。", "schema": {"type": "string"}},
+        {"name": "libraryId", "in": "query", "description": "可选。只返回指定书库中可见的作品。", "schema": {"$ref": "#/components/schemas/Id"}}
+      ],
+      "get": {
+        "operationId": "getAbsAuthor",
+        "summary": "读取作者详情",
+        "tags": ["书库与书目"],
+        "description": "同名作者跨库共用标识。默认汇总读者有权查看的作品，libraryId 为其中一个书库。系列分组内每本书的 media.metadata.series 为单个对象。",
+        "security": [{"absAccessBearer": []}, {"absAccessQuery": []}],
+        "responses": {
+          "200": {
+            "description": "读取成功。",
+            "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/AuthorDetail"}}}
+          },
+          "400": {"$ref": "#/components/responses/Error400"},
+          "401": {"$ref": "#/components/responses/Error401"},
+          "404": {"$ref": "#/components/responses/Error404"},
+          "503": {"$ref": "#/components/responses/Error503"}
+        }
+      },
+      "head": {
+        "operationId": "headAbsAuthor",
+        "summary": "读取作者详情的响应头",
+        "tags": ["书库与书目"],
+        "security": [{"absAccessBearer": []}, {"absAccessQuery": []}],
+        "responses": {
+          "200": {"$ref": "#/components/responses/HeadSuccess"},
+          "400": {"$ref": "#/components/responses/HeadError400"},
+          "401": {"$ref": "#/components/responses/HeadError401"},
+          "404": {"$ref": "#/components/responses/HeadError404"},
+          "503": {"$ref": "#/components/responses/HeadError503"}
+        }
+      }
+    },
+    "/api/authors/{id}/image": {
+      "parameters": [{"name": "id", "in": "path", "required": true, "description": "作者 UUID。", "schema": {"$ref": "#/components/schemas/Id"}}],
+      "get": {
+        "operationId": "getAbsAuthorImage",
+        "summary": "读取作者头像",
+        "tags": ["书库与书目"],
+        "description": "返回已保存的本地 JPEG。无本地头像或无可见作品时返回 404。",
+        "security": [{"absAccessBearer": []}, {"absAccessQuery": []}],
+        "responses": {
+          "200": {
+            "description": "读取成功。",
+            "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}},
+            "content": {"image/jpeg": {"schema": {}}}
+          },
+          "400": {"$ref": "#/components/responses/Error400"},
+          "401": {"$ref": "#/components/responses/Error401"},
+          "404": {"$ref": "#/components/responses/Error404"},
+          "503": {"$ref": "#/components/responses/Error503"}
+        }
+      },
+      "head": {
+        "operationId": "headAbsAuthorImage",
+        "summary": "读取作者头像的响应头",
+        "tags": ["书库与书目"],
+        "security": [{"absAccessBearer": []}, {"absAccessQuery": []}],
+        "responses": {
+          "200": {"$ref": "#/components/responses/HeadSuccess"},
+          "400": {"$ref": "#/components/responses/HeadError400"},
+          "401": {"$ref": "#/components/responses/HeadError401"},
+          "404": {"$ref": "#/components/responses/HeadError404"},
+          "503": {"$ref": "#/components/responses/HeadError503"}
+        }
+      }
+    },
+    "/api/me/bookmarks": {
+      "get": {
+        "operationId": "getAbsBookmarks",
+        "summary": "读取个人书签",
+        "tags": ["收听进度"],
+        "description": "按创建时间返回可读书目上的个人书签。",
+        "security": [{"absAccessBearer": []}, {"absAccessQuery": []}],
+        "responses": {
+          "200": {
+            "description": "读取成功。",
+            "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}},
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["bookmarks"],
+                  "properties": {"bookmarks": {"type": "array", "items": {"$ref": "#/components/schemas/Bookmark"}}}
+                }
+              }
+            }
+          },
+          "400": {"$ref": "#/components/responses/Error400"},
+          "401": {"$ref": "#/components/responses/Error401"},
+          "404": {"$ref": "#/components/responses/Error404"},
+          "503": {"$ref": "#/components/responses/Error503"}
+        }
+      },
+      "head": {
+        "operationId": "headAbsBookmarks",
+        "summary": "读取个人书签的响应头",
+        "tags": ["收听进度"],
+        "security": [{"absAccessBearer": []}, {"absAccessQuery": []}],
+        "responses": {
+          "200": {"$ref": "#/components/responses/HeadSuccess"},
+          "400": {"$ref": "#/components/responses/HeadError400"},
+          "401": {"$ref": "#/components/responses/HeadError401"},
+          "404": {"$ref": "#/components/responses/HeadError404"},
+          "503": {"$ref": "#/components/responses/HeadError503"}
+        }
+      }
+    },
+    "/api/me/bookmarks/{id}": {
+      "parameters": [{"name": "id", "in": "path", "required": true, "description": "书目 UUID。", "schema": {"$ref": "#/components/schemas/Id"}}],
+      "get": {
+        "operationId": "getAbsItemBookmarks",
+        "summary": "读取单本书签",
+        "tags": ["收听进度"],
+        "security": [{"absAccessBearer": []}, {"absAccessQuery": []}],
+        "responses": {
+          "200": {
+            "description": "读取成功。",
+            "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}},
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["bookmarks"],
+                  "properties": {"bookmarks": {"type": "array", "items": {"$ref": "#/components/schemas/Bookmark"}}}
+                }
+              }
+            }
+          },
+          "400": {"$ref": "#/components/responses/Error400"},
+          "401": {"$ref": "#/components/responses/Error401"},
+          "404": {"$ref": "#/components/responses/Error404"},
+          "503": {"$ref": "#/components/responses/Error503"}
+        }
+      },
+      "head": {
+        "operationId": "headAbsItemBookmarks",
+        "summary": "读取单本书签的响应头",
+        "tags": ["收听进度"],
+        "security": [{"absAccessBearer": []}, {"absAccessQuery": []}],
+        "responses": {
+          "200": {"$ref": "#/components/responses/HeadSuccess"},
+          "400": {"$ref": "#/components/responses/HeadError400"},
+          "401": {"$ref": "#/components/responses/HeadError401"},
+          "404": {"$ref": "#/components/responses/HeadError404"},
+          "503": {"$ref": "#/components/responses/HeadError503"}
+        }
+      }
+    },
+    "/api/me/item/{id}/bookmark": {
+      "parameters": [{"name": "id", "in": "path", "required": true, "description": "书目 UUID。", "schema": {"$ref": "#/components/schemas/Id"}}],
+      "post": {
+        "operationId": "postAbsBookmark",
+        "summary": "添加书签",
+        "tags": ["收听进度"],
+        "description": "time 为整书秒数，按毫秒定位。相同位置再次提交更新标题，保留创建时间。",
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/BookmarkInput"}}}},
+        "responses": {
+          "200": {
+            "description": "操作成功。",
+            "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Bookmark"}}}
+          },
+          "400": {"$ref": "#/components/responses/Error400"},
+          "401": {"$ref": "#/components/responses/Error401"},
+          "403": {"$ref": "#/components/responses/Error403"},
+          "404": {"$ref": "#/components/responses/Error404"},
+          "409": {"$ref": "#/components/responses/Error409"},
+          "413": {"$ref": "#/components/responses/Error413"},
+          "415": {"$ref": "#/components/responses/Error415"},
+          "422": {"$ref": "#/components/responses/Error422"},
+          "503": {"$ref": "#/components/responses/Error503"}
+        }
+      },
+      "patch": {
+        "operationId": "patchAbsBookmark",
+        "summary": "修改书签标题",
+        "tags": ["收听进度"],
+        "description": "按书目和整书秒数查找，未找到时返回 404。",
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/BookmarkInput"}}}},
+        "responses": {
+          "200": {
+            "description": "操作成功。",
+            "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Bookmark"}}}
+          },
+          "400": {"$ref": "#/components/responses/Error400"},
+          "401": {"$ref": "#/components/responses/Error401"},
+          "403": {"$ref": "#/components/responses/Error403"},
+          "404": {"$ref": "#/components/responses/Error404"},
+          "409": {"$ref": "#/components/responses/Error409"},
+          "413": {"$ref": "#/components/responses/Error413"},
+          "415": {"$ref": "#/components/responses/Error415"},
+          "422": {"$ref": "#/components/responses/Error422"},
+          "503": {"$ref": "#/components/responses/Error503"}
+        }
+      }
+    },
+    "/api/me/item/{id}/bookmark/{time}": {
+      "parameters": [
+        {"name": "id", "in": "path", "required": true, "description": "书目 UUID。", "schema": {"$ref": "#/components/schemas/Id"}},
+        {
+          "name": "time",
+          "in": "path",
+          "required": true,
+          "description": "整书秒数，支持毫秒精度。",
+          "schema": {"$ref": "#/components/schemas/Seconds"}
+        }
+      ],
+      "delete": {
+        "operationId": "deleteAbsBookmark",
+        "summary": "删除书签",
+        "tags": ["收听进度"],
+        "responses": {
+          "200": {"description": "操作成功，空正文。", "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}}},
+          "400": {"$ref": "#/components/responses/Error400"},
+          "401": {"$ref": "#/components/responses/Error401"},
+          "403": {"$ref": "#/components/responses/Error403"},
+          "404": {"$ref": "#/components/responses/Error404"},
+          "409": {"$ref": "#/components/responses/Error409"},
+          "422": {"$ref": "#/components/responses/Error422"},
+          "503": {"$ref": "#/components/responses/Error503"}
+        }
+      }
+    },
+    "/api/libraries/{id}/playlists": {
+      "parameters": [
+        {"name": "id", "in": "path", "required": true, "description": "书库 UUID。", "schema": {"$ref": "#/components/schemas/Id"}},
+        {
+          "name": "limit",
+          "in": "query",
+          "description": "每页条数。省略或为 0 时不分页。",
+          "schema": {"type": "integer", "minimum": 0, "maximum": 4294967295, "default": 0},
+          "example": 20
+        },
+        {
+          "name": "page",
+          "in": "query",
+          "description": "从 0 开始。偏移量为 limit × page，超出有符号 64 位整数范围时返回 400。",
+          "schema": {"type": "integer", "minimum": 0, "maximum": 4294967295, "default": 0},
+          "example": 0
+        }
+      ],
+      "get": {
+        "operationId": "getAbsLibraryPlaylists",
+        "summary": "按书库列出播放列表",
+        "tags": ["播放列表"],
+        "description": "按名称排序。仅包含读者本人的单库书单。",
+        "security": [{"absAccessBearer": []}, {"absAccessQuery": []}],
+        "responses": {
+          "200": {
+            "description": "读取成功。",
+            "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}},
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["results", "total", "limit", "page"],
+                  "properties": {
+                    "results": {"type": "array", "items": {"$ref": "#/components/schemas/Playlist"}},
+                    "total": {"type": "integer", "minimum": 0},
+                    "limit": {"type": "integer", "minimum": 0},
+                    "page": {"type": "integer", "minimum": 0}
+                  }
+                }
+              }
+            }
+          },
+          "400": {"$ref": "#/components/responses/Error400"},
+          "401": {"$ref": "#/components/responses/Error401"},
+          "404": {"$ref": "#/components/responses/Error404"},
+          "503": {"$ref": "#/components/responses/Error503"}
+        }
+      },
+      "head": {
+        "operationId": "headAbsLibraryPlaylists",
+        "summary": "按书库列出播放列表的响应头",
+        "tags": ["播放列表"],
+        "security": [{"absAccessBearer": []}, {"absAccessQuery": []}],
+        "responses": {
+          "200": {"$ref": "#/components/responses/HeadSuccess"},
+          "400": {"$ref": "#/components/responses/HeadError400"},
+          "401": {"$ref": "#/components/responses/HeadError401"},
+          "404": {"$ref": "#/components/responses/HeadError404"},
+          "503": {"$ref": "#/components/responses/HeadError503"}
+        }
+      }
+    },
+    "/api/playlists": {
+      "get": {
+        "operationId": "getAbsPlaylists",
+        "summary": "列出个人播放列表",
+        "tags": ["播放列表"],
+        "description": "收藏夹、无归属的空书单和跨库书单保留在原生端。",
+        "security": [{"absAccessBearer": []}, {"absAccessQuery": []}],
+        "responses": {
+          "200": {
+            "description": "读取成功。",
+            "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}},
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["playlists"],
+                  "properties": {"playlists": {"type": "array", "items": {"$ref": "#/components/schemas/Playlist"}}}
+                }
+              }
+            }
+          },
+          "400": {"$ref": "#/components/responses/Error400"},
+          "401": {"$ref": "#/components/responses/Error401"},
+          "404": {"$ref": "#/components/responses/Error404"},
+          "503": {"$ref": "#/components/responses/Error503"}
+        }
+      },
+      "head": {
+        "operationId": "headAbsPlaylists",
+        "summary": "列出个人播放列表的响应头",
+        "tags": ["播放列表"],
+        "security": [{"absAccessBearer": []}, {"absAccessQuery": []}],
+        "responses": {
+          "200": {"$ref": "#/components/responses/HeadSuccess"},
+          "400": {"$ref": "#/components/responses/HeadError400"},
+          "401": {"$ref": "#/components/responses/HeadError401"},
+          "404": {"$ref": "#/components/responses/HeadError404"},
+          "503": {"$ref": "#/components/responses/HeadError503"}
+        }
+      },
+      "post": {
+        "operationId": "postAbsPlaylist",
+        "summary": "创建播放列表",
+        "tags": ["播放列表"],
+        "description": "支持空列表。成员须为指定书库中可见的不同书目。",
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/CreatePlaylist"}}}},
+        "responses": {
+          "200": {
+            "description": "操作成功。",
+            "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Playlist"}}}
+          },
+          "400": {"$ref": "#/components/responses/Error400"},
+          "401": {"$ref": "#/components/responses/Error401"},
+          "403": {"$ref": "#/components/responses/Error403"},
+          "404": {"$ref": "#/components/responses/Error404"},
+          "409": {"$ref": "#/components/responses/Error409"},
+          "413": {"$ref": "#/components/responses/Error413"},
+          "415": {"$ref": "#/components/responses/Error415"},
+          "422": {"$ref": "#/components/responses/Error422"},
+          "503": {"$ref": "#/components/responses/Error503"}
+        }
+      }
+    },
+    "/api/playlists/{id}": {
+      "parameters": [
+        {
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "description": "当前读者的播放列表 UUID。",
+          "schema": {"$ref": "#/components/schemas/Id"}
+        }
+      ],
+      "get": {
+        "operationId": "getAbsPlaylist",
+        "summary": "读取播放列表",
+        "tags": ["播放列表"],
+        "security": [{"absAccessBearer": []}, {"absAccessQuery": []}],
+        "responses": {
+          "200": {
+            "description": "读取成功。",
+            "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Playlist"}}}
+          },
+          "400": {"$ref": "#/components/responses/Error400"},
+          "401": {"$ref": "#/components/responses/Error401"},
+          "404": {"$ref": "#/components/responses/Error404"},
+          "503": {"$ref": "#/components/responses/Error503"}
+        }
+      },
+      "head": {
+        "operationId": "headAbsPlaylist",
+        "summary": "读取播放列表的响应头",
+        "tags": ["播放列表"],
+        "security": [{"absAccessBearer": []}, {"absAccessQuery": []}],
+        "responses": {
+          "200": {"$ref": "#/components/responses/HeadSuccess"},
+          "400": {"$ref": "#/components/responses/HeadError400"},
+          "401": {"$ref": "#/components/responses/HeadError401"},
+          "404": {"$ref": "#/components/responses/HeadError404"},
+          "503": {"$ref": "#/components/responses/HeadError503"}
+        }
+      },
+      "patch": {
+        "operationId": "patchAbsPlaylist",
+        "summary": "编辑播放列表",
+        "tags": ["播放列表"],
+        "description": "可编辑名称和说明。传入非空 items 时须完整列出当前可见成员的新顺序。",
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/EditPlaylist"}}}},
+        "responses": {
+          "200": {
+            "description": "操作成功。",
+            "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Playlist"}}}
+          },
+          "400": {"$ref": "#/components/responses/Error400"},
+          "401": {"$ref": "#/components/responses/Error401"},
+          "403": {"$ref": "#/components/responses/Error403"},
+          "404": {"$ref": "#/components/responses/Error404"},
+          "409": {"$ref": "#/components/responses/Error409"},
+          "413": {"$ref": "#/components/responses/Error413"},
+          "415": {"$ref": "#/components/responses/Error415"},
+          "422": {"$ref": "#/components/responses/Error422"},
+          "503": {"$ref": "#/components/responses/Error503"}
+        }
+      },
+      "delete": {
+        "operationId": "deleteAbsPlaylist",
+        "summary": "删除播放列表",
+        "tags": ["播放列表"],
+        "responses": {
+          "200": {"description": "操作成功，空正文。", "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}}},
+          "400": {"$ref": "#/components/responses/Error400"},
+          "401": {"$ref": "#/components/responses/Error401"},
+          "403": {"$ref": "#/components/responses/Error403"},
+          "404": {"$ref": "#/components/responses/Error404"},
+          "409": {"$ref": "#/components/responses/Error409"},
+          "422": {"$ref": "#/components/responses/Error422"},
+          "503": {"$ref": "#/components/responses/Error503"}
+        }
+      }
+    },
+    "/api/playlists/{id}/item": {
+      "parameters": [
+        {
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "description": "当前读者的播放列表 UUID。",
+          "schema": {"$ref": "#/components/schemas/Id"}
+        }
+      ],
+      "post": {
+        "operationId": "postAbsPlaylistItem",
+        "summary": "添加播放列表成员",
+        "tags": ["播放列表"],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/PlaylistMemberInput"}}}},
+        "responses": {
+          "200": {
+            "description": "操作成功。",
+            "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Playlist"}}}
+          },
+          "400": {"$ref": "#/components/responses/Error400"},
+          "401": {"$ref": "#/components/responses/Error401"},
+          "403": {"$ref": "#/components/responses/Error403"},
+          "404": {"$ref": "#/components/responses/Error404"},
+          "409": {"$ref": "#/components/responses/Error409"},
+          "413": {"$ref": "#/components/responses/Error413"},
+          "415": {"$ref": "#/components/responses/Error415"},
+          "422": {"$ref": "#/components/responses/Error422"},
+          "503": {"$ref": "#/components/responses/Error503"}
+        }
+      }
+    },
+    "/api/playlists/{id}/item/{item}": {
+      "parameters": [
+        {
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "description": "当前读者的播放列表 UUID。",
+          "schema": {"$ref": "#/components/schemas/Id"}
+        },
+        {"name": "item", "in": "path", "required": true, "description": "书目 UUID。", "schema": {"$ref": "#/components/schemas/Id"}}
+      ],
+      "delete": {
+        "operationId": "deleteAbsPlaylistItem",
+        "summary": "移除播放列表成员",
+        "tags": ["播放列表"],
+        "description": "移除最后一本后删除列表，返回移除成员后的空列表对象。",
+        "responses": {
+          "200": {
+            "description": "操作成功。",
+            "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Playlist"}}}
+          },
+          "400": {"$ref": "#/components/responses/Error400"},
+          "401": {"$ref": "#/components/responses/Error401"},
+          "403": {"$ref": "#/components/responses/Error403"},
+          "404": {"$ref": "#/components/responses/Error404"},
+          "409": {"$ref": "#/components/responses/Error409"},
+          "422": {"$ref": "#/components/responses/Error422"},
+          "503": {"$ref": "#/components/responses/Error503"}
+        }
+      }
+    },
+    "/api/playlists/{id}/batch/add": {
+      "parameters": [
+        {
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "description": "当前读者的播放列表 UUID。",
+          "schema": {"$ref": "#/components/schemas/Id"}
+        }
+      ],
+      "post": {
+        "operationId": "postAbsPlaylistBatchAdd",
+        "summary": "批量添加播放列表成员",
+        "tags": ["播放列表"],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/PlaylistBatch"}}}},
+        "responses": {
+          "200": {
+            "description": "操作成功。",
+            "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Playlist"}}}
+          },
+          "400": {"$ref": "#/components/responses/Error400"},
+          "401": {"$ref": "#/components/responses/Error401"},
+          "403": {"$ref": "#/components/responses/Error403"},
+          "404": {"$ref": "#/components/responses/Error404"},
+          "409": {"$ref": "#/components/responses/Error409"},
+          "413": {"$ref": "#/components/responses/Error413"},
+          "415": {"$ref": "#/components/responses/Error415"},
+          "422": {"$ref": "#/components/responses/Error422"},
+          "503": {"$ref": "#/components/responses/Error503"}
+        }
+      }
+    },
+    "/api/playlists/{id}/batch/remove": {
+      "parameters": [
+        {
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "description": "当前读者的播放列表 UUID。",
+          "schema": {"$ref": "#/components/schemas/Id"}
+        }
+      ],
+      "post": {
+        "operationId": "postAbsPlaylistBatchRemove",
+        "summary": "批量移除播放列表成员",
+        "tags": ["播放列表"],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/PlaylistBatch"}}}},
+        "responses": {
+          "200": {
+            "description": "操作成功。",
+            "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Playlist"}}}
+          },
+          "400": {"$ref": "#/components/responses/Error400"},
+          "401": {"$ref": "#/components/responses/Error401"},
+          "403": {"$ref": "#/components/responses/Error403"},
+          "404": {"$ref": "#/components/responses/Error404"},
+          "409": {"$ref": "#/components/responses/Error409"},
+          "413": {"$ref": "#/components/responses/Error413"},
+          "415": {"$ref": "#/components/responses/Error415"},
+          "422": {"$ref": "#/components/responses/Error422"},
+          "503": {"$ref": "#/components/responses/Error503"}
+        }
+      }
+    },
+    "/api/items/{id}/file/{ino}/download": {
+      "parameters": [
+        {"name": "id", "in": "path", "required": true, "description": "书目 UUID。", "schema": {"$ref": "#/components/schemas/Id"}},
+        {
+          "name": "ino",
+          "in": "path",
+          "required": true,
+          "description": "当前版本 media.audioFiles[].ino 或 libraryFiles[].ino。",
+          "schema": {"$ref": "#/components/schemas/Id"}
+        },
+        {
+          "name": "If-None-Match",
+          "in": "header",
+          "description": "ETag 匹配时返回 304。",
+          "schema": {"type": "string"},
+          "example": "\"example-etag\""
+        },
+        {
+          "name": "Range",
+          "in": "header",
+          "description": "GET 支持单段 bytes 范围，例如 bytes=0-1023。HEAD 忽略此头。",
+          "schema": {"type": "string"},
+          "example": "bytes=0-1023"
+        },
+        {"name": "If-Range", "in": "header", "description": "提供时仅在其值与 ETag 一致时处理 Range。", "schema": {"type": "string"}}
+      ],
+      "get": {
+        "operationId": "getAbsDownload",
+        "tags": ["书库与书目"],
+        "summary": "下载单个音频文件",
+        "description": "使用书目当前版本中的音轨 UUID，校验书库下载权限及媒体策略。GET 支持单段 Range 并计入账号下载限额。HEAD 不占下载名额。",
+        "security": [{"absAccessBearer": []}, {"absAccessQuery": []}],
+        "responses": {
+          "200": {
+            "description": "完整媒体字节。",
+            "headers": {
+              "X-Request-ID": {"$ref": "#/components/headers/RequestId"},
+              "ETag": {"$ref": "#/components/headers/ETag"},
+              "Accept-Ranges": {"$ref": "#/components/headers/AcceptRanges"},
+              "Content-Length": {"$ref": "#/components/headers/ContentLength"},
+              "Content-Disposition": {"schema": {"type": "string"}, "example": "attachment"}
+            },
+            "content": {
+              "audio/mpeg": {"schema": {}},
+              "audio/mp4": {"schema": {}},
+              "audio/flac": {"schema": {}},
+              "audio/ogg": {"schema": {}},
+              "audio/wav": {"schema": {}},
+              "audio/aac": {"schema": {}},
+              "audio/x-matroska": {"schema": {}},
+              "audio/aiff": {"schema": {}},
+              "audio/x-ms-wma": {"schema": {}},
+              "audio/x-caf": {"schema": {}},
+              "application/octet-stream": {"schema": {}}
+            }
+          },
+          "206": {
+            "description": "请求的单段字节。",
+            "headers": {
+              "X-Request-ID": {"$ref": "#/components/headers/RequestId"},
+              "ETag": {"$ref": "#/components/headers/ETag"},
+              "Accept-Ranges": {"$ref": "#/components/headers/AcceptRanges"},
+              "Content-Length": {"$ref": "#/components/headers/ContentLength"},
+              "Content-Range": {"$ref": "#/components/headers/ContentRange"},
+              "Content-Disposition": {"schema": {"type": "string"}, "example": "attachment"}
+            },
+            "content": {
+              "audio/mpeg": {"schema": {}},
+              "audio/mp4": {"schema": {}},
+              "audio/flac": {"schema": {}},
+              "audio/ogg": {"schema": {}},
+              "audio/wav": {"schema": {}},
+              "audio/aac": {"schema": {}},
+              "audio/x-matroska": {"schema": {}},
+              "audio/aiff": {"schema": {}},
+              "audio/x-ms-wma": {"schema": {}},
+              "audio/x-caf": {"schema": {}},
+              "application/octet-stream": {"schema": {}}
+            }
+          },
+          "304": {
+            "description": "ETag 匹配，无正文。",
+            "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}, "ETag": {"$ref": "#/components/headers/ETag"}}
+          },
+          "400": {"$ref": "#/components/responses/Error400"},
+          "401": {"$ref": "#/components/responses/Error401"},
+          "403": {"$ref": "#/components/responses/Error403"},
+          "404": {"$ref": "#/components/responses/Error404"},
+          "409": {"$ref": "#/components/responses/Error409"},
+          "410": {"$ref": "#/components/responses/Error410"},
+          "416": {"$ref": "#/components/responses/Error416"},
+          "503": {"$ref": "#/components/responses/Error503"},
+          "429": {"$ref": "#/components/responses/Error429"}
+        }
+      },
+      "head": {
+        "operationId": "headAbsDownload",
+        "summary": "读取音频下载响应头",
+        "tags": ["书库与书目"],
+        "security": [{"absAccessBearer": []}, {"absAccessQuery": []}],
+        "description": "使用书目当前版本中的音轨 UUID，校验书库下载权限及媒体策略。GET 支持单段 Range 并计入账号下载限额。HEAD 不占下载名额。",
+        "responses": {
+          "200": {
+            "description": "请求成功，无正文。",
+            "headers": {
+              "X-Request-ID": {"$ref": "#/components/headers/RequestId"},
+              "ETag": {"$ref": "#/components/headers/ETag"},
+              "Accept-Ranges": {"$ref": "#/components/headers/AcceptRanges"},
+              "Content-Length": {"$ref": "#/components/headers/ContentLength"},
+              "Content-Disposition": {"schema": {"type": "string"}, "example": "attachment"}
+            }
+          },
+          "304": {
+            "description": "ETag 匹配，无正文。",
+            "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}, "ETag": {"$ref": "#/components/headers/ETag"}}
+          },
+          "400": {"$ref": "#/components/responses/HeadError400"},
+          "401": {"$ref": "#/components/responses/HeadError401"},
+          "403": {"$ref": "#/components/responses/HeadError403"},
+          "404": {"$ref": "#/components/responses/HeadError404"},
+          "409": {"$ref": "#/components/responses/HeadError409"},
+          "410": {"$ref": "#/components/responses/HeadError410"},
           "503": {"$ref": "#/components/responses/HeadError503"}
         }
       }
@@ -1174,21 +1913,13 @@
       }
     },
     "/api/items/{id}/play": {
-      "parameters": [
-        {
-          "name": "id",
-          "in": "path",
-          "required": true,
-          "description": "书目 UUID。",
-          "schema": {"$ref": "#/components/schemas/Id"}
-        }
-      ],
+      "parameters": [{"name": "id", "in": "path", "required": true, "description": "书目 UUID。", "schema": {"$ref": "#/components/schemas/Id"}}],
       "post": {
         "operationId": "postAbsPlay",
         "tags": ["播放会话"],
         "summary": "创建直接播放会话",
-        "description": "要求已登记证书的 mTLS App 入口、访问令牌、播放权限和可用音频。默认直接播放。forceDirectPlay 优先；否则请求转码或 supportedMimeTypes 缺少音轨格式时返回 409 DIRECT_UNSUPPORTED。音频不可用、版本变化或旧进度无法映射时也可能返回 409，典型错误码为 MEDIA_UNAVAILABLE、MEDIA_VERSION_CHANGED 和 RESUME_POSITION_REQUIRED。会话初始有效期为 2 小时，同步窗口最长 30 天。起播沿用已有未完成进度。使用 audioTracks[].contentUrl 获取可播放音轨。",
-        "security": [{"appMutualTLS": [], "absAccessBearer": []}],
+        "description": "要求有效的兼容访问令牌、书库播放权限、可用的播放名额和音频。默认直接播放。forceDirectPlay 优先。请求转码或 supportedMimeTypes 不含原音频格式时返回 HLS 播放列表。强制直放时格式不可用会返回 409 DIRECT_UNSUPPORTED。音频不可用、版本变化或旧进度无法映射时也可能返回 409，典型错误码为 MEDIA_UNAVAILABLE、MEDIA_VERSION_CHANGED 和 RESUME_POSITION_REQUIRED。会话初始有效期为 2 小时，同步窗口最长 30 天。起播沿用已有未完成进度。使用 audioTracks[].contentUrl 获取可播放音轨。",
+        "security": [{"absAccessBearer": []}],
         "requestBody": {
           "required": false,
           "content": {
@@ -1223,7 +1954,7 @@
           "name": "id",
           "in": "path",
           "required": true,
-          "description": "当前账号及设备的播放会话 UUID。",
+          "description": "当前账号及设备的播放会话 UUID。此值也用作音轨临时凭据，请勿分享或记录。",
           "schema": {"$ref": "#/components/schemas/Id"}
         }
       ],
@@ -1232,7 +1963,7 @@
         "tags": ["播放会话"],
         "summary": "读取当前设备的播放会话",
         "description": "会话受当前用户和登录设备约束。结束或暂停的会话分别返回 409 SESSION_CLOSED 或 SESSION_SUSPENDED。媒体不可用时返回 409 MEDIA_UNAVAILABLE。查询响应中的 mediaPlayer 为 null。",
-        "security": [{"appMutualTLS": [], "absAccessBearer": []}, {"appMutualTLS": [], "absAccessQuery": []}],
+        "security": [{"absAccessBearer": []}, {"absAccessQuery": []}],
         "responses": {
           "200": {
             "description": "读取成功。",
@@ -1251,7 +1982,7 @@
         "operationId": "headAbsSession",
         "summary": "读取当前设备的播放会话的响应头",
         "tags": ["播放会话"],
-        "security": [{"appMutualTLS": [], "absAccessBearer": []}, {"appMutualTLS": [], "absAccessQuery": []}],
+        "security": [{"absAccessBearer": []}, {"absAccessQuery": []}],
         "description": "沿用 GET 的鉴权和参数，响应无正文。",
         "responses": {
           "200": {"$ref": "#/components/responses/HeadSuccess"},
@@ -1270,7 +2001,7 @@
           "name": "id",
           "in": "path",
           "required": true,
-          "description": "当前账号及设备的播放会话 UUID。",
+          "description": "当前账号及设备的播放会话 UUID。此值也用作音轨临时凭据，请勿分享或记录。",
           "schema": {"$ref": "#/components/schemas/Id"}
         }
       ],
@@ -1278,8 +2009,8 @@
         "operationId": "postAbsSync",
         "tags": ["播放会话"],
         "summary": "报告播放进度",
-        "description": "currentTime 为书级时间，即轨道 startOffset 加轨内位置。成功同步可续期或恢复会话，但不能突破会话的同步截止时间。并发进度等待解决时返回 409 CONFLICT_PENDING，details.conflict_id 给出冲突 UUID。",
-        "security": [{"appMutualTLS": [], "absAccessBearer": []}],
+        "description": "currentTime 为书级时间，即轨道 startOffset 加轨内位置。成功同步可续期或恢复会话，但不能突破会话的同步截止时间。并发进度等待解决时返回 409 CONFLICT_PENDING，details.conflict_id 给出冲突 UUID。成功为 200 空正文。timeListened 为自上次同步以来的听时增量，单位为秒。",
+        "security": [{"absAccessBearer": []}],
         "requestBody": {
           "required": true,
           "content": {
@@ -1311,7 +2042,7 @@
           "name": "id",
           "in": "path",
           "required": true,
-          "description": "当前账号及设备的播放会话 UUID。",
+          "description": "当前账号及设备的播放会话 UUID。此值也用作音轨临时凭据，请勿分享或记录。",
           "schema": {"$ref": "#/components/schemas/Id"}
         }
       ],
@@ -1319,8 +2050,8 @@
         "operationId": "postAbsClose",
         "tags": ["播放会话"],
         "summary": "结束播放会话",
-        "description": "可同时提交最后一次进度。若提交 timeListened，须同时提交 currentTime。存在进度冲突时仍可关闭会话，响应为 409 CONFLICT_PENDING 并带 details.conflict_id。",
-        "security": [{"appMutualTLS": [], "absAccessBearer": []}],
+        "description": "可同时提交最后一次进度。若提交 timeListened，须同时提交 currentTime。存在进度冲突时仍可关闭会话，响应为 409 CONFLICT_PENDING 并带 details.conflict_id。成功为 200 空正文。",
+        "security": [{"absAccessBearer": []}],
         "requestBody": {
           "required": false,
           "content": {
@@ -1349,7 +2080,7 @@
           "name": "id",
           "in": "path",
           "required": true,
-          "description": "当前账号及设备的播放会话 UUID。",
+          "description": "当前账号及设备的播放会话 UUID。此值也用作音轨临时凭据，请勿分享或记录。",
           "schema": {"$ref": "#/components/schemas/Id"}
         },
         {
@@ -1384,8 +2115,8 @@
         "operationId": "getAbsSessionTrack",
         "tags": ["播放会话"],
         "summary": "读取播放会话中的音轨",
-        "description": "使用会话返回的 contentUrl。要求 mTLS App 入口和有效访问凭据。会话结束或暂停返回 409。快照或字节不可用返回 410 MEDIA_GONE。",
-        "security": [{"appMutualTLS": [], "absAccessBearer": []}, {"appMutualTLS": [], "absAccessQuery": []}],
+        "description": "使用会话返回的 contentUrl。要求登录设备的有效兼容访问凭据。会话结束或暂停返回 409。快照或字节不可用返回 410 MEDIA_GONE。",
+        "security": [{"absAccessBearer": []}, {"absAccessQuery": []}],
         "responses": {
           "200": {
             "description": "完整媒体字节。",
@@ -1441,7 +2172,7 @@
         "operationId": "headAbsSessionTrack",
         "summary": "读取播放会话中的音轨的响应头",
         "tags": ["播放会话"],
-        "security": [{"appMutualTLS": [], "absAccessBearer": []}, {"appMutualTLS": [], "absAccessQuery": []}],
+        "security": [{"absAccessBearer": []}, {"absAccessQuery": []}],
         "description": "沿用 GET 的鉴权、资源检查和 If-None-Match 条件，忽略 Range，响应无正文。",
         "responses": {
           "200": {
@@ -1467,6 +2198,1736 @@
           "409": {"$ref": "#/components/responses/HeadError409"},
           "410": {"$ref": "#/components/responses/HeadError410"},
           "503": {"$ref": "#/components/responses/HeadError503"}
+        }
+      }
+    },
+    "/public/session/{id}/track/{index}": {
+      "parameters": [
+        {
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "description": "当前账号及设备的播放会话 UUID。此值也用作音轨临时凭据，请勿分享或记录。",
+          "schema": {"$ref": "#/components/schemas/Id"}
+        },
+        {
+          "name": "index",
+          "in": "path",
+          "required": true,
+          "description": "从 1 开始的音轨序号。",
+          "schema": {"type": "integer", "minimum": 1, "maximum": 2147483647}
+        },
+        {
+          "name": "If-None-Match",
+          "in": "header",
+          "description": "ETag 匹配时返回 304。",
+          "schema": {"type": "string"},
+          "example": "\"example-etag\""
+        },
+        {
+          "name": "Range",
+          "in": "header",
+          "description": "GET 支持单段 bytes 范围，例如 bytes=0-1023。HEAD 忽略此头。",
+          "schema": {"type": "string"},
+          "example": "bytes=0-1023"
+        },
+        {
+          "name": "If-Range",
+          "in": "header",
+          "description": "提供时仅在其值与 ETag 一致时处理 Range。",
+          "schema": {"type": "string"}
+        }
+      ],
+      "get": {
+        "operationId": "getAbsPlayerTrack",
+        "tags": ["播放会话"],
+        "summary": "凭临时会话 ID 读取音轨",
+        "description": "供自动拼接此路径的播放器使用。路径中的随机会话 ID 仅允许读取本次已获准播放的音轨，可省略访问头。提供 Authorization 或 token 时还要通过当前设备的校验。会话关闭、过期、退出登录、停用插件或收回播放授权后无法继续读取。请勿分享或记录该地址。",
+        "security": [{}, {"absAccessBearer": []}, {"absAccessQuery": []}],
+        "responses": {
+          "200": {
+            "description": "完整媒体字节。",
+            "headers": {
+              "X-Request-ID": {"$ref": "#/components/headers/RequestId"},
+              "ETag": {"$ref": "#/components/headers/ETag"},
+              "Accept-Ranges": {"$ref": "#/components/headers/AcceptRanges"},
+              "Content-Length": {"$ref": "#/components/headers/ContentLength"}
+            },
+            "content": {
+              "audio/mpeg": {"schema": {}},
+              "audio/mp4": {"schema": {}},
+              "audio/flac": {"schema": {}},
+              "audio/ogg": {"schema": {}},
+              "audio/wav": {"schema": {}}
+            }
+          },
+          "206": {
+            "description": "请求的单段字节。",
+            "headers": {
+              "X-Request-ID": {"$ref": "#/components/headers/RequestId"},
+              "ETag": {"$ref": "#/components/headers/ETag"},
+              "Accept-Ranges": {"$ref": "#/components/headers/AcceptRanges"},
+              "Content-Length": {"$ref": "#/components/headers/ContentLength"},
+              "Content-Range": {"$ref": "#/components/headers/ContentRange"}
+            },
+            "content": {
+              "audio/mpeg": {"schema": {}},
+              "audio/mp4": {"schema": {}},
+              "audio/flac": {"schema": {}},
+              "audio/ogg": {"schema": {}},
+              "audio/wav": {"schema": {}}
+            }
+          },
+          "304": {
+            "description": "ETag 匹配，无正文。",
+            "headers": {
+              "X-Request-ID": {"$ref": "#/components/headers/RequestId"},
+              "ETag": {"$ref": "#/components/headers/ETag"}
+            }
+          },
+          "400": {"$ref": "#/components/responses/Error400"},
+          "401": {"$ref": "#/components/responses/Error401"},
+          "403": {"$ref": "#/components/responses/Error403"},
+          "404": {"$ref": "#/components/responses/Error404"},
+          "409": {"$ref": "#/components/responses/Error409"},
+          "410": {"$ref": "#/components/responses/Error410"},
+          "416": {"$ref": "#/components/responses/Error416"},
+          "503": {"$ref": "#/components/responses/Error503"}
+        }
+      },
+      "head": {
+        "operationId": "headAbsPlayerTrack",
+        "summary": "凭临时会话 ID 读取音轨的响应头",
+        "tags": ["播放会话"],
+        "security": [{}, {"absAccessBearer": []}, {"absAccessQuery": []}],
+        "description": "沿用 GET 的鉴权、资源检查和 If-None-Match 条件，忽略 Range，响应无正文。",
+        "responses": {
+          "200": {
+            "description": "请求成功，无正文。",
+            "headers": {
+              "X-Request-ID": {"$ref": "#/components/headers/RequestId"},
+              "ETag": {"$ref": "#/components/headers/ETag"},
+              "Accept-Ranges": {"$ref": "#/components/headers/AcceptRanges"},
+              "Content-Length": {"$ref": "#/components/headers/ContentLength"}
+            }
+          },
+          "304": {
+            "description": "ETag 匹配，无正文。",
+            "headers": {
+              "X-Request-ID": {"$ref": "#/components/headers/RequestId"},
+              "ETag": {"$ref": "#/components/headers/ETag"}
+            }
+          },
+          "400": {"$ref": "#/components/responses/HeadError400"},
+          "401": {"$ref": "#/components/responses/HeadError401"},
+          "403": {"$ref": "#/components/responses/HeadError403"},
+          "404": {"$ref": "#/components/responses/HeadError404"},
+          "409": {"$ref": "#/components/responses/HeadError409"},
+          "410": {"$ref": "#/components/responses/HeadError410"},
+          "503": {"$ref": "#/components/responses/HeadError503"}
+        }
+      }
+    },
+    "/healthcheck": {
+      "get": {
+        "operationId": "getAbsHealthcheck",
+        "summary": "检查兼容服务",
+        "tags": ["连接与凭据"],
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "服务可用。",
+            "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}},
+            "content": {"text/plain": {"schema": {"type": "string", "const": "OK"}}}
+          },
+          "404": {"$ref": "#/components/responses/Error404"},
+          "503": {"$ref": "#/components/responses/Error503"}
+        }
+      },
+      "head": {
+        "operationId": "headAbsHealthcheck",
+        "summary": "检查兼容服务的响应头",
+        "tags": ["连接与凭据"],
+        "security": [],
+        "responses": {
+          "200": {"$ref": "#/components/responses/HeadSuccess"},
+          "404": {"$ref": "#/components/responses/HeadError404"},
+          "503": {"$ref": "#/components/responses/HeadError503"}
+        }
+      }
+    },
+    "/api/libraries/{id}/stats": {
+      "parameters": [{"name": "id", "in": "path", "required": true, "description": "书库 UUID。", "schema": {"$ref": "#/components/schemas/Id"}}],
+      "get": {
+        "operationId": "getAbsLibraryStats",
+        "summary": "读取单库书目、作者、分类和时长统计",
+        "tags": ["书库与书目"],
+        "security": [{"absAccessBearer": []}, {"absAccessQuery": []}],
+        "responses": {
+          "200": {
+            "description": "读取成功。",
+            "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/LibraryStats"}}}
+          },
+          "400": {"$ref": "#/components/responses/Error400"},
+          "401": {"$ref": "#/components/responses/Error401"},
+          "404": {"$ref": "#/components/responses/Error404"},
+          "503": {"$ref": "#/components/responses/Error503"}
+        }
+      },
+      "head": {
+        "operationId": "headAbsLibraryStats",
+        "summary": "读取单库书目、作者、分类和时长统计的响应头",
+        "tags": ["书库与书目"],
+        "security": [{"absAccessBearer": []}, {"absAccessQuery": []}],
+        "responses": {
+          "200": {"$ref": "#/components/responses/HeadSuccess"},
+          "400": {"$ref": "#/components/responses/HeadError400"},
+          "401": {"$ref": "#/components/responses/HeadError401"},
+          "404": {"$ref": "#/components/responses/HeadError404"},
+          "503": {"$ref": "#/components/responses/HeadError503"}
+        }
+      }
+    },
+    "/api/items/batch/get": {
+      "post": {
+        "operationId": "postAbsBatchItems",
+        "summary": "批量读取展开书目",
+        "tags": ["书库与书目"],
+        "description": "按请求顺序去重。任一本书不可见时整批返回 404。",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["libraryItemIds"],
+                "properties": {"libraryItemIds": {"type": "array", "items": {"$ref": "#/components/schemas/Id"}, "minItems": 1}}
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "操作成功。",
+            "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}},
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["libraryItems"],
+                  "properties": {"libraryItems": {"type": "array", "items": {"$ref": "#/components/schemas/BookDetail"}}}
+                }
+              }
+            }
+          },
+          "400": {"$ref": "#/components/responses/Error400"},
+          "401": {"$ref": "#/components/responses/Error401"},
+          "403": {"$ref": "#/components/responses/Error403"},
+          "404": {"$ref": "#/components/responses/Error404"},
+          "409": {"$ref": "#/components/responses/Error409"},
+          "413": {"$ref": "#/components/responses/Error413"},
+          "415": {"$ref": "#/components/responses/Error415"},
+          "422": {"$ref": "#/components/responses/Error422"},
+          "503": {"$ref": "#/components/responses/Error503"},
+          "429": {"$ref": "#/components/responses/Error429"}
+        }
+      }
+    },
+    "/api/collections": {
+      "get": {
+        "operationId": "getAbsCollections",
+        "summary": "列出本人可见的单库合集",
+        "tags": ["播放列表"],
+        "security": [{"absAccessBearer": []}, {"absAccessQuery": []}],
+        "responses": {
+          "200": {
+            "description": "读取成功。",
+            "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}},
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["collections"],
+                  "properties": {"collections": {"type": "array", "items": {"$ref": "#/components/schemas/Collection"}}}
+                }
+              }
+            }
+          },
+          "400": {"$ref": "#/components/responses/Error400"},
+          "401": {"$ref": "#/components/responses/Error401"},
+          "404": {"$ref": "#/components/responses/Error404"},
+          "503": {"$ref": "#/components/responses/Error503"}
+        }
+      },
+      "head": {
+        "operationId": "headAbsCollections",
+        "summary": "列出本人可见的单库合集的响应头",
+        "tags": ["播放列表"],
+        "security": [{"absAccessBearer": []}, {"absAccessQuery": []}],
+        "responses": {
+          "200": {"$ref": "#/components/responses/HeadSuccess"},
+          "400": {"$ref": "#/components/responses/HeadError400"},
+          "401": {"$ref": "#/components/responses/HeadError401"},
+          "404": {"$ref": "#/components/responses/HeadError404"},
+          "503": {"$ref": "#/components/responses/HeadError503"}
+        }
+      }
+    },
+    "/api/collections/{id}": {
+      "parameters": [
+        {
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "description": "当前读者单库合集 UUID。",
+          "schema": {"$ref": "#/components/schemas/Id"}
+        }
+      ],
+      "get": {
+        "operationId": "getAbsCollection",
+        "summary": "获取本人的合集",
+        "tags": ["播放列表"],
+        "security": [{"absAccessBearer": []}, {"absAccessQuery": []}],
+        "responses": {
+          "200": {
+            "description": "读取成功。",
+            "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Collection"}}}
+          },
+          "400": {"$ref": "#/components/responses/Error400"},
+          "401": {"$ref": "#/components/responses/Error401"},
+          "404": {"$ref": "#/components/responses/Error404"},
+          "503": {"$ref": "#/components/responses/Error503"}
+        }
+      },
+      "head": {
+        "operationId": "headAbsCollection",
+        "summary": "获取本人的合集的响应头",
+        "tags": ["播放列表"],
+        "security": [{"absAccessBearer": []}, {"absAccessQuery": []}],
+        "responses": {
+          "200": {"$ref": "#/components/responses/HeadSuccess"},
+          "400": {"$ref": "#/components/responses/HeadError400"},
+          "401": {"$ref": "#/components/responses/HeadError401"},
+          "404": {"$ref": "#/components/responses/HeadError404"},
+          "503": {"$ref": "#/components/responses/HeadError503"}
+        }
+      }
+    },
+    "/api/libraries/{id}/collections": {
+      "parameters": [
+        {"name": "id", "in": "path", "required": true, "description": "书库 UUID。", "schema": {"$ref": "#/components/schemas/Id"}},
+        {
+          "name": "limit",
+          "in": "query",
+          "description": "每页条数。省略或为 0 时不分页。",
+          "schema": {"type": "integer", "minimum": 0, "maximum": 4294967295, "default": 0},
+          "example": 20
+        },
+        {
+          "name": "page",
+          "in": "query",
+          "description": "从 0 开始。偏移量为 limit × page，超出有符号 64 位整数范围时返回 400。",
+          "schema": {"type": "integer", "minimum": 0, "maximum": 4294967295, "default": 0},
+          "example": 0
+        },
+        {"name": "include", "in": "query", "description": "原样返回在分页响应的 include 字段。", "schema": {"type": "string", "default": ""}}
+      ],
+      "get": {
+        "operationId": "getAbsLibraryCollections",
+        "summary": "分页读取本人的单库合集",
+        "tags": ["播放列表"],
+        "security": [{"absAccessBearer": []}, {"absAccessQuery": []}],
+        "responses": {
+          "200": {
+            "description": "读取成功。",
+            "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}},
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {"$ref": "#/components/schemas/Page"},
+                    {
+                      "type": "object",
+                      "required": ["results"],
+                      "properties": {"results": {"type": "array", "items": {"$ref": "#/components/schemas/Collection"}}}
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "400": {"$ref": "#/components/responses/Error400"},
+          "401": {"$ref": "#/components/responses/Error401"},
+          "404": {"$ref": "#/components/responses/Error404"},
+          "503": {"$ref": "#/components/responses/Error503"}
+        }
+      },
+      "head": {
+        "operationId": "headAbsLibraryCollections",
+        "summary": "分页读取本人的单库合集的响应头",
+        "tags": ["播放列表"],
+        "security": [{"absAccessBearer": []}, {"absAccessQuery": []}],
+        "responses": {
+          "200": {"$ref": "#/components/responses/HeadSuccess"},
+          "400": {"$ref": "#/components/responses/HeadError400"},
+          "401": {"$ref": "#/components/responses/HeadError401"},
+          "404": {"$ref": "#/components/responses/HeadError404"},
+          "503": {"$ref": "#/components/responses/HeadError503"}
+        }
+      }
+    },
+    "/api/playlists/collection/{id}": {
+      "parameters": [
+        {
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "description": "当前读者单库合集 UUID。",
+          "schema": {"$ref": "#/components/schemas/Id"}
+        }
+      ],
+      "post": {
+        "operationId": "postAbsCopyCollection",
+        "summary": "复制合集为独立的播放列表",
+        "tags": ["播放列表"],
+        "description": "复制有权查看的书目，保留原顺序。空合集不能复制。",
+        "responses": {
+          "200": {
+            "description": "操作成功。",
+            "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Playlist"}}}
+          },
+          "400": {"$ref": "#/components/responses/Error400"},
+          "401": {"$ref": "#/components/responses/Error401"},
+          "403": {"$ref": "#/components/responses/Error403"},
+          "404": {"$ref": "#/components/responses/Error404"},
+          "409": {"$ref": "#/components/responses/Error409"},
+          "422": {"$ref": "#/components/responses/Error422"},
+          "503": {"$ref": "#/components/responses/Error503"},
+          "429": {"$ref": "#/components/responses/Error429"}
+        }
+      }
+    },
+    "/api/me/sessions": {
+      "parameters": [
+        {"name": "page", "in": "query", "description": "从 0 开始。", "schema": {"type": "integer", "minimum": 0}},
+        {"name": "itemsPerPage", "in": "query", "description": "每页会话数，默认 10。", "schema": {"type": "integer", "minimum": 0}}
+      ],
+      "get": {
+        "operationId": "getAbsLoginSessions",
+        "summary": "列出本人有效的兼容设备会话",
+        "tags": ["连接与凭据"],
+        "security": [{"absAccessBearer": []}, {"absAccessQuery": []}],
+        "responses": {
+          "200": {
+            "description": "读取成功。",
+            "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}},
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["page", "itemsPerPage", "total", "numPages", "sessions"],
+                  "properties": {
+                    "page": {"type": "integer", "minimum": 0},
+                    "itemsPerPage": {"type": "integer", "minimum": 0},
+                    "total": {"type": "integer", "minimum": 0},
+                    "numPages": {"type": "integer", "minimum": 0},
+                    "sessions": {"type": "array", "items": {"$ref": "#/components/schemas/LoginSession"}}
+                  }
+                }
+              }
+            }
+          },
+          "400": {"$ref": "#/components/responses/Error400"},
+          "401": {"$ref": "#/components/responses/Error401"},
+          "404": {"$ref": "#/components/responses/Error404"},
+          "503": {"$ref": "#/components/responses/Error503"}
+        }
+      },
+      "head": {
+        "operationId": "headAbsLoginSessions",
+        "summary": "列出本人有效的兼容设备会话的响应头",
+        "tags": ["连接与凭据"],
+        "security": [{"absAccessBearer": []}, {"absAccessQuery": []}],
+        "responses": {
+          "200": {"$ref": "#/components/responses/HeadSuccess"},
+          "400": {"$ref": "#/components/responses/HeadError400"},
+          "401": {"$ref": "#/components/responses/HeadError401"},
+          "404": {"$ref": "#/components/responses/HeadError404"},
+          "503": {"$ref": "#/components/responses/HeadError503"}
+        }
+      }
+    },
+    "/api/me/sessions/{id}": {
+      "parameters": [
+        {
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "description": "兼容设备会话 UUID。",
+          "schema": {"$ref": "#/components/schemas/Id"}
+        }
+      ],
+      "delete": {
+        "operationId": "deleteAbsLoginSession",
+        "summary": "撤销本人指定的兼容设备会话",
+        "tags": ["连接与凭据"],
+        "responses": {
+          "200": {"description": "操作成功，空正文。", "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}}},
+          "400": {"$ref": "#/components/responses/Error400"},
+          "401": {"$ref": "#/components/responses/Error401"},
+          "403": {"$ref": "#/components/responses/Error403"},
+          "404": {"$ref": "#/components/responses/Error404"},
+          "409": {"$ref": "#/components/responses/Error409"},
+          "422": {"$ref": "#/components/responses/Error422"},
+          "503": {"$ref": "#/components/responses/Error503"},
+          "429": {"$ref": "#/components/responses/Error429"}
+        }
+      }
+    },
+    "/api/me/password": {
+      "patch": {
+        "operationId": "patchAbsPassword",
+        "summary": "用当前密码修改本人密码",
+        "tags": ["连接与凭据"],
+        "description": "遵循本站口令校验和频率限制。成功时旧凭据失效。带同设备有效的 x-refresh-token 时返回新令牌。通过同源刷新 Cookie 请求时更新 Cookie。其他成功响应为空正文。",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["password", "newPassword"],
+                "properties": {"password": {"type": "string"}, "newPassword": {"type": "string"}}
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "成功。仅使用刷新头续签时返回 JSON，其他情况为空正文。",
+            "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}},
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["success", "user"],
+                  "properties": {
+                    "success": {"type": "boolean"},
+                    "user": {
+                      "type": "object",
+                      "required": ["accessToken", "refreshToken"],
+                      "properties": {"accessToken": {"type": "string"}, "refreshToken": {"type": "string"}}
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {"$ref": "#/components/responses/Error400"},
+          "401": {"$ref": "#/components/responses/Error401"},
+          "403": {"$ref": "#/components/responses/Error403"},
+          "404": {"$ref": "#/components/responses/Error404"},
+          "409": {"$ref": "#/components/responses/Error409"},
+          "413": {"$ref": "#/components/responses/Error413"},
+          "415": {"$ref": "#/components/responses/Error415"},
+          "422": {"$ref": "#/components/responses/Error422"},
+          "503": {"$ref": "#/components/responses/Error503"},
+          "429": {"$ref": "#/components/responses/Error429"}
+        },
+        "security": [
+          {"absAccessBearer": [], "absRefreshHeader": []},
+          {"absAccessBearer": [], "absRefreshCookie": []},
+          {"absAccessBearer": []}
+        ]
+      }
+    },
+    "/api/me/progress/{id}/remove-from-continue-listening": {
+      "parameters": [{"name": "id", "in": "path", "required": true, "description": "书目 UUID。", "schema": {"$ref": "#/components/schemas/Id"}}],
+      "get": {
+        "operationId": "getAbsHideItem",
+        "summary": "隐藏单本续听项",
+        "tags": ["收听进度"],
+        "description": "按上游约定 GET 更新当前读者偏好，返回用户资料。HEAD 不修改偏好。请勿预取。",
+        "security": [{"absAccessBearer": []}, {"absAccessQuery": []}],
+        "responses": {
+          "200": {
+            "description": "读取成功。",
+            "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Reader"}}}
+          },
+          "400": {"$ref": "#/components/responses/Error400"},
+          "401": {"$ref": "#/components/responses/Error401"},
+          "404": {"$ref": "#/components/responses/Error404"},
+          "503": {"$ref": "#/components/responses/Error503"}
+        }
+      },
+      "head": {
+        "operationId": "headAbsHideItem",
+        "summary": "隐藏单本续听项的响应头",
+        "tags": ["收听进度"],
+        "security": [{"absAccessBearer": []}, {"absAccessQuery": []}],
+        "responses": {
+          "200": {"$ref": "#/components/responses/HeadSuccess"},
+          "400": {"$ref": "#/components/responses/HeadError400"},
+          "401": {"$ref": "#/components/responses/HeadError401"},
+          "404": {"$ref": "#/components/responses/HeadError404"},
+          "503": {"$ref": "#/components/responses/HeadError503"}
+        }
+      }
+    },
+    "/api/me/series/{id}/remove-from-continue-listening": {
+      "parameters": [{"name": "id", "in": "path", "required": true, "description": "系列 UUID。", "schema": {"$ref": "#/components/schemas/Id"}}],
+      "get": {
+        "operationId": "getAbsHideSeries",
+        "summary": "隐藏续听系列",
+        "tags": ["收听进度"],
+        "description": "按上游约定 GET 更新当前读者偏好，返回用户资料。HEAD 不修改偏好。请勿预取。",
+        "security": [{"absAccessBearer": []}, {"absAccessQuery": []}],
+        "responses": {
+          "200": {
+            "description": "读取成功。",
+            "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Reader"}}}
+          },
+          "400": {"$ref": "#/components/responses/Error400"},
+          "401": {"$ref": "#/components/responses/Error401"},
+          "404": {"$ref": "#/components/responses/Error404"},
+          "503": {"$ref": "#/components/responses/Error503"}
+        }
+      },
+      "head": {
+        "operationId": "headAbsHideSeries",
+        "summary": "隐藏续听系列的响应头",
+        "tags": ["收听进度"],
+        "security": [{"absAccessBearer": []}, {"absAccessQuery": []}],
+        "responses": {
+          "200": {"$ref": "#/components/responses/HeadSuccess"},
+          "400": {"$ref": "#/components/responses/HeadError400"},
+          "401": {"$ref": "#/components/responses/HeadError401"},
+          "404": {"$ref": "#/components/responses/HeadError404"},
+          "503": {"$ref": "#/components/responses/HeadError503"}
+        }
+      }
+    },
+    "/api/me/series/{id}/readd-to-continue-listening": {
+      "parameters": [{"name": "id", "in": "path", "required": true, "description": "系列 UUID。", "schema": {"$ref": "#/components/schemas/Id"}}],
+      "get": {
+        "operationId": "getAbsShowSeries",
+        "summary": "恢复续听系列",
+        "tags": ["收听进度"],
+        "description": "按上游约定 GET 更新当前读者偏好，返回用户资料。HEAD 不修改偏好。请勿预取。",
+        "security": [{"absAccessBearer": []}, {"absAccessQuery": []}],
+        "responses": {
+          "200": {
+            "description": "读取成功。",
+            "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Reader"}}}
+          },
+          "400": {"$ref": "#/components/responses/Error400"},
+          "401": {"$ref": "#/components/responses/Error401"},
+          "404": {"$ref": "#/components/responses/Error404"},
+          "503": {"$ref": "#/components/responses/Error503"}
+        }
+      },
+      "head": {
+        "operationId": "headAbsShowSeries",
+        "summary": "恢复续听系列的响应头",
+        "tags": ["收听进度"],
+        "security": [{"absAccessBearer": []}, {"absAccessQuery": []}],
+        "responses": {
+          "200": {"$ref": "#/components/responses/HeadSuccess"},
+          "400": {"$ref": "#/components/responses/HeadError400"},
+          "401": {"$ref": "#/components/responses/HeadError401"},
+          "404": {"$ref": "#/components/responses/HeadError404"},
+          "503": {"$ref": "#/components/responses/HeadError503"}
+        }
+      }
+    },
+    "/api/me/progress/batch/update": {
+      "patch": {
+        "operationId": "patchAbsBatchProgress",
+        "summary": "批量更新本人听书进度",
+        "tags": ["收听进度"],
+        "description": "成功返回空正文。跳过无效条目或不可见书目，数组长度受读者同步上限约束。",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "array",
+                "items": {
+                  "allOf": [
+                    {"$ref": "#/components/schemas/ProgressUpdate"},
+                    {
+                      "type": "object",
+                      "required": ["libraryItemId"],
+                      "properties": {"libraryItemId": {"$ref": "#/components/schemas/Id"}}
+                    }
+                  ]
+                },
+                "minItems": 1
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {"description": "操作成功，空正文。", "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}}},
+          "400": {"$ref": "#/components/responses/Error400"},
+          "401": {"$ref": "#/components/responses/Error401"},
+          "403": {"$ref": "#/components/responses/Error403"},
+          "404": {"$ref": "#/components/responses/Error404"},
+          "409": {"$ref": "#/components/responses/Error409"},
+          "413": {"$ref": "#/components/responses/Error413"},
+          "415": {"$ref": "#/components/responses/Error415"},
+          "422": {"$ref": "#/components/responses/Error422"},
+          "503": {"$ref": "#/components/responses/Error503"},
+          "429": {"$ref": "#/components/responses/Error429"}
+        }
+      }
+    },
+    "/api/session/local": {
+      "post": {
+        "operationId": "postAbsLocalSession",
+        "summary": "上传单个离线会话",
+        "tags": ["播放会话"],
+        "description": "只写入当前读者的个人历史。重复或较旧记录不会覆盖更新的进度，不参与听书奖励。",
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/LocalSession"}}}},
+        "responses": {
+          "200": {"description": "操作成功，空正文。", "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}}},
+          "400": {"$ref": "#/components/responses/Error400"},
+          "401": {"$ref": "#/components/responses/Error401"},
+          "403": {"$ref": "#/components/responses/Error403"},
+          "404": {"$ref": "#/components/responses/Error404"},
+          "409": {"$ref": "#/components/responses/Error409"},
+          "413": {"$ref": "#/components/responses/Error413"},
+          "415": {"$ref": "#/components/responses/Error415"},
+          "422": {"$ref": "#/components/responses/Error422"},
+          "503": {"$ref": "#/components/responses/Error503"},
+          "429": {"$ref": "#/components/responses/Error429"}
+        }
+      }
+    },
+    "/api/session/local-all": {
+      "post": {
+        "operationId": "postAbsLocalSessions",
+        "summary": "批量同步离线会话",
+        "tags": ["播放会话"],
+        "description": "返回每条记录的入库和进度更新结果。条数受账户同步上限约束。",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["sessions"],
+                "properties": {"sessions": {"type": "array", "items": {"$ref": "#/components/schemas/LocalSession"}}}
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "操作成功。",
+            "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}},
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["results"],
+                  "properties": {
+                    "results": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "required": ["id", "success", "progressSynced"],
+                        "properties": {
+                          "id": {"type": "string"},
+                          "success": {"type": "boolean"},
+                          "progressSynced": {"type": "boolean"},
+                          "error": {"type": "string"}
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {"$ref": "#/components/responses/Error400"},
+          "401": {"$ref": "#/components/responses/Error401"},
+          "403": {"$ref": "#/components/responses/Error403"},
+          "404": {"$ref": "#/components/responses/Error404"},
+          "409": {"$ref": "#/components/responses/Error409"},
+          "413": {"$ref": "#/components/responses/Error413"},
+          "415": {"$ref": "#/components/responses/Error415"},
+          "422": {"$ref": "#/components/responses/Error422"},
+          "503": {"$ref": "#/components/responses/Error503"},
+          "429": {"$ref": "#/components/responses/Error429"}
+        }
+      }
+    },
+    "/api/me/listening-sessions": {
+      "parameters": [
+        {"name": "page", "in": "query", "description": "从 0 开始。", "schema": {"type": "integer", "minimum": 0}},
+        {"name": "itemsPerPage", "in": "query", "description": "每页会话数，默认 10。", "schema": {"type": "integer", "minimum": 0}}
+      ],
+      "get": {
+        "operationId": "getAbsMyListeningSessions",
+        "summary": "分页读取本人的收听历史",
+        "tags": ["收听进度"],
+        "security": [{"absAccessBearer": []}, {"absAccessQuery": []}],
+        "responses": {
+          "200": {
+            "description": "读取成功。",
+            "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}},
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["page", "itemsPerPage", "total", "numPages", "sessions"],
+                  "properties": {
+                    "page": {"type": "integer", "minimum": 0},
+                    "itemsPerPage": {"type": "integer", "minimum": 0},
+                    "total": {"type": "integer", "minimum": 0},
+                    "numPages": {"type": "integer", "minimum": 0},
+                    "sessions": {"type": "array", "items": {"$ref": "#/components/schemas/HistoryEntry"}}
+                  }
+                }
+              }
+            }
+          },
+          "400": {"$ref": "#/components/responses/Error400"},
+          "401": {"$ref": "#/components/responses/Error401"},
+          "404": {"$ref": "#/components/responses/Error404"},
+          "503": {"$ref": "#/components/responses/Error503"}
+        }
+      },
+      "head": {
+        "operationId": "headAbsMyListeningSessions",
+        "summary": "分页读取本人的收听历史的响应头",
+        "tags": ["收听进度"],
+        "security": [{"absAccessBearer": []}, {"absAccessQuery": []}],
+        "responses": {
+          "200": {"$ref": "#/components/responses/HeadSuccess"},
+          "400": {"$ref": "#/components/responses/HeadError400"},
+          "401": {"$ref": "#/components/responses/HeadError401"},
+          "404": {"$ref": "#/components/responses/HeadError404"},
+          "503": {"$ref": "#/components/responses/HeadError503"}
+        }
+      }
+    },
+    "/api/me/listening-stats": {
+      "get": {
+        "operationId": "getAbsMyListeningStats",
+        "summary": "读取本人的收听统计",
+        "tags": ["收听进度"],
+        "security": [{"absAccessBearer": []}, {"absAccessQuery": []}],
+        "responses": {
+          "200": {
+            "description": "读取成功。",
+            "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ListeningStats"}}}
+          },
+          "400": {"$ref": "#/components/responses/Error400"},
+          "401": {"$ref": "#/components/responses/Error401"},
+          "404": {"$ref": "#/components/responses/Error404"},
+          "503": {"$ref": "#/components/responses/Error503"}
+        }
+      },
+      "head": {
+        "operationId": "headAbsMyListeningStats",
+        "summary": "读取本人的收听统计的响应头",
+        "tags": ["收听进度"],
+        "security": [{"absAccessBearer": []}, {"absAccessQuery": []}],
+        "responses": {
+          "200": {"$ref": "#/components/responses/HeadSuccess"},
+          "400": {"$ref": "#/components/responses/HeadError400"},
+          "401": {"$ref": "#/components/responses/HeadError401"},
+          "404": {"$ref": "#/components/responses/HeadError404"},
+          "503": {"$ref": "#/components/responses/HeadError503"}
+        }
+      }
+    },
+    "/api/users/{user}/listening-sessions": {
+      "parameters": [
+        {
+          "name": "user",
+          "in": "path",
+          "required": true,
+          "description": "必须等于当前用户 UUID。",
+          "schema": {"$ref": "#/components/schemas/Id"}
+        },
+        {"name": "page", "in": "query", "description": "从 0 开始。", "schema": {"type": "integer", "minimum": 0}},
+        {"name": "itemsPerPage", "in": "query", "description": "每页会话数，默认 10。", "schema": {"type": "integer", "minimum": 0}}
+      ],
+      "get": {
+        "operationId": "getAbsOwnListeningSessions",
+        "summary": "分页读取本人的收听历史",
+        "tags": ["收听进度"],
+        "security": [{"absAccessBearer": []}, {"absAccessQuery": []}],
+        "responses": {
+          "200": {
+            "description": "读取成功。",
+            "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}},
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["page", "itemsPerPage", "total", "numPages", "sessions"],
+                  "properties": {
+                    "page": {"type": "integer", "minimum": 0},
+                    "itemsPerPage": {"type": "integer", "minimum": 0},
+                    "total": {"type": "integer", "minimum": 0},
+                    "numPages": {"type": "integer", "minimum": 0},
+                    "sessions": {"type": "array", "items": {"$ref": "#/components/schemas/HistoryEntry"}}
+                  }
+                }
+              }
+            }
+          },
+          "400": {"$ref": "#/components/responses/Error400"},
+          "401": {"$ref": "#/components/responses/Error401"},
+          "404": {"$ref": "#/components/responses/Error404"},
+          "503": {"$ref": "#/components/responses/Error503"}
+        }
+      },
+      "head": {
+        "operationId": "headAbsOwnListeningSessions",
+        "summary": "分页读取本人的收听历史的响应头",
+        "tags": ["收听进度"],
+        "security": [{"absAccessBearer": []}, {"absAccessQuery": []}],
+        "responses": {
+          "200": {"$ref": "#/components/responses/HeadSuccess"},
+          "400": {"$ref": "#/components/responses/HeadError400"},
+          "401": {"$ref": "#/components/responses/HeadError401"},
+          "404": {"$ref": "#/components/responses/HeadError404"},
+          "503": {"$ref": "#/components/responses/HeadError503"}
+        }
+      }
+    },
+    "/api/users/{user}/listening-stats": {
+      "parameters": [
+        {
+          "name": "user",
+          "in": "path",
+          "required": true,
+          "description": "必须等于当前用户 UUID。",
+          "schema": {"$ref": "#/components/schemas/Id"}
+        }
+      ],
+      "get": {
+        "operationId": "getAbsOwnListeningStats",
+        "summary": "读取本人的收听统计",
+        "tags": ["收听进度"],
+        "security": [{"absAccessBearer": []}, {"absAccessQuery": []}],
+        "responses": {
+          "200": {
+            "description": "读取成功。",
+            "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ListeningStats"}}}
+          },
+          "400": {"$ref": "#/components/responses/Error400"},
+          "401": {"$ref": "#/components/responses/Error401"},
+          "404": {"$ref": "#/components/responses/Error404"},
+          "503": {"$ref": "#/components/responses/Error503"}
+        }
+      },
+      "head": {
+        "operationId": "headAbsOwnListeningStats",
+        "summary": "读取本人的收听统计的响应头",
+        "tags": ["收听进度"],
+        "security": [{"absAccessBearer": []}, {"absAccessQuery": []}],
+        "responses": {
+          "200": {"$ref": "#/components/responses/HeadSuccess"},
+          "400": {"$ref": "#/components/responses/HeadError400"},
+          "401": {"$ref": "#/components/responses/HeadError401"},
+          "404": {"$ref": "#/components/responses/HeadError404"},
+          "503": {"$ref": "#/components/responses/HeadError503"}
+        }
+      }
+    },
+    "/api/me/item/listening-sessions/{id}": {
+      "parameters": [
+        {"name": "id", "in": "path", "required": true, "description": "书目 UUID。", "schema": {"$ref": "#/components/schemas/Id"}},
+        {"name": "page", "in": "query", "description": "从 0 开始。", "schema": {"type": "integer", "minimum": 0}},
+        {"name": "itemsPerPage", "in": "query", "description": "每页会话数，默认 10。", "schema": {"type": "integer", "minimum": 0}}
+      ],
+      "get": {
+        "operationId": "getAbsItemListeningSessions",
+        "summary": "分页读取本人的单书收听历史",
+        "tags": ["收听进度"],
+        "security": [{"absAccessBearer": []}, {"absAccessQuery": []}],
+        "responses": {
+          "200": {
+            "description": "读取成功。",
+            "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}},
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["page", "itemsPerPage", "total", "numPages", "sessions"],
+                  "properties": {
+                    "page": {"type": "integer", "minimum": 0},
+                    "itemsPerPage": {"type": "integer", "minimum": 0},
+                    "total": {"type": "integer", "minimum": 0},
+                    "numPages": {"type": "integer", "minimum": 0},
+                    "sessions": {"type": "array", "items": {"$ref": "#/components/schemas/HistoryEntry"}}
+                  }
+                }
+              }
+            }
+          },
+          "400": {"$ref": "#/components/responses/Error400"},
+          "401": {"$ref": "#/components/responses/Error401"},
+          "404": {"$ref": "#/components/responses/Error404"},
+          "503": {"$ref": "#/components/responses/Error503"}
+        }
+      },
+      "head": {
+        "operationId": "headAbsItemListeningSessions",
+        "summary": "分页读取本人的单书收听历史的响应头",
+        "tags": ["收听进度"],
+        "security": [{"absAccessBearer": []}, {"absAccessQuery": []}],
+        "responses": {
+          "200": {"$ref": "#/components/responses/HeadSuccess"},
+          "400": {"$ref": "#/components/responses/HeadError400"},
+          "401": {"$ref": "#/components/responses/HeadError401"},
+          "404": {"$ref": "#/components/responses/HeadError404"},
+          "503": {"$ref": "#/components/responses/HeadError503"}
+        }
+      }
+    },
+    "/api/me/stats/year/{year}": {
+      "parameters": [
+        {
+          "name": "year",
+          "in": "path",
+          "required": true,
+          "description": "四位年份。",
+          "schema": {"type": "integer", "minimum": 2000, "maximum": 9999}
+        }
+      ],
+      "get": {
+        "operationId": "getAbsReaderYear",
+        "summary": "按 UTC 读取个人年度听书统计",
+        "tags": ["收听进度"],
+        "security": [{"absAccessBearer": []}, {"absAccessQuery": []}],
+        "responses": {
+          "200": {
+            "description": "读取成功。",
+            "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/YearStats"}}}
+          },
+          "400": {"$ref": "#/components/responses/Error400"},
+          "401": {"$ref": "#/components/responses/Error401"},
+          "404": {"$ref": "#/components/responses/Error404"},
+          "503": {"$ref": "#/components/responses/Error503"}
+        }
+      },
+      "head": {
+        "operationId": "headAbsReaderYear",
+        "summary": "按 UTC 读取个人年度听书统计的响应头",
+        "tags": ["收听进度"],
+        "security": [{"absAccessBearer": []}, {"absAccessQuery": []}],
+        "responses": {
+          "200": {"$ref": "#/components/responses/HeadSuccess"},
+          "400": {"$ref": "#/components/responses/HeadError400"},
+          "401": {"$ref": "#/components/responses/HeadError401"},
+          "404": {"$ref": "#/components/responses/HeadError404"},
+          "503": {"$ref": "#/components/responses/HeadError503"}
+        }
+      }
+    },
+    "/api/search/providers": {
+      "get": {
+        "operationId": "getAbsProviders",
+        "summary": "列出可用的本地元数据来源",
+        "tags": ["书库与书目"],
+        "description": "仅检索当前读者可见的本地书目，不访问管理端配置的外部服务。",
+        "security": [{"absAccessBearer": []}, {"absAccessQuery": []}],
+        "responses": {
+          "200": {
+            "description": "读取成功。",
+            "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}},
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["providers"],
+                  "properties": {
+                    "providers": {
+                      "type": "object",
+                      "required": ["books", "booksCovers", "podcasts"],
+                      "properties": {
+                        "books": {
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "required": ["value", "text"],
+                            "properties": {"value": {"type": "string"}, "text": {"type": "string"}}
+                          }
+                        },
+                        "booksCovers": {
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "required": ["value", "text"],
+                            "properties": {"value": {"type": "string"}, "text": {"type": "string"}}
+                          }
+                        },
+                        "podcasts": {"type": "array", "items": {}}
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {"$ref": "#/components/responses/Error400"},
+          "401": {"$ref": "#/components/responses/Error401"},
+          "404": {"$ref": "#/components/responses/Error404"},
+          "503": {"$ref": "#/components/responses/Error503"}
+        }
+      },
+      "head": {
+        "operationId": "headAbsProviders",
+        "summary": "列出可用的本地元数据来源的响应头",
+        "tags": ["书库与书目"],
+        "security": [{"absAccessBearer": []}, {"absAccessQuery": []}],
+        "responses": {
+          "200": {"$ref": "#/components/responses/HeadSuccess"},
+          "400": {"$ref": "#/components/responses/HeadError400"},
+          "401": {"$ref": "#/components/responses/HeadError401"},
+          "404": {"$ref": "#/components/responses/HeadError404"},
+          "503": {"$ref": "#/components/responses/HeadError503"}
+        }
+      }
+    },
+    "/api/search/books": {
+      "parameters": [
+        {"name": "title", "in": "query", "description": "书名片段。", "schema": {"type": "string"}},
+        {"name": "author", "in": "query", "description": "作者名片段。", "schema": {"type": "string"}},
+        {"name": "id", "in": "query", "description": "可读书目。", "schema": {"$ref": "#/components/schemas/Id"}},
+        {"name": "q", "in": "query", "description": "书名别名。", "schema": {"type": "string"}}
+      ],
+      "get": {
+        "operationId": "getAbsMetadataBooks",
+        "summary": "查询本地书目元数据",
+        "tags": ["书库与书目"],
+        "description": "至少提供一个检索条件。最多返回 50 项。",
+        "security": [{"absAccessBearer": []}, {"absAccessQuery": []}],
+        "responses": {
+          "200": {
+            "description": "读取成功。",
+            "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}},
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "allOf": [
+                      {"$ref": "#/components/schemas/BookMetadata"},
+                      {
+                        "type": "object",
+                        "required": ["id", "author", "narrator", "cover", "provider"],
+                        "properties": {
+                          "id": {"$ref": "#/components/schemas/Id"},
+                          "author": {"type": "string"},
+                          "narrator": {"type": "string"},
+                          "cover": {"type": ["string", "null"]},
+                          "provider": {"type": "string"}
+                        }
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+          },
+          "400": {"$ref": "#/components/responses/Error400"},
+          "401": {"$ref": "#/components/responses/Error401"},
+          "404": {"$ref": "#/components/responses/Error404"},
+          "503": {"$ref": "#/components/responses/Error503"}
+        }
+      },
+      "head": {
+        "operationId": "headAbsMetadataBooks",
+        "summary": "查询本地书目元数据的响应头",
+        "tags": ["书库与书目"],
+        "security": [{"absAccessBearer": []}, {"absAccessQuery": []}],
+        "responses": {
+          "200": {"$ref": "#/components/responses/HeadSuccess"},
+          "400": {"$ref": "#/components/responses/HeadError400"},
+          "401": {"$ref": "#/components/responses/HeadError401"},
+          "404": {"$ref": "#/components/responses/HeadError404"},
+          "503": {"$ref": "#/components/responses/HeadError503"}
+        }
+      }
+    },
+    "/api/search/covers": {
+      "parameters": [
+        {"name": "title", "in": "query", "description": "书名片段。", "schema": {"type": "string"}},
+        {"name": "author", "in": "query", "description": "作者名片段。", "schema": {"type": "string"}},
+        {"name": "id", "in": "query", "description": "可读书目。", "schema": {"$ref": "#/components/schemas/Id"}},
+        {"name": "q", "in": "query", "description": "书名别名。", "schema": {"type": "string"}}
+      ],
+      "get": {
+        "operationId": "getAbsMetadataCovers",
+        "summary": "查询本地封面路径",
+        "tags": ["书库与书目"],
+        "security": [{"absAccessBearer": []}, {"absAccessQuery": []}],
+        "responses": {
+          "200": {
+            "description": "读取成功。",
+            "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}},
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["results"],
+                  "properties": {"results": {"type": "array", "items": {"type": "string"}}}
+                }
+              }
+            }
+          },
+          "400": {"$ref": "#/components/responses/Error400"},
+          "401": {"$ref": "#/components/responses/Error401"},
+          "404": {"$ref": "#/components/responses/Error404"},
+          "503": {"$ref": "#/components/responses/Error503"}
+        }
+      },
+      "head": {
+        "operationId": "headAbsMetadataCovers",
+        "summary": "查询本地封面路径的响应头",
+        "tags": ["书库与书目"],
+        "security": [{"absAccessBearer": []}, {"absAccessQuery": []}],
+        "responses": {
+          "200": {"$ref": "#/components/responses/HeadSuccess"},
+          "400": {"$ref": "#/components/responses/HeadError400"},
+          "401": {"$ref": "#/components/responses/HeadError401"},
+          "404": {"$ref": "#/components/responses/HeadError404"},
+          "503": {"$ref": "#/components/responses/HeadError503"}
+        }
+      }
+    },
+    "/api/search/authors": {
+      "parameters": [{"name": "q", "in": "query", "description": "作者名。", "schema": {"type": "string"}, "required": true}],
+      "get": {
+        "operationId": "getAbsMetadataAuthor",
+        "summary": "按名称查找本地作者",
+        "tags": ["书库与书目"],
+        "security": [{"absAccessBearer": []}, {"absAccessQuery": []}],
+        "responses": {
+          "200": {
+            "description": "读取成功。",
+            "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}},
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "type": "object",
+                      "required": ["id", "name", "description", "asin", "image"],
+                      "properties": {
+                        "id": {"$ref": "#/components/schemas/Id"},
+                        "name": {"type": "string"},
+                        "description": {"type": ["string", "null"]},
+                        "asin": {"type": ["string", "null"]},
+                        "image": {"type": ["string", "null"]}
+                      }
+                    },
+                    {"type": "null"}
+                  ]
+                }
+              }
+            }
+          },
+          "400": {"$ref": "#/components/responses/Error400"},
+          "401": {"$ref": "#/components/responses/Error401"},
+          "404": {"$ref": "#/components/responses/Error404"},
+          "503": {"$ref": "#/components/responses/Error503"}
+        }
+      },
+      "head": {
+        "operationId": "headAbsMetadataAuthor",
+        "summary": "按名称查找本地作者的响应头",
+        "tags": ["书库与书目"],
+        "security": [{"absAccessBearer": []}, {"absAccessQuery": []}],
+        "responses": {
+          "200": {"$ref": "#/components/responses/HeadSuccess"},
+          "400": {"$ref": "#/components/responses/HeadError400"},
+          "401": {"$ref": "#/components/responses/HeadError401"},
+          "404": {"$ref": "#/components/responses/HeadError404"},
+          "503": {"$ref": "#/components/responses/HeadError503"}
+        }
+      }
+    },
+    "/api/search/chapters": {
+      "parameters": [
+        {"name": "asin", "in": "query", "description": "匹配同名或 ASIN:编码 的公开标签。", "schema": {"type": "string"}},
+        {"name": "id", "in": "query", "description": "书目 UUID，优先于 asin。", "schema": {"$ref": "#/components/schemas/Id"}}
+      ],
+      "get": {
+        "operationId": "getAbsMetadataChapters",
+        "summary": "查询可见书目章节",
+        "tags": ["书库与书目"],
+        "security": [{"absAccessBearer": []}, {"absAccessQuery": []}],
+        "responses": {
+          "200": {
+            "description": "读取成功。",
+            "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}},
+            "content": {
+              "application/json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "type": "object",
+                      "required": ["chapters"],
+                      "properties": {
+                        "chapters": {
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "required": ["title", "start", "end"],
+                            "properties": {
+                              "title": {"type": "string"},
+                              "start": {"$ref": "#/components/schemas/Seconds"},
+                              "end": {"$ref": "#/components/schemas/Seconds"}
+                            }
+                          }
+                        }
+                      }
+                    },
+                    {
+                      "type": "object",
+                      "required": ["error", "stringKey"],
+                      "properties": {"error": {"type": "string"}, "stringKey": {"type": "string"}}
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "400": {"$ref": "#/components/responses/Error400"},
+          "401": {"$ref": "#/components/responses/Error401"},
+          "404": {"$ref": "#/components/responses/Error404"},
+          "503": {"$ref": "#/components/responses/Error503"}
+        }
+      },
+      "head": {
+        "operationId": "headAbsMetadataChapters",
+        "summary": "查询可见书目章节的响应头",
+        "tags": ["书库与书目"],
+        "security": [{"absAccessBearer": []}, {"absAccessQuery": []}],
+        "responses": {
+          "200": {"$ref": "#/components/responses/HeadSuccess"},
+          "400": {"$ref": "#/components/responses/HeadError400"},
+          "401": {"$ref": "#/components/responses/HeadError401"},
+          "404": {"$ref": "#/components/responses/HeadError404"},
+          "503": {"$ref": "#/components/responses/HeadError503"}
+        }
+      }
+    },
+    "/api/items/{id}/file/{ino}": {
+      "parameters": [
+        {"name": "id", "in": "path", "required": true, "description": "书目 UUID。", "schema": {"$ref": "#/components/schemas/Id"}},
+        {
+          "name": "ino",
+          "in": "path",
+          "required": true,
+          "description": "当前版本 media.audioFiles[].ino 或 libraryFiles[].ino。",
+          "schema": {"$ref": "#/components/schemas/Id"}
+        },
+        {
+          "name": "If-None-Match",
+          "in": "header",
+          "description": "ETag 匹配时返回 304。",
+          "schema": {"type": "string"},
+          "example": "\"example-etag\""
+        },
+        {
+          "name": "Range",
+          "in": "header",
+          "description": "GET 支持单段 bytes 范围，例如 bytes=0-1023。HEAD 忽略此头。",
+          "schema": {"type": "string"},
+          "example": "bytes=0-1023"
+        },
+        {"name": "If-Range", "in": "header", "description": "提供时仅在其值与 ETag 一致时处理 Range。", "schema": {"type": "string"}}
+      ],
+      "get": {
+        "operationId": "getAbsFile",
+        "tags": ["书库与书目"],
+        "summary": "读取当前音轨",
+        "description": "同设备的有效直放会话可读取当前书目的音轨。没有相应会话时按下载授权和名额处理。",
+        "security": [{"absAccessBearer": []}, {"absAccessQuery": []}],
+        "responses": {
+          "200": {
+            "description": "完整媒体字节。",
+            "headers": {
+              "X-Request-ID": {"$ref": "#/components/headers/RequestId"},
+              "ETag": {"$ref": "#/components/headers/ETag"},
+              "Accept-Ranges": {"$ref": "#/components/headers/AcceptRanges"},
+              "Content-Length": {"$ref": "#/components/headers/ContentLength"}
+            },
+            "content": {
+              "audio/mpeg": {"schema": {}},
+              "audio/mp4": {"schema": {}},
+              "audio/flac": {"schema": {}},
+              "audio/ogg": {"schema": {}},
+              "audio/wav": {"schema": {}},
+              "audio/aac": {"schema": {}},
+              "audio/x-matroska": {"schema": {}},
+              "audio/aiff": {"schema": {}},
+              "audio/x-ms-wma": {"schema": {}},
+              "audio/x-caf": {"schema": {}},
+              "application/octet-stream": {"schema": {}}
+            }
+          },
+          "206": {
+            "description": "请求的单段字节。",
+            "headers": {
+              "X-Request-ID": {"$ref": "#/components/headers/RequestId"},
+              "ETag": {"$ref": "#/components/headers/ETag"},
+              "Accept-Ranges": {"$ref": "#/components/headers/AcceptRanges"},
+              "Content-Length": {"$ref": "#/components/headers/ContentLength"},
+              "Content-Range": {"$ref": "#/components/headers/ContentRange"}
+            },
+            "content": {
+              "audio/mpeg": {"schema": {}},
+              "audio/mp4": {"schema": {}},
+              "audio/flac": {"schema": {}},
+              "audio/ogg": {"schema": {}},
+              "audio/wav": {"schema": {}},
+              "audio/aac": {"schema": {}},
+              "audio/x-matroska": {"schema": {}},
+              "audio/aiff": {"schema": {}},
+              "audio/x-ms-wma": {"schema": {}},
+              "audio/x-caf": {"schema": {}},
+              "application/octet-stream": {"schema": {}}
+            }
+          },
+          "304": {
+            "description": "ETag 匹配，无正文。",
+            "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}, "ETag": {"$ref": "#/components/headers/ETag"}}
+          },
+          "400": {"$ref": "#/components/responses/Error400"},
+          "401": {"$ref": "#/components/responses/Error401"},
+          "403": {"$ref": "#/components/responses/Error403"},
+          "404": {"$ref": "#/components/responses/Error404"},
+          "409": {"$ref": "#/components/responses/Error409"},
+          "410": {"$ref": "#/components/responses/Error410"},
+          "416": {"$ref": "#/components/responses/Error416"},
+          "503": {"$ref": "#/components/responses/Error503"},
+          "429": {"$ref": "#/components/responses/Error429"}
+        }
+      },
+      "head": {
+        "operationId": "headAbsFile",
+        "summary": "读取当前音轨的响应头",
+        "tags": ["书库与书目"],
+        "security": [{"absAccessBearer": []}, {"absAccessQuery": []}],
+        "description": "同设备的有效直放会话可读取当前书目的音轨。没有相应会话时按下载授权和名额处理。",
+        "responses": {
+          "200": {
+            "description": "请求成功，无正文。",
+            "headers": {
+              "X-Request-ID": {"$ref": "#/components/headers/RequestId"},
+              "ETag": {"$ref": "#/components/headers/ETag"},
+              "Accept-Ranges": {"$ref": "#/components/headers/AcceptRanges"},
+              "Content-Length": {"$ref": "#/components/headers/ContentLength"}
+            }
+          },
+          "304": {
+            "description": "ETag 匹配，无正文。",
+            "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}, "ETag": {"$ref": "#/components/headers/ETag"}}
+          },
+          "400": {"$ref": "#/components/responses/HeadError400"},
+          "401": {"$ref": "#/components/responses/HeadError401"},
+          "403": {"$ref": "#/components/responses/HeadError403"},
+          "404": {"$ref": "#/components/responses/HeadError404"},
+          "409": {"$ref": "#/components/responses/HeadError409"},
+          "410": {"$ref": "#/components/responses/HeadError410"},
+          "503": {"$ref": "#/components/responses/HeadError503"}
+        }
+      }
+    },
+    "/api/items/{id}/download": {
+      "parameters": [
+        {"name": "id", "in": "path", "required": true, "description": "书目 UUID。", "schema": {"$ref": "#/components/schemas/Id"}},
+        {
+          "name": "If-None-Match",
+          "in": "header",
+          "description": "ETag 匹配时返回 304。",
+          "schema": {"type": "string"},
+          "example": "\"example-etag\""
+        },
+        {
+          "name": "Range",
+          "in": "header",
+          "description": "GET 支持单段 bytes 范围，例如 bytes=0-1023。HEAD 忽略此头。",
+          "schema": {"type": "string"},
+          "example": "bytes=0-1023"
+        },
+        {"name": "If-Range", "in": "header", "description": "提供时仅在其值与 ETag 一致时处理 Range。", "schema": {"type": "string"}}
+      ],
+      "get": {
+        "operationId": "getAbsItemDownload",
+        "tags": ["书库与书目"],
+        "summary": "下载整本有声书",
+        "description": "单轨返回带文件名的音频，可续传。多轨返回在线生成的 ZIP，仅支持完整下载。",
+        "security": [{"absAccessBearer": []}, {"absAccessQuery": []}],
+        "responses": {
+          "200": {
+            "description": "完整媒体字节。",
+            "headers": {
+              "X-Request-ID": {"$ref": "#/components/headers/RequestId"},
+              "ETag": {"$ref": "#/components/headers/ETag"},
+              "Accept-Ranges": {"$ref": "#/components/headers/AcceptRanges"},
+              "Content-Length": {"$ref": "#/components/headers/ContentLength"},
+              "Content-Disposition": {"schema": {"type": "string"}, "example": "attachment"}
+            },
+            "content": {
+              "audio/mpeg": {"schema": {}},
+              "audio/mp4": {"schema": {}},
+              "audio/flac": {"schema": {}},
+              "audio/ogg": {"schema": {}},
+              "audio/wav": {"schema": {}},
+              "audio/aac": {"schema": {}},
+              "audio/x-matroska": {"schema": {}},
+              "audio/aiff": {"schema": {}},
+              "audio/x-ms-wma": {"schema": {}},
+              "audio/x-caf": {"schema": {}},
+              "application/octet-stream": {"schema": {}},
+              "application/zip": {"schema": {"type": "string", "format": "binary"}}
+            }
+          },
+          "206": {
+            "description": "请求的单段字节。",
+            "headers": {
+              "X-Request-ID": {"$ref": "#/components/headers/RequestId"},
+              "ETag": {"$ref": "#/components/headers/ETag"},
+              "Accept-Ranges": {"$ref": "#/components/headers/AcceptRanges"},
+              "Content-Length": {"$ref": "#/components/headers/ContentLength"},
+              "Content-Range": {"$ref": "#/components/headers/ContentRange"},
+              "Content-Disposition": {"schema": {"type": "string"}, "example": "attachment"}
+            },
+            "content": {
+              "audio/mpeg": {"schema": {}},
+              "audio/mp4": {"schema": {}},
+              "audio/flac": {"schema": {}},
+              "audio/ogg": {"schema": {}},
+              "audio/wav": {"schema": {}},
+              "audio/aac": {"schema": {}},
+              "audio/x-matroska": {"schema": {}},
+              "audio/aiff": {"schema": {}},
+              "audio/x-ms-wma": {"schema": {}},
+              "audio/x-caf": {"schema": {}},
+              "application/octet-stream": {"schema": {}}
+            }
+          },
+          "304": {
+            "description": "ETag 匹配，无正文。",
+            "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}, "ETag": {"$ref": "#/components/headers/ETag"}}
+          },
+          "400": {"$ref": "#/components/responses/Error400"},
+          "401": {"$ref": "#/components/responses/Error401"},
+          "403": {"$ref": "#/components/responses/Error403"},
+          "404": {"$ref": "#/components/responses/Error404"},
+          "409": {"$ref": "#/components/responses/Error409"},
+          "410": {"$ref": "#/components/responses/Error410"},
+          "416": {"$ref": "#/components/responses/Error416"},
+          "503": {"$ref": "#/components/responses/Error503"},
+          "429": {"$ref": "#/components/responses/Error429"}
+        }
+      },
+      "head": {
+        "operationId": "headAbsItemDownload",
+        "summary": "下载整本有声书的响应头",
+        "tags": ["书库与书目"],
+        "security": [{"absAccessBearer": []}, {"absAccessQuery": []}],
+        "description": "单轨返回带文件名的音频，可续传。多轨返回在线生成的 ZIP，仅支持完整下载。",
+        "responses": {
+          "200": {
+            "description": "请求成功，无正文。",
+            "headers": {
+              "X-Request-ID": {"$ref": "#/components/headers/RequestId"},
+              "ETag": {"$ref": "#/components/headers/ETag"},
+              "Accept-Ranges": {"$ref": "#/components/headers/AcceptRanges"},
+              "Content-Length": {"$ref": "#/components/headers/ContentLength"},
+              "Content-Disposition": {"schema": {"type": "string"}, "example": "attachment"}
+            }
+          },
+          "304": {
+            "description": "ETag 匹配，无正文。",
+            "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}, "ETag": {"$ref": "#/components/headers/ETag"}}
+          },
+          "400": {"$ref": "#/components/responses/HeadError400"},
+          "401": {"$ref": "#/components/responses/HeadError401"},
+          "403": {"$ref": "#/components/responses/HeadError403"},
+          "404": {"$ref": "#/components/responses/HeadError404"},
+          "409": {"$ref": "#/components/responses/HeadError409"},
+          "410": {"$ref": "#/components/responses/HeadError410"},
+          "503": {"$ref": "#/components/responses/HeadError503"}
+        }
+      }
+    },
+    "/api/libraries/{id}/download": {
+      "parameters": [
+        {"name": "id", "in": "path", "required": true, "description": "书库 UUID。", "schema": {"$ref": "#/components/schemas/Id"}},
+        {"name": "ids", "in": "query", "description": "逗号分隔的书目 UUID。", "schema": {"type": "string"}, "required": true}
+      ],
+      "get": {
+        "operationId": "getAbsLibraryDownload",
+        "tags": ["书库与书目"],
+        "summary": "下载同库多书 ZIP",
+        "description": "按所选书目顺序分目录，仅含可下载的音轨。每本书占用一个下载名额。任一本无权下载或名额不足时整批拒绝。",
+        "security": [{"absAccessBearer": []}, {"absAccessQuery": []}],
+        "responses": {
+          "200": {
+            "description": "按所选书目顺序分目录，仅含可下载的音轨。每本书占用一个下载名额。任一本无权下载或名额不足时整批拒绝。",
+            "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}},
+            "content": {"application/zip": {"schema": {"type": "string", "format": "binary"}}}
+          },
+          "400": {"$ref": "#/components/responses/Error400"},
+          "401": {"$ref": "#/components/responses/Error401"},
+          "403": {"$ref": "#/components/responses/Error403"},
+          "404": {"$ref": "#/components/responses/Error404"},
+          "409": {"$ref": "#/components/responses/Error409"},
+          "410": {"$ref": "#/components/responses/Error410"},
+          "503": {"$ref": "#/components/responses/Error503"},
+          "429": {"$ref": "#/components/responses/Error429"}
+        }
+      },
+      "head": {
+        "operationId": "headAbsLibraryDownload",
+        "summary": "下载同库多书 ZIP的响应头",
+        "tags": ["书库与书目"],
+        "security": [{"absAccessBearer": []}, {"absAccessQuery": []}],
+        "description": "按所选书目顺序分目录，仅含可下载的音轨。每本书占用一个下载名额。任一本无权下载或名额不足时整批拒绝。",
+        "responses": {
+          "200": {
+            "description": "按所选书目顺序分目录，仅含可下载的音轨。每本书占用一个下载名额。任一本无权下载或名额不足时整批拒绝。",
+            "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}}
+          },
+          "400": {"$ref": "#/components/responses/HeadError400"},
+          "401": {"$ref": "#/components/responses/HeadError401"},
+          "403": {"$ref": "#/components/responses/HeadError403"},
+          "404": {"$ref": "#/components/responses/HeadError404"},
+          "409": {"$ref": "#/components/responses/HeadError409"},
+          "410": {"$ref": "#/components/responses/HeadError410"},
+          "503": {"$ref": "#/components/responses/HeadError503"}
+        }
+      }
+    },
+    "/hls/{id}/{file}": {
+      "parameters": [
+        {
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "description": "当前账号及设备的播放会话 UUID。此值也用作音轨临时凭据，请勿分享或记录。",
+          "schema": {"$ref": "#/components/schemas/Id"}
+        },
+        {
+          "name": "file",
+          "in": "path",
+          "required": true,
+          "description": "播放列表或该列表返回的片段名。",
+          "schema": {"type": "string", "pattern": "^(output[.]m3u8|output-[0-9]+[.]ts)$"}
+        },
+        {
+          "name": "If-None-Match",
+          "in": "header",
+          "description": "ETag 匹配时返回 304。",
+          "schema": {"type": "string"},
+          "example": "\"example-etag\""
+        },
+        {
+          "name": "Range",
+          "in": "header",
+          "description": "GET 支持单段 bytes 范围，例如 bytes=0-1023。HEAD 忽略此头。",
+          "schema": {"type": "string"},
+          "example": "bytes=0-1023"
+        },
+        {"name": "If-Range", "in": "header", "description": "提供时仅在其值与 ETag 一致时处理 Range。", "schema": {"type": "string"}}
+      ],
+      "get": {
+        "operationId": "getAbsHls",
+        "tags": ["播放会话"],
+        "summary": "读取转码播放列表或片段",
+        "description": "id 为当前会话的临时播放凭据。output.m3u8 使用相对 TS 地址。有效期和访问范围与会话一致。",
+        "security": [{}, {"absAccessBearer": []}, {"absAccessQuery": []}],
+        "responses": {
+          "200": {
+            "description": "整书 HLS 播放列表或完整音频片段。",
+            "headers": {
+              "X-Request-ID": {"$ref": "#/components/headers/RequestId"},
+              "ETag": {"$ref": "#/components/headers/ETag"},
+              "Accept-Ranges": {"$ref": "#/components/headers/AcceptRanges"},
+              "Content-Length": {"$ref": "#/components/headers/ContentLength"}
+            },
+            "content": {
+              "video/mp2t": {"schema": {"type": "string", "format": "binary"}},
+              "application/vnd.apple.mpegurl": {"schema": {"type": "string"}}
+            }
+          },
+          "206": {
+            "description": "请求的单段字节。",
+            "headers": {
+              "X-Request-ID": {"$ref": "#/components/headers/RequestId"},
+              "ETag": {"$ref": "#/components/headers/ETag"},
+              "Accept-Ranges": {"$ref": "#/components/headers/AcceptRanges"},
+              "Content-Length": {"$ref": "#/components/headers/ContentLength"},
+              "Content-Range": {"$ref": "#/components/headers/ContentRange"}
+            },
+            "content": {"video/mp2t": {"schema": {"type": "string", "format": "binary"}}}
+          },
+          "304": {
+            "description": "ETag 匹配，无正文。",
+            "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}, "ETag": {"$ref": "#/components/headers/ETag"}}
+          },
+          "400": {"$ref": "#/components/responses/Error400"},
+          "401": {"$ref": "#/components/responses/Error401"},
+          "403": {"$ref": "#/components/responses/Error403"},
+          "404": {"$ref": "#/components/responses/Error404"},
+          "409": {"$ref": "#/components/responses/Error409"},
+          "410": {"$ref": "#/components/responses/Error410"},
+          "416": {"$ref": "#/components/responses/Error416"},
+          "503": {"$ref": "#/components/responses/Error503"},
+          "429": {"$ref": "#/components/responses/Error429"}
+        }
+      },
+      "head": {
+        "operationId": "headAbsHls",
+        "summary": "读取转码播放列表或片段的响应头",
+        "tags": ["播放会话"],
+        "security": [{}, {"absAccessBearer": []}, {"absAccessQuery": []}],
+        "description": "id 为当前会话的临时播放凭据。output.m3u8 使用相对 TS 地址。有效期和访问范围与会话一致。",
+        "responses": {
+          "200": {
+            "description": "请求成功，无正文。",
+            "headers": {
+              "X-Request-ID": {"$ref": "#/components/headers/RequestId"},
+              "ETag": {"$ref": "#/components/headers/ETag"},
+              "Accept-Ranges": {"$ref": "#/components/headers/AcceptRanges"},
+              "Content-Length": {"$ref": "#/components/headers/ContentLength"}
+            }
+          },
+          "304": {
+            "description": "ETag 匹配，无正文。",
+            "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}, "ETag": {"$ref": "#/components/headers/ETag"}}
+          },
+          "400": {"$ref": "#/components/responses/HeadError400"},
+          "401": {"$ref": "#/components/responses/HeadError401"},
+          "403": {"$ref": "#/components/responses/HeadError403"},
+          "404": {"$ref": "#/components/responses/HeadError404"},
+          "409": {"$ref": "#/components/responses/HeadError409"},
+          "410": {"$ref": "#/components/responses/HeadError410"},
+          "503": {"$ref": "#/components/responses/HeadError503"},
+          "429": {"$ref": "#/components/responses/Error429"}
         }
       }
     },
@@ -1669,8 +4130,7 @@
         "name": "x-refresh-token",
         "description": "Header 模式下的 user.refreshToken。优先于 Cookie。"
       },
-      "absRefreshCookie": {"type": "apiKey", "in": "cookie", "name": "refresh_token", "description": "Cookie 模式的刷新凭据。使用时要求精确同源 Origin。"},
-      "appMutualTLS": {"type": "mutualTLS", "description": "使用部署提供的独立 App HTTPS 入口及该入口信任的客户端证书。"}
+      "absRefreshCookie": {"type": "apiKey", "in": "cookie", "name": "refresh_token", "description": "Cookie 模式的刷新凭据。使用时要求精确同源 Origin。"}
     },
     "headers": {
       "RequestId": {"description": "请求 ID。", "schema": {"$ref": "#/components/schemas/Id"}},
@@ -1726,7 +4186,7 @@
         }
       },
       "Error403": {
-        "description": "同源、播放连接或权限要求未满足，或登录时读者服务已到期。",
+        "description": "检查同源、书库授权和会员期限。MEDIA_CHANNEL_RESTRICTED 表示站点媒体策略未开放兼容播放。登录还可能要求人机验证，或返回 TELEGRAM_BINDING_REQUIRED 提示先在网页绑定。",
         "headers": {
           "X-Request-ID": {"$ref": "#/components/headers/RequestId"},
           "X-Error-Code": {"$ref": "#/components/headers/ErrorCode"}
@@ -1737,7 +4197,7 @@
               "allOf": [
                 {"$ref": "#/components/schemas/Error"},
                 {
-                  "properties": {"code": {"type": "string", "enum": ["FORBIDDEN", "APP_PLAYBACK_REQUIRED", "MEMBERSHIP_EXPIRED"]}}
+                  "properties": {"code": {"type": "string", "enum": ["FORBIDDEN", "MEMBERSHIP_EXPIRED", "TELEGRAM_BINDING_REQUIRED", "MEDIA_CHANNEL_RESTRICTED", "GEETEST_REQUIRED", "GEETEST_FAILED"]}}
                 }
               ]
             }
@@ -1932,7 +4392,7 @@
         }
       },
       "HeadError403": {
-        "description": "同源、播放连接或权限要求未满足，或登录时读者服务已到期。",
+        "description": "检查同源、书库授权和会员期限。MEDIA_CHANNEL_RESTRICTED 表示站点媒体策略未开放兼容播放。登录还可能要求人机验证，或返回 TELEGRAM_BINDING_REQUIRED 提示先在网页绑定。",
         "headers": {
           "X-Request-ID": {"$ref": "#/components/headers/RequestId"},
           "X-Error-Code": {"$ref": "#/components/headers/ErrorCode"}
@@ -1956,7 +4416,7 @@
         "required": ["app", "serverVersion", "isInit", "language", "authMethods", "authFormData"],
         "properties": {
           "app": {"type": "string", "const": "audiobookshelf"},
-          "serverVersion": {"type": "string", "const": "2.38.0"},
+          "serverVersion": {"type": "string", "const": "2.39.0"},
           "isInit": {"type": "boolean", "const": true},
           "language": {"type": "string", "const": "en-us"},
           "authMethods": {"type": "array", "items": {"type": "string", "const": "local"}, "minItems": 1, "maxItems": 1},
@@ -2003,7 +4463,7 @@
           "username": {"type": "string"},
           "type": {"type": "string", "const": "user"},
           "email": {"type": "null"},
-          "token": {"type": "null"},
+          "token": {"type": ["string", "null"], "description": "仅登录和刷新时为 user.accessToken 的别名，其他请求中为 null。"},
           "isOldToken": {"type": "boolean", "const": false},
           "isActive": {"type": "boolean", "const": true},
           "isLocked": {"type": "boolean", "const": false},
@@ -2013,8 +4473,8 @@
           "librariesAccessible": {"type": "array", "items": {"$ref": "#/components/schemas/Id"}},
           "itemTagsSelected": {"type": "array", "items": {}, "maxItems": 0},
           "mediaProgress": {"type": "array", "items": {"$ref": "#/components/schemas/Progress"}},
-          "bookmarks": {"type": "array", "items": {}, "maxItems": 0},
-          "seriesHideFromContinueListening": {"type": "array", "items": {}, "maxItems": 0},
+          "bookmarks": {"type": "array", "items": {"$ref": "#/components/schemas/Bookmark"}},
+          "seriesHideFromContinueListening": {"type": "array", "items": {"$ref": "#/components/schemas/Id"}},
           "permissions": {
             "type": "object",
             "required": [
@@ -2029,7 +4489,7 @@
               "accessExplicitContent"
             ],
             "properties": {
-              "download": {"type": "boolean", "const": false},
+              "download": {"type": "boolean", "description": "站点允许该通道且至少有一个可读书库具备下载授权。请求文件时再检查目标书库。"},
               "update": {"type": "boolean", "const": false},
               "delete": {"type": "boolean", "const": false},
               "upload": {"type": "boolean", "const": false},
@@ -2065,7 +4525,7 @@
             "type": "object",
             "required": ["version", "language", "timeZone", "authActiveAuthMethods"],
             "properties": {
-              "version": {"type": "string", "const": "2.38.0"},
+              "version": {"type": "string", "const": "2.39.0"},
               "language": {"type": "string", "const": "en-us"},
               "timeZone": {"type": "string", "const": "UTC"},
               "authActiveAuthMethods": {"type": "array", "items": {"type": "string", "const": "local"}, "minItems": 1, "maxItems": 1}
@@ -2144,9 +4604,9 @@
           "narrators": {"type": "array", "items": {"type": "string"}},
           "tags": {"type": "array", "items": {"type": "string"}},
           "genres": {"type": "array", "items": {"type": "string"}},
-          "languages": {"type": "array", "items": {"type": "string"}},
-          "publishers": {"type": "array", "items": {"type": "string"}},
-          "publishedDecades": {"type": "array", "items": {"type": "string"}},
+          "languages": {"type": "array", "maxItems": 0, "items": {"type": "string"}},
+          "publishers": {"type": "array", "maxItems": 0, "items": {"type": "string"}},
+          "publishedDecades": {"type": "array", "maxItems": 0, "items": {"type": "string"}},
           "bookCount": {"type": "integer", "minimum": 0},
           "authorCount": {"type": "integer", "minimum": 0},
           "seriesCount": {"type": "integer", "minimum": 0},
@@ -2168,8 +4628,7 @@
           "series",
           "seriesName",
           "genres",
-          "explicit",
-          "abridged"
+          "explicit"
         ],
         "properties": {
           "title": {"type": "string"},
@@ -2181,27 +4640,29 @@
           "narrators": {"type": "array", "items": {"type": "string"}},
           "narratorName": {"type": "string"},
           "series": {
-            "type": "array",
-            "items": {
-              "type": "object",
-              "required": ["id", "name", "sequence"],
-              "properties": {
-                "id": {"$ref": "#/components/schemas/Id"},
-                "name": {"type": "string"},
-                "sequence": {"type": ["string", "null"]}
+            "oneOf": [
+              {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "required": ["id", "name", "sequence"],
+                  "properties": {
+                    "id": {"$ref": "#/components/schemas/Id"},
+                    "name": {"type": "string"},
+                    "sequence": {"type": ["string", "null"]}
+                  }
+                }
+              },
+              {
+                "type": "object",
+                "required": ["id", "name", "sequence"],
+                "properties": {"id": {"$ref": "#/components/schemas/Id"}, "name": {"type": "string"}, "sequence": {"type": ["string", "null"]}}
               }
-            }
+            ]
           },
           "seriesName": {"type": "string"},
           "subtitle": {"type": "string", "maxLength": 512},
-          "publishedYear": {"type": "string", "maxLength": 32},
-          "publishedDate": {"type": "string", "maxLength": 64},
-          "publisher": {"type": "string", "maxLength": 256},
-          "language": {"type": "string", "maxLength": 64},
-          "asin": {"type": "string", "maxLength": 64},
-          "isbn": {"type": "string", "maxLength": 64},
           "explicit": {"type": "boolean"},
-          "abridged": {"type": "boolean"},
           "genres": {"type": "array", "maxItems": 64, "items": {"type": "string", "maxLength": 128}}
         }
       },
@@ -2275,7 +4736,19 @@
           "isInvalid": {"type": "boolean"},
           "numFiles": {"type": "integer", "minimum": 0},
           "size": {"type": "integer", "minimum": 0},
-          "media": {"$ref": "#/components/schemas/BookMedia"}
+          "media": {"$ref": "#/components/schemas/BookMedia"},
+          "collapsedSeries": {
+            "type": "object",
+            "required": ["id", "name", "nameIgnorePrefix", "sequence", "numBooks", "libraryItemIds"],
+            "properties": {
+              "id": {"$ref": "#/components/schemas/Id"},
+              "name": {"type": "string"},
+              "nameIgnorePrefix": {"type": "string"},
+              "sequence": {"type": ["string", "null"]},
+              "numBooks": {"type": "integer", "minimum": 0},
+              "libraryItemIds": {"type": "array", "items": {"$ref": "#/components/schemas/Id"}}
+            }
+          }
         }
       },
       "Chapter": {
@@ -2294,6 +4767,7 @@
         "properties": {
           "index": {"type": "integer", "minimum": 1},
           "ino": {"$ref": "#/components/schemas/Id"},
+          "mimeType": {"type": ["string", "null"]},
           "title": {"type": "string"},
           "contentUrl": {"type": "string", "const": ""},
           "startOffset": {"$ref": "#/components/schemas/Seconds"},
@@ -2302,8 +4776,8 @@
             "type": "object",
             "required": ["filename", "ext", "path", "relPath", "size"],
             "properties": {
-              "filename": {"type": "string", "const": ""},
-              "ext": {"type": "string", "const": ""},
+              "filename": {"type": "string", "description": "用于显示及本地保存的可读音轨文件名。按标题生成，缺失时使用集序号。获取文件请用 ino。"},
+              "ext": {"type": "string"},
               "path": {"type": "string", "const": ""},
               "relPath": {"type": "string", "const": ""},
               "size": {"type": "integer", "minimum": 0}
@@ -2332,7 +4806,7 @@
                   }
                 }
               },
-              "libraryFiles": {"type": "array", "items": {}, "maxItems": 0},
+              "libraryFiles": {"type": "array", "items": {"$ref": "#/components/schemas/LibraryFile"}},
               "rssFeed": {"type": "null"},
               "userMediaProgress": {"anyOf": [{"$ref": "#/components/schemas/Progress"}, {"type": "null"}]}
             }
@@ -2363,10 +4837,146 @@
             "properties": {
               "results": {"type": "array", "items": {"$ref": "#/components/schemas/BookCard"}},
               "mediaType": {"type": "string", "const": "book"},
-              "collapseseries": {"type": "boolean", "const": false}
+              "collapseseries": {"type": "boolean"}
             }
           }
         ]
+      },
+      "AuthorDetail": {
+        "type": "object",
+        "required": ["id", "name", "libraryId", "imagePath", "description", "asin", "numBooks", "addedAt", "updatedAt"],
+        "properties": {
+          "id": {"$ref": "#/components/schemas/Id"},
+          "name": {"type": "string"},
+          "libraryId": {"$ref": "#/components/schemas/Id"},
+          "imagePath": {"type": ["string", "null"]},
+          "description": {"type": ["string", "null"]},
+          "asin": {"type": ["string", "null"]},
+          "numBooks": {"type": "integer", "minimum": 0},
+          "addedAt": {"$ref": "#/components/schemas/EpochMillis"},
+          "updatedAt": {"$ref": "#/components/schemas/EpochMillis"},
+          "libraryItems": {"type": "array", "items": {"$ref": "#/components/schemas/BookCard"}},
+          "series": {"type": "array", "items": {"$ref": "#/components/schemas/AuthorSeries"}}
+        }
+      },
+      "AuthorSeries": {
+        "type": "object",
+        "required": ["id", "name", "items"],
+        "properties": {
+          "id": {"$ref": "#/components/schemas/Id"},
+          "name": {"type": "string"},
+          "items": {"type": "array", "items": {"$ref": "#/components/schemas/AuthorSeriesItem"}}
+        }
+      },
+      "AuthorSeriesItem": {
+        "type": "object",
+        "required": ["id", "libraryId", "media"],
+        "properties": {
+          "id": {"$ref": "#/components/schemas/Id"},
+          "libraryId": {"$ref": "#/components/schemas/Id"},
+          "media": {
+            "type": "object",
+            "required": ["metadata"],
+            "properties": {
+              "metadata": {
+                "type": "object",
+                "required": ["title", "series"],
+                "properties": {
+                  "title": {"type": "string"},
+                  "series": {
+                    "type": "object",
+                    "required": ["id", "name", "sequence"],
+                    "properties": {
+                      "id": {"$ref": "#/components/schemas/Id"},
+                      "name": {"type": "string"},
+                      "sequence": {"type": ["string", "null"]},
+                      "nameIgnorePrefix": {"type": "string"}
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "BookmarkInput": {
+        "type": "object",
+        "required": ["time", "title"],
+        "properties": {
+          "time": {"oneOf": [{"$ref": "#/components/schemas/Seconds"}, {"type": "string", "pattern": "^[0-9]+(?:[.][0-9]+)?$"}]},
+          "title": {"type": "string", "minLength": 1, "maxLength": 2048}
+        }
+      },
+      "Bookmark": {
+        "type": "object",
+        "required": ["libraryItemId", "time", "title", "createdAt"],
+        "properties": {
+          "libraryItemId": {"$ref": "#/components/schemas/Id"},
+          "time": {"$ref": "#/components/schemas/Seconds"},
+          "title": {"type": "string"},
+          "createdAt": {"$ref": "#/components/schemas/EpochMillis"}
+        }
+      },
+      "PlaylistMemberInput": {
+        "type": "object",
+        "required": ["libraryItemId"],
+        "properties": {"libraryItemId": {"$ref": "#/components/schemas/Id"}, "episodeId": {"type": "null"}}
+      },
+      "CreatePlaylist": {
+        "type": "object",
+        "required": ["libraryId", "name"],
+        "properties": {
+          "libraryId": {"$ref": "#/components/schemas/Id"},
+          "name": {"type": "string", "minLength": 1, "maxLength": 100},
+          "description": {"type": ["string", "null"], "maxLength": 2048},
+          "items": {"type": "array", "items": {"$ref": "#/components/schemas/PlaylistMemberInput"}}
+        }
+      },
+      "EditPlaylist": {
+        "type": "object",
+        "properties": {
+          "name": {"type": "string", "minLength": 1, "maxLength": 100},
+          "description": {"type": ["string", "null"], "maxLength": 2048},
+          "items": {"type": "array", "items": {"$ref": "#/components/schemas/PlaylistMemberInput"}}
+        }
+      },
+      "PlaylistBatch": {
+        "type": "object",
+        "required": ["items"],
+        "properties": {"items": {"type": "array", "items": {"$ref": "#/components/schemas/PlaylistMemberInput"}, "minItems": 1}}
+      },
+      "Playlist": {
+        "type": "object",
+        "required": ["id", "libraryId", "userId", "name", "description", "createdAt", "lastUpdate", "items"],
+        "properties": {
+          "id": {"$ref": "#/components/schemas/Id"},
+          "libraryId": {"$ref": "#/components/schemas/Id"},
+          "userId": {"$ref": "#/components/schemas/Id"},
+          "name": {"type": "string"},
+          "description": {"type": ["string", "null"]},
+          "createdAt": {"$ref": "#/components/schemas/EpochMillis"},
+          "lastUpdate": {"$ref": "#/components/schemas/EpochMillis"},
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["libraryItemId", "libraryItem"],
+              "properties": {"libraryItemId": {"$ref": "#/components/schemas/Id"}, "libraryItem": {"$ref": "#/components/schemas/BookDetail"}}
+            }
+          }
+        }
+      },
+      "LibraryFile": {
+        "type": "object",
+        "required": ["ino", "fileType", "isSupplementary", "metadata", "addedAt", "updatedAt"],
+        "properties": {
+          "ino": {"$ref": "#/components/schemas/Id"},
+          "fileType": {"const": "audio"},
+          "isSupplementary": {"const": false},
+          "metadata": {"$ref": "#/components/schemas/BookTrack/properties/metadata"},
+          "addedAt": {"$ref": "#/components/schemas/EpochMillis"},
+          "updatedAt": {"$ref": "#/components/schemas/EpochMillis"}
+        }
       },
       "CatalogEntity": {
         "type": "object",
@@ -2383,6 +4993,7 @@
           "totalDuration"
         ],
         "properties": {
+          "imagePath": {"type": ["string", "null"]},
           "id": {"$ref": "#/components/schemas/Id"},
           "name": {"type": "string"},
           "libraryId": {"$ref": "#/components/schemas/Id"},
@@ -2525,11 +5136,31 @@
         "type": "object",
         "required": ["id", "label", "labelStringKey", "type", "entities", "total"],
         "properties": {
-          "id": {"type": "string", "enum": ["continue-listening", "recently-added", "listen-again"]},
+          "id": {
+            "type": "string",
+            "enum": [
+              "continue-listening",
+              "continue-series",
+              "recently-added",
+              "recent-series",
+              "discover",
+              "listen-again",
+              "newest-authors"
+            ]
+          },
           "label": {"type": "string"},
           "labelStringKey": {"type": "string"},
-          "type": {"type": "string", "const": "book"},
-          "entities": {"type": "array", "items": {"$ref": "#/components/schemas/BookCard"}},
+          "type": {"type": "string", "enum": ["book", "series", "authors"]},
+          "entities": {
+            "type": "array",
+            "items": {
+              "anyOf": [
+                {"$ref": "#/components/schemas/BookCard"},
+                {"$ref": "#/components/schemas/CatalogSeries"},
+                {"$ref": "#/components/schemas/CatalogEntity"}
+              ]
+            }
+          },
           "total": {"type": "integer", "minimum": 0}
         }
       },
@@ -2564,7 +5195,7 @@
           "progress": {"type": "number", "minimum": 0, "maximum": 1},
           "currentTime": {"$ref": "#/components/schemas/Seconds"},
           "isFinished": {"type": "boolean"},
-          "hideFromContinueListening": {"type": "boolean", "const": false},
+          "hideFromContinueListening": {"type": "boolean"},
           "ebookLocation": {"type": "null"},
           "ebookProgress": {"type": "null"},
           "lastUpdate": {"$ref": "#/components/schemas/EpochMillis"},
@@ -2578,7 +5209,7 @@
         "properties": {
           "forceDirectPlay": {"type": ["boolean", "string"], "enum": [true, false, "1", "true", "", "0", "false"], "default": false},
           "forceTranscode": {"type": ["boolean", "string"], "enum": [true, false, "1", "true", "", "0", "false"], "default": false},
-          "supportedMimeTypes": {"type": ["array", "null"], "items": {"type": "string"}},
+          "supportedMimeTypes": {"type": ["array", "null"], "items": {"type": "string"}, "description": "按 MIME 类型匹配，支持 audio/mp3、audio/x-m4a、audio/x-m4b、audio/x-flac 和 audio/x-wav 等常用别名。"},
           "mediaPlayer": {"type": ["string", "null"]}
         }
       },
@@ -2591,7 +5222,7 @@
           "duration": {"$ref": "#/components/schemas/Seconds"},
           "title": {"type": "string"},
           "mimeType": {"type": ["string", "null"]},
-          "contentUrl": {"type": "string", "description": "以 /api/session/ 开头的音轨路径。拼接在 App 入口的服务器地址（含 /abs）之后。"},
+          "contentUrl": {"type": "string", "description": "以 /api/session/ 或 /hls/ 开头。拼接在包含 /abs 的服务器地址后。"},
           "metadata": {"type": "null"},
           "isLocal": {"type": "boolean", "const": false}
         }
@@ -2637,12 +5268,9 @@
           "chapters": {"type": "array", "items": {"$ref": "#/components/schemas/Chapter"}},
           "displayTitle": {"type": "string"},
           "displayAuthor": {"type": "string"},
-          "coverPath": {
-            "type": ["string", "null"],
-            "description": "以 /api/items/ 开头的封面路径。将其拼接在配置的 Audiobookshelf 服务器地址（含 /abs）之后。"
-          },
+          "coverPath": {"type": ["string", "null"], "description": "以 /api/items/ 开头的封面路径。将其拼接在配置的 Audiobookshelf 服务器地址（含 /abs）之后。"},
           "duration": {"$ref": "#/components/schemas/Seconds"},
-          "playMethod": {"type": "integer", "const": 0},
+          "playMethod": {"type": "integer", "enum": [0, 2], "description": "0 原轨直放，2 HLS 转码。"},
           "mediaPlayer": {"type": ["string", "null"]},
           "deviceInfo": {
             "type": "object",
@@ -2689,13 +5317,266 @@
         "properties": {
           "currentTime": {"type": ["number", "null"], "description": "相对整本书起点的秒数。使用此字段时要求非负，超出总时长至多 1 秒可定位到末尾。"},
           "progress": {"type": ["number", "null"], "description": "未设置有效 currentTime 且 isFinished 不是 true 时使用，取值 0–1。"},
-          "isFinished": {"type": ["boolean", "null"]}
+          "isFinished": {"type": ["boolean", "null"]},
+          "hideFromContinueListening": {"type": ["boolean", "null"]}
         },
         "anyOf": [
           {"required": ["currentTime"], "properties": {"currentTime": {"type": "number"}}},
           {"required": ["progress"], "properties": {"progress": {"type": "number"}}},
-          {"required": ["isFinished"], "properties": {"isFinished": {"type": "boolean"}}}
+          {"required": ["isFinished"], "properties": {"isFinished": {"type": "boolean"}}},
+          {"required": ["hideFromContinueListening"], "properties": {"hideFromContinueListening": {"type": "boolean"}}}
         ]
+      },
+      "LibraryStats": {
+        "type": "object",
+        "required": [
+          "totalItems",
+          "totalSize",
+          "totalDuration",
+          "numAudioTracks",
+          "totalAuthors",
+          "totalGenres",
+          "authorsWithCount",
+          "genresWithCount",
+          "longestItems",
+          "largestItems"
+        ],
+        "properties": {
+          "totalItems": {"type": "integer", "minimum": 0},
+          "totalSize": {"type": "integer", "minimum": 0},
+          "totalDuration": {"$ref": "#/components/schemas/Seconds"},
+          "numAudioTracks": {"type": "integer", "minimum": 0},
+          "totalAuthors": {"type": "integer", "minimum": 0},
+          "totalGenres": {"type": "integer", "minimum": 0},
+          "authorsWithCount": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["id", "name", "count"],
+              "properties": {"id": {"$ref": "#/components/schemas/Id"}, "name": {"type": "string"}, "count": {"type": "integer", "minimum": 0}}
+            }
+          },
+          "genresWithCount": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["genre", "count"],
+              "properties": {"genre": {"type": "string"}, "count": {"type": "integer", "minimum": 0}}
+            }
+          },
+          "longestItems": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["id", "title", "duration"],
+              "properties": {
+                "id": {"$ref": "#/components/schemas/Id"},
+                "title": {"type": "string"},
+                "duration": {"$ref": "#/components/schemas/Seconds"}
+              }
+            }
+          },
+          "largestItems": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["id", "title", "size"],
+              "properties": {"id": {"$ref": "#/components/schemas/Id"}, "title": {"type": "string"}, "size": {"type": "integer", "minimum": 0}}
+            }
+          }
+        }
+      },
+      "Collection": {
+        "type": "object",
+        "required": ["id", "name", "description", "libraryId", "books", "createdAt", "lastUpdate"],
+        "properties": {
+          "id": {"$ref": "#/components/schemas/Id"},
+          "name": {"type": "string"},
+          "description": {"type": ["string", "null"]},
+          "libraryId": {"$ref": "#/components/schemas/Id"},
+          "books": {"type": "array", "items": {"$ref": "#/components/schemas/BookDetail"}},
+          "createdAt": {"$ref": "#/components/schemas/EpochMillis"},
+          "lastUpdate": {"$ref": "#/components/schemas/EpochMillis"}
+        }
+      },
+      "LoginSession": {
+        "type": "object",
+        "required": ["id", "createdAt", "updatedAt", "current", "userAgent", "ipAddress", "deviceInfo"],
+        "properties": {
+          "id": {"$ref": "#/components/schemas/Id"},
+          "createdAt": {"$ref": "#/components/schemas/EpochMillis"},
+          "updatedAt": {"$ref": "#/components/schemas/EpochMillis"},
+          "current": {"type": "boolean"},
+          "userAgent": {"type": "string"},
+          "ipAddress": {"type": "null"},
+          "deviceInfo": {"type": "object", "required": ["device"], "properties": {"device": {"type": "string"}}}
+        }
+      },
+      "LocalSession": {
+        "type": "object",
+        "required": ["id", "libraryItemId", "currentTime", "updatedAt"],
+        "properties": {
+          "id": {"type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_.-]+$"},
+          "libraryItemId": {"$ref": "#/components/schemas/Id"},
+          "episodeId": {"type": "null"},
+          "mediaType": {"type": "string", "const": "book"},
+          "currentTime": {"$ref": "#/components/schemas/Seconds"},
+          "timeListening": {"$ref": "#/components/schemas/Seconds", "description": "该离线会话累计听时秒数。"},
+          "startTime": {"$ref": "#/components/schemas/Seconds"},
+          "startedAt": {"$ref": "#/components/schemas/EpochMillis"},
+          "updatedAt": {"$ref": "#/components/schemas/EpochMillis"}
+        }
+      },
+      "HistoryEntry": {
+        "type": "object",
+        "required": [
+          "id",
+          "userId",
+          "libraryId",
+          "libraryItemId",
+          "bookId",
+          "episodeId",
+          "mediaType",
+          "mediaMetadata",
+          "displayTitle",
+          "displayAuthor",
+          "coverPath",
+          "duration",
+          "playMethod",
+          "timeListening",
+          "startTime",
+          "currentTime",
+          "startedAt",
+          "updatedAt",
+          "date",
+          "dayOfWeek"
+        ],
+        "properties": {
+          "id": {"type": "string"},
+          "userId": {"$ref": "#/components/schemas/Id"},
+          "libraryId": {"$ref": "#/components/schemas/Id"},
+          "libraryItemId": {"$ref": "#/components/schemas/Id"},
+          "bookId": {"$ref": "#/components/schemas/Id"},
+          "episodeId": {"type": "null"},
+          "mediaType": {"type": "string", "const": "book"},
+          "mediaMetadata": {"$ref": "#/components/schemas/BookMetadata"},
+          "displayTitle": {"type": "string"},
+          "displayAuthor": {"type": "string"},
+          "coverPath": {"type": ["string", "null"]},
+          "duration": {"$ref": "#/components/schemas/Seconds"},
+          "playMethod": {"type": "integer", "enum": [0, 1, 2, 3]},
+          "timeListening": {"$ref": "#/components/schemas/Seconds"},
+          "startTime": {"$ref": "#/components/schemas/Seconds"},
+          "currentTime": {"$ref": "#/components/schemas/Seconds"},
+          "startedAt": {"$ref": "#/components/schemas/EpochMillis"},
+          "updatedAt": {"$ref": "#/components/schemas/EpochMillis"},
+          "date": {"type": "string"},
+          "dayOfWeek": {"type": "string"}
+        }
+      },
+      "ListeningStats": {
+        "type": "object",
+        "required": ["totalTime", "today", "recentSessions", "items", "days", "dayOfWeek"],
+        "properties": {
+          "totalTime": {"$ref": "#/components/schemas/Seconds"},
+          "today": {"$ref": "#/components/schemas/Seconds"},
+          "recentSessions": {"type": "array", "items": {"$ref": "#/components/schemas/HistoryEntry"}},
+          "items": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "object",
+              "required": ["id", "timeListening", "mediaMetadata", "lastUpdate", "updatedAt"],
+              "properties": {
+                "id": {"$ref": "#/components/schemas/Id"},
+                "timeListening": {"$ref": "#/components/schemas/Seconds"},
+                "mediaMetadata": {"$ref": "#/components/schemas/BookMetadata"},
+                "lastUpdate": {"$ref": "#/components/schemas/EpochMillis"},
+                "updatedAt": {"$ref": "#/components/schemas/EpochMillis"}
+              }
+            }
+          },
+          "days": {"type": "object", "additionalProperties": {"$ref": "#/components/schemas/Seconds"}},
+          "dayOfWeek": {"type": "object", "additionalProperties": {"$ref": "#/components/schemas/Seconds"}}
+        }
+      },
+      "YearStats": {
+        "type": "object",
+        "required": [
+          "totalListeningSessions",
+          "totalListeningTime",
+          "totalBookListeningTime",
+          "totalPodcastListeningTime",
+          "topAuthors",
+          "topGenres",
+          "mostListenedNarrator",
+          "mostListenedMonth",
+          "numBooksFinished",
+          "numBooksListened",
+          "longestAudiobookFinished",
+          "booksWithCovers",
+          "finishedBooksWithCovers"
+        ],
+        "properties": {
+          "totalListeningSessions": {"type": "integer", "minimum": 0},
+          "totalListeningTime": {"type": "integer", "minimum": 0},
+          "totalBookListeningTime": {"type": "integer", "minimum": 0},
+          "totalPodcastListeningTime": {"type": "integer", "minimum": 0},
+          "topAuthors": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["name", "time"],
+              "properties": {"name": {"type": "string"}, "time": {"type": "integer", "minimum": 0}}
+            }
+          },
+          "topGenres": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["genre", "time"],
+              "properties": {"genre": {"type": "string"}, "time": {"type": "integer", "minimum": 0}}
+            }
+          },
+          "mostListenedNarrator": {
+            "anyOf": [
+              {
+                "type": "object",
+                "required": ["name", "time"],
+                "properties": {"name": {"type": "string"}, "time": {"type": "integer", "minimum": 0}}
+              },
+              {"type": "null"}
+            ]
+          },
+          "mostListenedMonth": {
+            "anyOf": [
+              {
+                "type": "object",
+                "required": ["month", "time"],
+                "properties": {"month": {"type": "integer", "minimum": 0, "maximum": 11}, "time": {"type": "integer", "minimum": 0}}
+              },
+              {"type": "null"}
+            ]
+          },
+          "numBooksFinished": {"type": "integer", "minimum": 0},
+          "numBooksListened": {"type": "integer", "minimum": 0},
+          "longestAudiobookFinished": {
+            "anyOf": [
+              {
+                "type": "object",
+                "required": ["id", "title", "duration", "finishedAt"],
+                "properties": {
+                  "id": {"$ref": "#/components/schemas/Id"},
+                  "title": {"type": "string"},
+                  "duration": {"type": "integer", "minimum": 0},
+                  "finishedAt": {"$ref": "#/components/schemas/EpochMillis"}
+                }
+              },
+              {"type": "null"}
+            ]
+          },
+          "booksWithCovers": {"type": "array", "items": {"$ref": "#/components/schemas/Id"}},
+          "finishedBooksWithCovers": {"type": "array", "items": {"$ref": "#/components/schemas/Id"}}
+        }
       },
       "Error": {
         "type": "object",

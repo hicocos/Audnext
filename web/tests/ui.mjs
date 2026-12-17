@@ -1,3 +1,4 @@
+import { testPagination } from "./pagination.mjs";
 import { testBookDetail } from "./detail.mjs";
 import { testMembership } from "./membership.mjs";
 import { testRecords } from "./records.mjs";
@@ -11,6 +12,10 @@ import { createRequire } from "node:module";
 import { setTimeout as delay } from "node:timers/promises";
 import { testOptics } from "./optics.mjs";
 import { avatarTest } from "./avatar.mjs";
+import { testPluginPackages } from "./pluginPackages.mjs";
+import { testTelegram, testTelegramAuth } from "./telegram.mjs";
+import { testAvatarSearch } from "./avatarSearch.mjs";
+import { testEntityAvatars } from "./entityAvatars.mjs";
 import { interactionTests } from "./interactions.mjs";
 import { administration } from "./administration.mjs";
 import { launchBrowser, serveBuild, waitForLayout } from "./browser.mjs";
@@ -24,7 +29,7 @@ const site = {
   name: "测试书库",
   registration_email_required: false,
   version: 1,
-  announcement: "本周有新书入藏。",
+  announcement: "本周有新书入库。",
   help: "",
   contact: "",
   registration: "invite",
@@ -47,7 +52,7 @@ const book = {
   aliases: [],
   tags: ["行记"],
   series: [],
-  description: "内容简介。".repeat(72),
+  description: "<p>沿着<strong>江岸</strong>前行。</p><p>山间 &amp; 溪流</p>",
   favorite: false,
   permissions: { play: true, download: true, edit: false, publish: false },
   duration_ms: 1,
@@ -62,11 +67,12 @@ const chapters = Array.from({ length: 1000 }, (_, i) => ({
 const audioBook = {
   ...book,
   title: "山间小路",
+  description: "山间小路\n第一站 < 第二站\n" + "内容简介。".repeat(72),
   bibliography: {
     subtitle: "在群山与溪流之间",
     publishedYear: "2025",
     publisher: "山间出版社",
-    language: "zh",
+    language: "und",
     genres: ["旅途见闻", "行记"],
     isbn: "9780123456789",
   },
@@ -110,6 +116,8 @@ const state = {
   signedIn: false,
   admin: false,
   access: true,
+  hasLibraries: true,
+  libraryPending: null,
   empty: false,
   audio: false,
   failProfile: false,
@@ -128,6 +136,14 @@ const card = {
   completed: false,
   progress_ms: null,
   series_volume: null,
+};
+const longList = {
+  collection_id: id(999),
+  name: "长篇选集",
+  revision: 1,
+  items: Array.from({ length: 103 }, (_, i) => ({
+    item_id: id(1000 + i), title: "书目 " + (i + 1), preview: { playable: false, has_audio: false },
+  })),
 };
 let finishLogin;
 const loginPending = new Promise((resolve) => {
@@ -183,6 +199,7 @@ async function api(route, url) {
     case "/me/presence":
       return route.fulfill({ status: 204 });
     case "/libraries":
+      if (state.libraryPending) await state.libraryPending;
       if (state.failLibraries) {
         state.failLibraries = false;
         return failure();
@@ -197,6 +214,12 @@ async function api(route, url) {
     case "/me/continue":
       return json(empty);
     case "/me/collections":
+      if (url.searchParams.get("summary") === "true") {
+        return json({ items: [{ ...longList, item_count: longList.items.length, items: [] }] });
+      }
+      if (url.searchParams.get("collection_id") === longList.collection_id) {
+        return json({ items: [longList] });
+      }
       // The service supplies a virtual queue even before the first write.
       return json({
         items: [
@@ -225,9 +248,16 @@ async function api(route, url) {
       }
       if (q === "新搜索") return json({ ...empty, items: [{ ...item, title: "最新结果" }] });
       if (q === "未找到") return json(empty);
+      const numbered = url.searchParams.get("include_total") === "true";
       if (url.searchParams.has("cursor"))
-        return json({ ...empty, items: [{ ...item, title: "第二页书目" }] });
-      return json({ items: state.empty ? [] : [summary], next_cursor: state.empty ? null : "opaque+/=" });
+        return json({
+          ...empty, items: [{ ...item, title: "第二页书目" }],
+          ...(numbered && { current_page: 2, total_pages: 2 }),
+        });
+      return json({
+        items: state.empty ? [] : [summary], next_cursor: state.empty ? null : "opaque+/=",
+        ...(numbered && !state.empty && { current_page: 1, total_pages: 2 }),
+      });
     }
     case "/items/" + item.item_id:
       return json(item);
@@ -292,6 +322,7 @@ async function api(route, url) {
         request_body_limit_bytes: 262144,
       });
     default:
+      if (state.admin && path === "/admin/libraries" && !state.hasLibraries) return json(empty);
       if (state.admin && (await operations.respond(route, url, path))) return;
       errors.push("未覆盖的接口 " + path);
       return failure();
@@ -390,6 +421,7 @@ try {
   );
   assert.equal(await page.locator("html").getAttribute("lang"), "zh-CN");
   await check("中文光环登录");
+  await testTelegramAuth({page,button,check,origin,site});
   await button("登录").click();
   await text("请填写账号");
   assert.equal(await page.evaluate(() => document.activeElement?.id), "auth-name");
@@ -474,6 +506,7 @@ try {
   assert.equal(await page.locator(".shelf-rail").count(), 0);
   const home = page.locator(".reader-home");
   assert.equal(await home.locator(".spotlight h2").textContent(), book.title);
+  assert.equal(await home.locator(".home-grid").count(), 0, "只有一本书时不应重复展示顶部书目");
   assert.equal(await home.getByText("随便听听", { exact: true }).count(), 1);
   assert.equal(await home.getByRole("navigation", { name: "快捷浏览" }).count(), 0);
   assert.equal(await home.getByRole("link", { name: /^(找作者|演播者|收听历史)$/ }).count(), 0);
@@ -482,14 +515,15 @@ try {
   await page.keyboard.press("Enter");
   await page.waitForFunction(() => document.activeElement?.tagName === "MAIN");
   await check("登录恢复和单本馆藏");
+  assert.equal(await home.locator(".spot-description").textContent(), "沿着江岸前行。 山间 & 溪流");
   await interactions.menuAndBell({ page, check, button, text });
   await testOptics(page);
   // The hero and the detail page request the same book. Wait for the hero
-  // to settle before navigating so "暂无录音" belongs to the detail page.
+  // to settle before navigating so "暂无音频" belongs to the detail page.
   await page.locator(".spotlight .spot-authors > span").first().waitFor();
   await go("reader/book/" + book.item_id);
   await page.locator(".spotlight").waitFor({ state: "detached" });
-  await text("暂无录音");
+  await text("暂无音频");
   assert.equal(await button("下载音轨").count(), 0);
   assert.equal(await button("开始收听").count(), 0);
   assert.equal(await page.getByRole("tablist", { name: "书目内容" }).count(), 0);
@@ -503,9 +537,16 @@ try {
   await page.keyboard.press("Escape");
   await more.waitFor({ state: "detached" });
   await check("无音轨的书目");
+  assert.equal(await page.locator(".synopsis strong").innerText(), "江岸");
+  assert.equal(await button("展开全文").count(), 0);
   await go("reader/catalog");
+  const results = page.getByRole("navigation", { name: "结果翻页" });
+  await results.getByText("第 1 页，共 2 页", { exact: true }).waitFor({ state: "attached" });
+  assert(await results.getByRole("button", { name: "上一页" }).isDisabled());
   await button("下一页").click();
   await text("第二页书目");
+  assert.equal(await results.locator(".page-count > [aria-hidden]").textContent(), "第 2 / 2 页");
+  assert(await results.getByRole("button", { name: "下一页" }).isDisabled());
   assert(requests.some((r) => r.includes("cursor=opaque%2B%2F%3D")));
   await button("上一页").click();
   await page.locator(".book-card").waitFor();
@@ -527,7 +568,7 @@ try {
   await filter.click();
   const panel = page.getByRole("dialog", { name: "筛选书目" });
   await panel.getByLabel("收听状态", { exact: true }).selectOption("not_started");
-  await panel.getByLabel("录音", { exact: true }).selectOption("false");
+  await panel.getByLabel("音频", { exact: true }).selectOption({ label: "暂无音频" });
   await button("全部作者").click();
   await panel.getByLabel("搜索作者名称").fill("远方");
   await panel.getByText("远方作家", { exact: true }).click();
@@ -548,6 +589,7 @@ try {
   await page.getByLabel("搜索作者名称").fill("远方");
   await text("远方作家");
   await check("作者名称检索", [320, 1440]);
+  await testPagination({ page, go, id, check });
   await go("reader/search");
   const input = page.locator("[data-library-search]");
   const started = page.waitForRequest((r) => new URL(r.url()).searchParams.get("q") === "旧搜索");
@@ -567,9 +609,50 @@ try {
   // Change the server-side account state only on a fresh document. A hash
   // navigation followed by an immediate reload cancels the previous page's fetches.
   state.access = false;
+  state.admin = true;
+  state.hasLibraries = false;
   await page.goto(origin + "/#/reader");
+  await text("目前暂无书库");
+  assert.equal(await page.getByRole("link", { name: "前往新建书库" }).getAttribute("href"), "#/admin/jobs");
+  assert.doesNotMatch(await home.innerText(), /权限|联系管理员/);
+  await check("新部署尚未建库", [320, 390, 1366]);
+  await button("重新检查书库").click();
+  await text("仍未创建书库");
+  state.hasLibraries = true;
+  await button("重新检查书库").click();
+  await text("当前账号还没有书库浏览权限。");
+  assert.equal(await page.getByRole("link", { name: "前往账号与权限" }).getAttribute("href"), "#/admin/users");
+
+  state.admin = false;
+  const readerStart = requests.length;
+  await reload();
   await text("暂无可访问的书库");
+  await text("如果书库已创建，请联系管理员开通访问权限。");
   await check("无书库权限", [320, 1366]);
+  const pending = Promise.withResolvers();
+  state.libraryPending = pending.promise;
+  const refresh = home.locator(".refresh-action");
+  const countReads = () => requests.filter((path) => path.startsWith("/libraries?")).length;
+  const reads = countReads();
+  try {
+    await button("重新检查权限").click();
+    await refresh.locator(".animate-spin").waitFor();
+    assert.equal(await refresh.getAttribute("aria-busy"), "true");
+    assert.equal(await refresh.getAttribute("aria-disabled"), "true");
+    assert.equal(await refresh.locator(".button-text").textContent(), "检查中");
+    await refresh.evaluate((el) => el.click());
+  } finally {
+    state.libraryPending = null;
+    pending.resolve();
+  }
+  await text("仍无可访问的书库");
+  assert.equal(countReads(), reads + 1);
+  assert(!requests.slice(readerStart).some((path) => path.startsWith("/admin/")));
+  state.failLibraries = true;
+  await button("重新检查权限").click();
+  await text("暂时无法读取书库");
+  await button("重试").click();
+  await button("重新检查权限").waitFor();
   state.access = true;
   state.empty = true;
   await button("重新检查权限").click();
@@ -602,8 +685,14 @@ try {
   await button("列表视图").click();
   await check("大字号长名称列表", [320, 390, 768, 1440]);
   await go("reader/book/" + book.item_id);
-  await text("暂无录音");
-  await check("长书名与长作者名");
+  await text("暂无音频");
+  const creditToggle = page.locator(".detail-credits .detail-expand");
+  assert.equal(await creditToggle.getAttribute("aria-expanded"), "true");
+  assert.equal(await creditToggle.innerText(), "收起");
+  await check("长书名与长作者名默认展开");
+  await creditToggle.click();
+  assert.equal(await creditToggle.getAttribute("aria-expanded"), "false");
+  await check("收起书目信息", [320, 768]);
   await button("展开全部信息").click();
   await check("展开完整信息", [320, 768]);
   state.audio = true;
@@ -611,11 +700,11 @@ try {
   await reload();
   await text("本站暂未开放网页播放");
   await text("在群山与溪流之间");
+  assert.match(await page.locator(".synopsis").innerText(), /^山间小路\n第一站 < 第二站\n/);
   await text("沿途风景 · 第 0.5 卷");
-  await page.getByText("出版信息", { exact: true }).click();
-  await text("山间出版社");
-  await text("旅途见闻");
-  await check("书籍副标题、卷序和出版信息", [320, 390, 1024]);
+  // Older servers can still supply these values during a rolling update.
+  assert.doesNotMatch(await page.locator(".detail-page").innerText(), /出版信息|山间出版社|旅途见闻|9780123456789|\bund\b/);
+  await check("书籍副标题、卷序和旧版字段兼容", [320, 390, 1024]);
   const about = page.getByRole("tab", { name: "详情", exact: true });
   const chapterTab = page.getByRole("tab", { name: "章节", exact: true });
   assert.equal(await page.getByRole("tablist", { name: "书目内容" }).getByRole("tab").count(), 2);
@@ -638,7 +727,7 @@ try {
   await chapterSearch.fill("1000");
   assert.equal(await page.locator(".chapter").count(), 1);
   await about.click();
-  await text("山间出版社");
+  await page.locator(".synopsis").waitFor();
   await chapterTab.click();
   assert.equal(await chapterSearch.inputValue(), "1000");
   await check("千章筛选和暂停网页播放");
@@ -653,7 +742,7 @@ try {
   await button("开始收听").waitFor();
   const sharePath = "reader/book/" + book.item_id + "?at_ms=62853&version=";
   await go(sharePath + id(9));
-  await text("分享时的录音版本已不可用");
+  await text("分享时的音频版本已不可用");
   await go(sharePath + book.media_version_id);
   await button("从 1:02 收听").waitFor();
   await check("分享位置与版本匹配，不自动播放", [320, 768, 1440]);
@@ -748,10 +837,12 @@ try {
   await button("暂停任务领取").waitFor();
   assert.equal(overview.paused, false);
   await button("关闭弹窗").click();
-  await page.getByRole("button", { name: /暂无录音/ }).click();
+  await page.getByRole("button", { name: /暂无音频/ }).click();
   await page.getByRole("dialog").getByRole("link", { name: /旅行/ }).waitFor();
   await button("关闭弹窗").click();
   await operations.test({ page, button, go, check, text });
+  await testPluginPackages({ page, button, go, check, text, site, id });
+  await testTelegram({ page, button, go, check, site, id });
   await testRecords({ page, go, button, check, id, book: audioBook });
   await go("reader/personal");
   await page.getByText("我的收听", { exact: true }).waitFor();
@@ -772,6 +863,19 @@ try {
   await text("收听队列还是空的");
   await button("添加书目").waitFor();
   await check("空队列提供添加书目入口", [320, 1024]);
+  await page.getByRole("link", { name: "书单", exact: true }).click();
+  await text("共 103 本");
+  const pager = page.getByRole("navigation", { name: "书单翻页" });
+  assert.equal(await pager.locator(".page-count > [aria-hidden]").textContent(), "第 1 / 3 页");
+  await pager.getByRole("button", { name: "下一页" }).click();
+  await text("书目 51");
+  await pager.getByRole("button", { name: "下一页" }).click();
+  await text("书目 103");
+  assert.equal(await pager.locator(".page-count > [aria-hidden]").textContent(), "第 3 / 3 页");
+  assert.equal(await page.locator(".list-entries > li").count(), 3);
+  assert.equal(await pager.getByRole("button", { name: "下一页" }).isDisabled(), true);
+  assert.equal(await button("添加书目").isEnabled(), true);
+  await check("超过百本的书单按页编辑", [320, 390, 1024]);
   await go("reader/downloads");
   await button("清空记录").waitFor();
   await check("已下载音轨和释放名额入口", [320, 390, 1024]);
@@ -786,6 +890,8 @@ try {
   await page.getByText(/同时可下载 3 项/).waitFor();
   await check("下载空页和有效下载限额", [320, 390, 1024]);
   await avatar.test({ page, button, go, check });
+  await testEntityAvatars({ page, go, button, check, id, state });
+  await testAvatarSearch({ page, go, check, id, state });
   await testBookDetail({ page, go, button, check, id, book: audioBook });
   assert.deepEqual(errors, []);
 } catch (error) {

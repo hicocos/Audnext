@@ -1,3 +1,4 @@
+import { ScanAutomationButton } from "@/components/admin/ScanAutomation";
 import { RefreshButton } from "@/components/glass";
 import { useEffect, useState } from "react";
 import { useMediaQuery } from "@/hooks/useMediaQuery";
@@ -232,6 +233,7 @@ export function AdminSettingsPage() {
               {section === "scan" && (
                 <GlassCard className="space-y-4">
                   <h2 className="font-semibold">全站有声书扫描</h2>
+                  <ScanAutomationButton />
                   <GlassSwitch
                     label="从书名目录拆分副标题"
                     description="默认关闭。开启后，按两侧都有空格的连字符「 - 」拆分。保存后对所有书库的下次扫描生效。"

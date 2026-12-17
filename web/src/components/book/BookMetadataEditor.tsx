@@ -6,7 +6,7 @@ import { describeError } from "@/lib/api";
 import type { BookDetail } from "@/lib/types";
 import { GlassButton, GlassInput, GlassModal, GlassTextarea } from "@/components/glass";
 
-import { parseValues, validateMetadata } from "@/lib/metadata";
+import { descriptionHint, parseValues, validateMetadata } from "@/lib/metadata";
 import { UUID_RE } from "@/lib/format";
 
 export function BookMetadataEditor({
@@ -124,6 +124,7 @@ export function BookMetadataEditor({
         </div>
         <GlassTextarea
           label="简介"
+          hint={descriptionHint}
           maxLength={8192}
           value={description}
           onChange={(e) => setDescription(e.target.value)}

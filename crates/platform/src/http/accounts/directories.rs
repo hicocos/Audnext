@@ -16,6 +16,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::Connection;
 use std::{
+    collections::BTreeSet,
     env,
     fs::{self, File},
     os::{fd::AsRawFd, unix::fs::MetadataExt},
@@ -143,6 +144,100 @@ async fn candidate(path: String) -> Result<Candidate, Problem> {
 struct Browse {
     #[serde(default)]
     path: String,
+    cursor: Option<String>,
+}
+
+fn directory_changed() -> Problem {
+    Problem::Domain(
+        StatusCode::CONFLICT,
+        "SCAN_DIRECTORY_CHANGED",
+        "目录已经变化，请重新选择",
+    )
+}
+
+fn browse_page(
+    current: Candidate,
+    page: Browse,
+    bound: &[(String, String)],
+) -> Result<Json<Value>, Problem> {
+    const PAGE: usize = 256;
+    let pin = current.pin();
+    let stamp = || {
+        current
+            .handle
+            .metadata()
+            .map(files::Stamp::from)
+            .map_err(|_| unavailable())
+    };
+    let before = stamp()?;
+    let version = cover::path_hash(&catalog::digest(&(&pin, before.key())));
+    let mut after = "";
+    if let Some(cursor) = &page.cursor {
+        let (key, name) = cursor.split_once(':').ok_or(Problem::InvalidFields)?;
+        if name.is_empty() || name.contains('/') || !valid_path(name) {
+            return Err(Problem::InvalidFields);
+        }
+        if key != version {
+            return Err(directory_changed());
+        }
+        after = name;
+    }
+    // Filesystem iteration is unordered. Keep only the next page (and a
+    // lookahead) in memory, but count audio and eligible folders across the entire directory.
+    let mut names = BTreeSet::<String>::new();
+    let mut audio = 0u64;
+    let mut folders = 0usize;
+    let dir = fs::read_dir(format!("/proc/self/fd/{}", current.handle.as_raw_fd()))
+        .map_err(|_| unavailable())?;
+    for entry in dir {
+        let entry = entry.map_err(|_| unavailable())?;
+        let kind = entry.file_type().map_err(|_| unavailable())?;
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if !valid_path(&name) {
+            continue;
+        }
+        if kind.is_file() && files::audio(FsPath::new(&name)) {
+            audio += 1;
+        }
+        if !kind.is_dir() || files::relative(&current.handle, FsPath::new(&name), true).is_err() {
+            continue;
+        }
+        folders += 1;
+        if name.as_str() <= after
+            || (names.len() > PAGE && names.last().is_some_and(|last| &name >= last))
+        {
+            continue;
+        }
+        names.insert(name);
+        if names.len() > PAGE + 1 {
+            names.pop_last();
+        }
+    }
+    if stamp()? != before {
+        return Err(directory_changed());
+    }
+    let next = (names.len() > PAGE).then(|| {
+        names.pop_last();
+        format!("{version}:{}", names.last().expect("full page"))
+    });
+    let overlap = |folder: &FsPath| {
+        bound
+            .iter()
+            .find(|(other, _)| folder.starts_with(other) || FsPath::new(other).starts_with(folder))
+            .map(|(_, name)| name.as_str())
+    };
+    let folder = FsPath::new(&current.folder);
+    let items: Vec<_> = names
+        .into_iter()
+        .map(|name| json!({"name":name, "overlap":overlap(&folder.join(&name))}))
+        .collect();
+    Ok(Json(
+        json!({"base":current.base,"path":page.path,"absolute_path":current.folder,"pin":pin,
+        "overlap":overlap(folder),"items":items,"audio_files":audio,"total_pages":folders.div_ceil(PAGE),
+        "truncated":next.is_some(),"next_cursor":next}),
+    ))
 }
 
 async fn browse(
@@ -157,30 +252,9 @@ async fn browse(
     ).fetch_all(&mut *conn).await.map_err(pg::Error::from)?;
     drop(conn);
     let current = candidate(page.path.clone()).await?;
-    tokio::task::spawn_blocking(move||{
-        let mut entries=Vec::new();
-        let mut truncated=false;
-        let mut audio=0;
-        let overlap=|folder:&FsPath|{
-            bound.iter().find(|(other,_)|folder.starts_with(other) || FsPath::new(other).starts_with(folder))
-                .map(|(_,name)|name.as_str())
-        };
-        let dir=fs::read_dir(format!("/proc/self/fd/{}",current.handle.as_raw_fd())).map_err(|_|unavailable())?;
-        for (index,entry) in dir.enumerate(){
-            if index>=4096 || entries.len()>=256{truncated=true;break;}
-            let Ok(entry)=entry else {continue};
-            let Ok(kind)=entry.file_type() else {continue};
-            let Ok(name)=entry.file_name().into_string() else {continue};
-            if !valid_path(&name){continue;}
-            if kind.is_file() && files::audio(FsPath::new(&name)){audio+=1;}
-            if !kind.is_dir() || files::relative(&current.handle,FsPath::new(&name),true).is_err(){continue;}
-            let folder=FsPath::new(&current.folder).join(&name);
-            entries.push(json!({"name":name,"overlap":overlap(&folder)}));
-        }
-        entries.sort_by(|a,b|a["name"].as_str().cmp(&b["name"].as_str()));
-        Ok(Json(json!({"base":current.base,"path":page.path,"absolute_path":current.folder,"pin":current.pin(),
-            "overlap":overlap(FsPath::new(&current.folder)),"items":entries,"audio_files":audio,"truncated":truncated})))
-    }).await.map_err(|_|unavailable())?
+    tokio::task::spawn_blocking(move || browse_page(current, page, &bound))
+        .await
+        .map_err(|_| unavailable())?
 }
 
 async fn roots(
@@ -195,6 +269,7 @@ async fn roots(
         "SELECT jsonb_build_object('root_id',r.root_id,
             'path',CASE WHEN $2 THEN r.absolute_path ELSE regexp_replace(r.absolute_path,'^.*/','') END,
             'availability',r.availability,'coverage',r.scan_coverage,'reconciled_at',r.reconciled_at,
+            'pending',(SELECT to_jsonb(c)-'root_id' FROM scan_change_status c WHERE c.root_id=r.root_id),
             'configured_at',r.configured_at,'item_count',(SELECT count(*) FROM scan_locations l WHERE l.root_id=r.root_id))
          FROM library_roots r WHERE r.library_id=$1 AND r.detached_at IS NULL ORDER BY r.absolute_path"
     ).bind(library).bind(principal.is_operator).fetch_all(&mut *conn).await.map_err(pg::Error::from)?;
@@ -202,8 +277,12 @@ async fn roots(
         "SELECT job_id FROM scan_jobs WHERE kind='scan' AND library_id=$1 AND state IN ('queued','retry_wait','running','cancel_requested')
          ORDER BY started_at DESC NULLS LAST,submitted_at LIMIT 1"
     ).bind(library).fetch_optional(&mut *conn).await.map_err(pg::Error::from)?;
+    let automatic:bool=sqlx::query_scalar(
+        "SELECT enabled AND NOT (SELECT paused FROM operations_queue) AND EXISTS(
+          SELECT FROM scan_workers WHERE claiming_until>now() AND reconcile_seconds>0) FROM scan_automation")
+        .fetch_one(&mut *conn).await.map_err(pg::Error::from)?;
     Ok(Json(
-        json!({"library_id":library,"items":list,"active_job":active,
+        json!({"library_id":library,"items":list,"active_job":active,"automatic":automatic,
          "can_bind":principal.is_operator && configured().is_some()}),
     ))
 }
@@ -239,11 +318,7 @@ async fn bind(
     }
     let dir = candidate(input.path).await?;
     if input.pin != dir.pin() {
-        return Err(Problem::Domain(
-            StatusCode::CONFLICT,
-            "SCAN_DIRECTORY_CHANGED",
-            "目录已经变化，请重新选择",
-        ));
+        return Err(directory_changed());
     }
     let mut tx = conn.begin().await.map_err(pg::Error::from)?;
     lock_admin_write(&api, &mut tx, &headers, &principal).await?;

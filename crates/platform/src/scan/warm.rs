@@ -61,7 +61,7 @@ pub(super) async fn lookup(
     // A freshly populated root may have no planner statistics yet. Keep
     // each lookup on the unique (root_id, fingerprint) key before measuring
     // JSON size, otherwise every window can decode the entire root.
-    let rows = sqlx::query_as::<_, Cached>(
+    let rows = sqlx::query_as::<_, Cached>(if input.settings.copy_tracks {
         "SELECT k.ordinal,f.sha256,f.size_bytes,f.probe
          FROM unnest($2::text[]) WITH ORDINALITY AS k(fingerprint,ordinal)
          CROSS JOIN LATERAL (
@@ -71,8 +71,16 @@ pub(super) async fn lookup(
          JOIN media_snapshot_access c USING(sha256,size_bytes)
          WHERE NOT c.snapshot_unavailable AND octet_length(f.probe::text)<=65536
            AND EXISTS (SELECT FROM media_tracks t
-                       WHERE t.sha256=f.sha256 AND t.size_bytes=f.size_bytes)",
-    )
+                       WHERE t.sha256=f.sha256 AND t.size_bytes=f.size_bytes)"
+    } else {
+        // Source-backed versions do not require a second file or a copy claim.
+        "SELECT k.ordinal,f.sha256,f.size_bytes,f.probe
+         FROM unnest($2::text[]) WITH ORDINALITY AS k(fingerprint,ordinal)
+         CROSS JOIN LATERAL (
+           SELECT sha256,size_bytes,probe FROM scan_file_cache
+           WHERE root_id=$1 AND fingerprint=k.fingerprint LIMIT 1
+         ) f WHERE octet_length(f.probe::text)<=65536"
+    })
     .bind(input.root.root_id)
     .bind(fingerprints)
     .fetch_all(&mut *pg.acquire_for_scan().await?)
@@ -81,6 +89,7 @@ pub(super) async fn lookup(
         return Ok(Vec::new());
     }
     let dir = input.settings.media_dir.clone();
+    let check_copy = input.settings.copy_tracks;
     tokio::task::spawn_blocking(move || {
         let mut hits: Vec<_> = (0..stamps.len()).map(|_| None).collect();
         for row in rows {
@@ -95,14 +104,16 @@ pub(super) async fn lookup(
             // even for a hit. Publication rechecks source stamps and faults.
             if audio.format.as_ref().is_none_or(|f| f.container == "aac")
                 || row.size_bytes as u64 != stamp.size()
-                || !objects::available_sync(
-                    &objects::path(&dir, &row.sha256, row.size_bytes),
-                    row.size_bytes,
-                )
+                || check_copy
+                    && !objects::available_sync(
+                        &objects::path(&dir, &row.sha256, row.size_bytes),
+                        row.size_bytes,
+                    )
             {
                 continue;
             }
             hits[index] = Some(Verified {
+                cache_key: None,
                 stamp: stamp.clone(),
                 snapshot: objects::Verification::Unchecked,
                 hash: row.sha256,

@@ -1,13 +1,20 @@
+mod account;
+mod bookmarks;
 mod catalog;
 mod detail;
+mod history;
+mod hls;
+mod local;
+mod lookup;
 mod media;
+mod playlists;
 
 use axum::{
     Json, Router,
     extract::{Extension, FromRequest, Request, State},
     http::{HeaderMap, HeaderValue, Method, header},
     middleware::{self, Next},
-    response::{IntoResponse, Response},
+    response::{Html, IntoResponse, Response},
     routing::{get, post},
 };
 use serde::Deserialize;
@@ -27,7 +34,7 @@ use crate::pg::{
     plugins::{self, AUDIOBOOKSHELF},
 };
 
-const VERSION: &str = "2.38.0";
+const VERSION: &str = "2.39.0";
 const REFRESH_COOKIE: &str = "refresh_token";
 const REFRESH_HEADER: header::HeaderName = header::HeaderName::from_static("x-refresh-token");
 const RETURN_TOKENS: header::HeaderName = header::HeaderName::from_static("x-return-tokens");
@@ -37,19 +44,64 @@ pub(super) fn routes(api: Api) -> Router<Api> {
     let protected = Router::new()
         .route("/api/authorize", post(authorize))
         .route("/api/me", get(me))
+        .merge(account::routes())
         .merge(catalog::routes())
+        .merge(lookup::routes())
+        .merge(local::routes())
+        .merge(history::routes())
         .merge(media::routes())
+        .merge(bookmarks::routes())
+        .merge(playlists::routes())
         .route_layer(middleware::from_fn_with_state(api.clone(), require_access));
-    Router::new()
+    let endpoints = Router::new()
+        .route("/healthcheck", get(|| async { "OK" }))
         .route("/status", get(status))
         .route("/ping", get(|| async { Json(json!({"success": true})) }))
         .route("/login", post(login))
         .route("/auth/refresh", post(refresh))
         .route("/logout", post(logout))
         .merge(protected)
+        .merge(media::player_routes(api.clone()));
+    Router::new()
+        .route("/abs", get(connection))
+        .route("/abs/", get(connection))
+        .nest("/abs", endpoints)
         .method_not_allowed_fallback(|| async { Problem::Missing })
         .layer(middleware::from_fn_with_state(api.clone(), require_enabled))
         .with_state(api)
+}
+
+async fn connection(headers: HeaderMap) -> Response {
+    // Browser visitors get setup help. Clients probing the base URL get the
+    // same JSON as /status. Neither response contains private library data.
+    let html = headers
+        .get(header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| {
+            v.split(',')
+                .any(|t| t.split(';').next().unwrap_or("").trim() == "text/html")
+        });
+    let mut response = if html {
+        let nonce = Uuid::new_v4().simple().to_string();
+        let policy = format!(
+            "default-src 'none'; style-src 'nonce-{nonce}'; script-src 'nonce-{nonce}'; img-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'"
+        );
+        (
+            [(header::CONTENT_SECURITY_POLICY, policy)],
+            Html(include_str!("abs/connect.html").replace("{{nonce}}", &nonce)),
+        )
+            .into_response()
+    } else {
+        status().await.into_response()
+    };
+    response
+        .headers_mut()
+        .insert(header::VARY, HeaderValue::from_static("Accept"));
+    response.headers_mut().insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    response
 }
 
 async fn require_enabled(
@@ -156,6 +208,7 @@ async fn login(State(api): State<Api>, request: Request) -> Result<Response, Pro
                     device_id: None,
                     device_name: "Audiobookshelf",
                     channel: SignInChannel::Audiobookshelf,
+                    telegram: None,
                     access_ttl: ttl.access_ttl,
                     family_ttl: ttl.refresh_ttl,
                 },
@@ -226,6 +279,9 @@ async fn session_response(
 ) -> Result<Response, Problem> {
     let mut user = user_payload(conn, issued.auth.user_id).await?;
     user["accessToken"] = json!(issued.access);
+    // Older clients only read user.token. It is the same short-lived access
+    // token, never a permanent API key or a refresh credential.
+    user["token"] = json!(issued.access);
     user["refreshToken"] = json!(return_tokens.then_some(&issued.refresh));
     let mut response = Json(login_payload(user)).into_response();
     if !return_tokens {
@@ -285,6 +341,12 @@ async fn user_payload(conn: &mut PgConnection, user: Uuid) -> Result<Value, Prob
         .map_err(pg::Error::from)?;
     let libraries = catalog::libraries_for_user(conn, user).await?;
     let library_ids: Vec<_> = libraries.into_iter().map(|library| library.id).collect();
+    // ABS exposes a single user flag. A file request always checks its own
+    // library grant again, even if another library enables the control.
+    let download = super::media_access::Channel::Audiobookshelf.allows_download(conn).await?
+        && sqlx::query_scalar::<_,bool>(
+            "SELECT EXISTS(SELECT FROM library_downloaders WHERE user_id=$1 AND library_id=ANY($2))"
+        ).bind(user).bind(&library_ids).fetch_one(&mut *conn).await.map_err(pg::Error::from)?;
     Ok(json!({
         "id": user,
         "username": username,
@@ -300,10 +362,10 @@ async fn user_payload(conn: &mut PgConnection, user: Uuid) -> Result<Value, Prob
         "librariesAccessible": library_ids,
         "itemTagsSelected": [],
         "mediaProgress": media::progress_for_user(conn, user).await?,
-        "bookmarks": [],
-        "seriesHideFromContinueListening": [],
+        "bookmarks": bookmarks::for_user(conn, user, None).await?,
+        "seriesHideFromContinueListening": media::hidden_series(conn,user).await?,
         "permissions": {
-            "download": false,
+            "download": download,
             "update": false,
             "delete": false,
             "upload": false,

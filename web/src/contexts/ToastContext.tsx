@@ -1,13 +1,29 @@
+import { useToastPlacement } from "@/hooks/useToastPlacement";
 import { useValidationAlerts } from "@/hooks/useValidationAlerts";
 import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { Toast } from "@base-ui/react/toast";
-import { AlertCircle, Check, ChevronDown, ChevronUp, Info, X } from "lucide-react";
+import {
+  AlertCircle,
+  Check,
+  ChevronDown,
+  ChevronUp,
+  Info,
+  LoaderCircle,
+  RotateCw,
+  X,
+  type LucideIcon,
+} from "lucide-react";
 import "@/styles/toasts.css";
 
 type ToastTone = "info" | "success" | "error";
+const icons: Record<string, LucideIcon> = { success: Check, error: AlertCircle, loading: LoaderCircle };
+type Retry = (keyboard: boolean) => void;
+
 interface ToastContextValue {
-  notify: (message: string, tone?: ToastTone) => void;
+  // The caller owns the operation. Dismiss an actionable notification once
+  // the request settles or the control it came from leaves the page.
+  notify: (message: string, tone?: ToastTone, retry?: Retry) => (() => void) | undefined;
 }
 const ToastContext = createContext<ToastContextValue | null>(null);
 
@@ -20,9 +36,10 @@ export function ToastProvider({ children }: { children: ReactNode }) {
 }
 
 function Messages({ children }: { children: ReactNode }) {
-  const { toasts, add, close } = Toast.useToastManager();
-  const [folded, setFolded] = useState(false);
+  const { toasts, add, update, close } = Toast.useToastManager();
+  const [expanded, setExpanded] = useState(false);
   const [host, setHost] = useState<Element>(document.body);
+  const viewport = useToastPlacement(host, toasts.length > 0);
 
   useEffect(() => {
     const sync = () => {
@@ -36,109 +53,95 @@ function Messages({ children }: { children: ReactNode }) {
   }, []);
 
   const notify = useCallback(
-    (message: string, tone: ToastTone = "info") => {
+    (message: string, tone: ToastTone = "info", retry?: Retry) => {
       if (!message) return;
-      setFolded(false);
-      add({
-        id: tone + "-" + message,
+      // Reusing the confirmation id replaces stale feedback and restarts its timer.
+      // Retry actions belong to a particular operation, even when the text matches.
+      const error = tone === "error";
+      if (error) setExpanded(false);
+      const duration = tone === "success" ? 1500 : 3600;
+      const id = add({
+        id: retry ? undefined : error ? "error-" + message : tone,
         title: message,
         type: tone,
-        timeout: tone === "error" ? 6800 : 3600,
+        timeout: error ? 6800 : Math.max(duration, Math.min(6000, message.length * 100)),
+        actionProps: retry
+          ? {
+              onClick: (event) => {
+                update(id, { type: "loading", title: "正在重试…", actionProps: undefined, timeout: 0 });
+                retry(event.detail === 0);
+              },
+            }
+          : undefined,
       });
+      return () => close(id);
     },
-    [add],
+    [add, update, close],
   );
   useValidationAlerts(notify);
   const value = useMemo(() => ({ notify }), [notify]);
-  const active = toasts.filter((item) => !item.limited && item.transitionStatus !== "ending");
+  const errors = toasts.filter(
+    (item) => item.type === "error" && !item.limited && item.transitionStatus !== "ending",
+  );
+  const showAll = expanded && errors.length > 1;
 
   return (
     <ToastContext.Provider value={value}>
       {children}
       {createPortal(
-        <Toast.Viewport
-          aria-label="操作提示"
-          className="toast-stack"
-          data-folded={folded || undefined}
-          onPointerEnter={(event) => {
-            // Touch browsers can synthesize mouseover before a tap is delivered.
-            // Leave the original target in place until the click arrives.
-            event.currentTarget.toggleAttribute("data-mouse", event.pointerType === "mouse");
-          }}
-          onKeyDown={(event) => {
-            if (event.key === "Tab") setFolded(false);
-          }}
-          onFocus={(event) => {
-            if (event.target === event.currentTarget) setFolded(false);
-          }}
-        >
+        <Toast.Viewport ref={viewport} aria-label="操作提示" className="toast-stack">
           {toasts.map((toast) => {
-            const Icon = toast.type === "error" ? AlertCircle : toast.type === "success" ? Check : Info;
+            const error = toast.type === "error";
+            const Icon = icons[toast.type ?? "info"] ?? Info;
             return (
               <Toast.Root
                 key={toast.id}
                 toast={toast}
                 role="group"
                 aria-modal={undefined}
+                tabIndex={error ? 0 : -1}
+                hidden={!showAll && errors.indexOf(toast) > 0}
                 className="toast-note"
-                swipeDirection={["right", "left", "up"]}
+                swipeDirection={error ? ["right", "left"] : []}
               >
                 <Toast.Content className="toast-content">
                   <span className="toast-mark" aria-hidden="true">
-                    <Icon size={16} strokeWidth={2.4} />
+                    <Icon size={16} strokeWidth={toast.type === "success" ? 2.8 : 2.2} />
                   </span>
                   <Toast.Title className="toast-text" />
-                  {toast === active[0] && active.length > 1 && (
+                  {toast.actionProps && (
+                    <Toast.Action className="toast-retry">
+                      <RotateCw aria-hidden="true" />
+                      重试
+                    </Toast.Action>
+                  )}
+                  {toast === errors[0] && errors.length > 1 && (
                     <button
                       type="button"
                       className="toast-count"
-                      onPointerDown={(event) => event.preventDefault()}
-                      aria-label={`展开 ${active.length} 条提示`}
-                      onClick={(event) => {
-                        setFolded(false);
-                        // Focus the stack for touch users without relying on hover.
-                        event.currentTarget
-                          .closest<HTMLElement>(".toast-note")
-                          ?.focus({ preventScroll: true });
-                      }}
+                      aria-expanded={showAll}
+                      aria-label={showAll ? "收起提示" : `展开 ${errors.length} 条提示`}
+                      onClick={() => setExpanded(!showAll)}
                     >
-                      {active.length}
-                      <ChevronDown size={13} />
+                      {errors.length}
+                      {showAll ? <ChevronDown size={13} /> : <ChevronUp size={13} />}
                     </button>
                   )}
-                  <Toast.Close aria-hidden={false} aria-label="关闭提示" className="toast-close">
-                    <X size={16} />
-                  </Toast.Close>
+                  {error && (
+                    <Toast.Close aria-hidden={false} aria-label="关闭提示" className="toast-close">
+                      <X size={17} />
+                    </Toast.Close>
+                  )}
                 </Toast.Content>
-                {active.length > 1 && toast === active.at(-1) && (
-                  <div className="toast-tools">
-                    <button
-                      type="button"
-                      className="toast-fold"
-                      onClick={(event) => {
-                        const front = event.currentTarget
-                          .closest(".toast-stack")
-                          ?.querySelector<HTMLElement>(".toast-note:not([data-ending-style])");
-                        // Only keep focus inside the stack when using the keyboard.
-                        // A touch collapse should resume the dismissal timer.
-                        if (event.currentTarget.matches(":focus-visible"))
-                          front?.focus({ preventScroll: true });
-                        else event.currentTarget.blur();
-                        setFolded(true);
-                      }}
-                    >
-                      <ChevronUp size={15} aria-hidden="true" />
-                      收起提示
-                    </button>
-                    <button className="toast-clear" type="button" onClick={() => close()}>
-                      <X size={15} aria-hidden="true" />
-                      清空提示
-                    </button>
-                  </div>
-                )}
               </Toast.Root>
             );
           })}
+          {showAll && (
+            <button className="toast-clear" type="button" onClick={() => close()}>
+              <X size={15} aria-hidden="true" />
+              清空提示
+            </button>
+          )}
         </Toast.Viewport>,
         host,
       )}

@@ -1,0 +1,453 @@
+.player-sleep {
+  container: sleep / size;
+  height: clamp(344px, 23rem, 28rem);
+}
+.player-sleep:has(.sleep-ended) {
+  height: 10rem;
+}
+.player-dialog .player-tools .armed .lucide-moon {
+  fill: var(--accent);
+  stroke: var(--accent);
+}
+@container sleep (height < 195px) {
+  .player-dialog[data-keyboard] .minute-scale {
+    display: none;
+  }
+  .player-dialog[data-keyboard] .minute-picker {
+    justify-content: flex-start;
+    gap: 6px;
+  }
+}
+@container sleep (height < 195px) and (width > 420px) {
+  .player-dialog[data-keyboard] .minute-picker {
+    flex-direction: row;
+    align-items: center;
+  }
+  .player-dialog[data-keyboard] .minute-value {
+    width: 48%;
+  }
+  .player-dialog[data-keyboard] .minute-picker .button-tinted {
+    flex: 1;
+  }
+}
+.player-header p {
+  font-variant-numeric: tabular-nums;
+}
+.sleep-panel,
+.sleep-options,
+.minute-picker {
+  display: flex;
+  flex-direction: column;
+}
+.sleep-panel {
+  position: relative;
+  min-height: 100%;
+  max-width: 30rem;
+  margin-inline: auto;
+  outline: none;
+  font-variant-numeric: tabular-nums;
+}
+.sleep-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+.sleep-ended {
+  margin: auto;
+  padding-block: 1.25rem;
+  color: var(--ink-muted);
+  font-size: 0.875rem;
+  text-align: center;
+}
+.sleep-options {
+  flex: 1;
+  justify-content: space-evenly;
+  gap: 0.75rem;
+}
+.sleep-recall {
+  border-bottom: 1px solid var(--glass-border-subtle);
+  padding-block: min(0.5rem, 8px) min(0.875rem, 14px);
+}
+.sleep-recall .glass-switch {
+  flex-direction: row-reverse;
+  justify-content: space-between;
+  width: 100%;
+  min-height: 44px;
+}
+.sleep-recall .glass-switch > :last-child span {
+  font-size: 1rem;
+  font-weight: 600;
+  line-height: 1.4;
+}
+.sleep-recall .glass-switch[aria-checked="true"] {
+  color: var(--accent-strong);
+}
+.sleep-options h3 {
+  font-size: min(0.9375rem, 6cqw);
+  font-weight: 650;
+  white-space: nowrap;
+}
+.sleep-row {
+  flex-wrap: wrap;
+  column-gap: 6px;
+}
+.sleep-finish {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 44px;
+  border-radius: 0.5rem;
+  color: var(--ink-muted);
+  font-size: min(0.8125rem, 5.5cqw);
+  font-weight: 500;
+}
+.sleep-finish span {
+  display: grid;
+  place-items: center;
+  width: 1.0625rem;
+  height: 1.0625rem;
+  border-radius: 100%;
+  border: 1.5px solid var(--ink-muted);
+}
+.sleep-finish[aria-checked="true"] {
+  color: var(--accent-strong);
+}
+.sleep-finish[aria-checked="true"] span {
+  background: var(--button-bg);
+  border-color: var(--button-bg);
+  color: white;
+}
+.sleep-times,
+.sleep-episodes {
+  display: grid;
+  align-items: center;
+  justify-content: space-between;
+}
+.sleep-times {
+  margin-top: 0.375rem;
+  grid-template-columns: repeat(5, clamp(44px, 17.25%, 4.25rem));
+}
+.sleep-episodes {
+  margin-top: 0.875rem;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: min(2cqw, 0.65rem);
+}
+.sleep-times button,
+.sleep-episodes button,
+.minute-value button {
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--ink-secondary) 24%, transparent);
+  font-size: 0.875rem;
+  font-weight: 500;
+  line-height: 1.35;
+  min-width: 0;
+  min-height: 44px;
+  transition:
+    background-color 140ms,
+    color 140ms,
+    transform 140ms var(--ease-out);
+}
+.sleep-times button {
+  aspect-ratio: 1;
+  width: 100%;
+  white-space: nowrap;
+}
+.sleep-options button[aria-pressed="true"] {
+  background: var(--button-bg);
+  border-color: var(--button-bg);
+  color: #fff;
+  font-weight: 650;
+}
+.sleep-times button:active,
+.sleep-episodes button:active,
+.minute-value button:enabled:active {
+  transform: scale(0.94);
+}
+@media (hover: hover) and (pointer: fine) {
+  .sleep-options button[aria-pressed="false"]:hover,
+  .minute-value button:enabled:hover {
+    border-color: var(--accent-border);
+    color: var(--accent-strong);
+    background: var(--accent-soft);
+  }
+  .sleep-finish:hover {
+    color: var(--accent);
+  }
+}
+.minute-picker {
+  flex: 1;
+  justify-content: space-evenly;
+  gap: min(1rem, 14px);
+  padding-top: 8px;
+  touch-action: pan-y pinch-zoom;
+  user-select: none;
+  -webkit-user-select: none;
+}
+.minute-value {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-inline: auto;
+  width: min(100%, 17rem);
+}
+.minute-value button {
+  width: 44px;
+  height: 44px;
+  color: var(--accent);
+  display: grid;
+  place-items: center;
+  flex: none;
+}
+.minute-value button:disabled {
+  opacity: 0.4;
+}
+.minute-value label {
+  display: flex;
+  align-items: baseline;
+  gap: 0.375rem;
+  color: var(--ink-secondary);
+  font-size: 1rem;
+  font-weight: 550;
+}
+.player-sleep .minute-value input {
+  text-align: center;
+  font-size: clamp(1.875rem, 13cqw, 3rem);
+  font-weight: 650;
+  line-height: 1.25;
+  min-width: 1ch;
+  color: var(--ink-primary);
+  background: transparent;
+  border-radius: 0.35rem;
+  caret-color: var(--accent);
+  touch-action: pan-y pinch-zoom;
+  user-select: text;
+  -webkit-user-select: text;
+}
+.minute-value input[aria-invalid="true"] {
+  color: var(--danger);
+}
+.minute-scale {
+  position: relative;
+}
+.minute-scale::before,
+.minute-scale::after {
+  content: "";
+  position: absolute;
+  pointer-events: none;
+  z-index: 1;
+  left: 50%;
+  transform: translateX(-50%);
+  background: var(--accent);
+}
+.minute-scale::before {
+  width: 10px;
+  height: 6px;
+  clip-path: polygon(0 0, 100% 0, 50% 100%);
+  top: 1px;
+}
+.minute-scale::after {
+  top: 11px;
+  width: 3px;
+  height: 2.35rem;
+  border-radius: 2px;
+}
+.minute-ruler {
+  padding-block: 11px 2px;
+  overflow: clip;
+  cursor: grab;
+  mask-image: linear-gradient(to right, transparent, #000 10% 90%, transparent);
+  outline-offset: 0;
+}
+.minute-picker:active .minute-ruler {
+  cursor: grabbing;
+}
+.minute-hint {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  margin-top: 0.5rem;
+  color: var(--ink-muted);
+  font-size: 0.75rem;
+}
+.minute-ticks {
+  display: flex;
+  margin: auto;
+  pointer-events: none;
+}
+.minute-ticks > span {
+  flex: 0 0 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  min-width: 0;
+  height: 4rem;
+  color: var(--ink-muted);
+  font-size: 0.8125rem;
+}
+.minute-ticks > span::before {
+  content: "";
+  border-radius: 2px;
+  width: 1.5px;
+  height: 1.25rem;
+  background: currentColor;
+  opacity: 0.55;
+}
+.minute-ruler [data-mark="half"]::before {
+  height: 1.75rem;
+}
+.minute-ruler [data-mark="major"]::before {
+  height: 2rem;
+  width: 2px;
+  opacity: 0.9;
+}
+.minute-ticks > span > span {
+  margin-top: 0.5rem;
+  white-space: nowrap;
+}
+.minute-picker .glass-button {
+  min-height: 48px;
+  border-radius: 999px;
+  padding-inline: 0.5rem;
+  font-size: min(0.9375rem, 5.5cqw);
+  font-weight: 600;
+}
+@container sleep (width < 19rem) {
+  .sleep-times button,
+  .sleep-episodes button {
+    font-size: clamp(12px, 4.6cqw, 0.875rem);
+  }
+}
+@container sleep (width < 222px) {
+  .sleep-times {
+    grid-template-columns: repeat(4, minmax(0, 22%));
+    row-gap: 8px;
+  }
+  .sleep-times button:last-child {
+    grid-column: 1/-1;
+    aspect-ratio: auto;
+  }
+  .sleep-episodes {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .sleep-times button,
+  .sleep-episodes button {
+    font-size: min(0.875rem, 7.5cqw);
+  }
+  .sleep-recall .glass-switch > :last-child span {
+    font-size: min(1rem, 7.25cqw);
+  }
+  .sleep-finish {
+    font-size: min(0.8125rem, 6cqw);
+  }
+  .minute-value label {
+    font-size: 0.8125rem;
+    gap: 3px;
+  }
+  .player-sleep .minute-value input {
+    font-size: min(1.75rem, 12cqw);
+  }
+}
+@container sleep (height < 336px) or (height < 19rem) {
+  .minute-hint {
+    display: none;
+  }
+  .sleep-options {
+    gap: 6px;
+  }
+  .sleep-recall {
+    padding-block: 0 6px;
+  }
+  .sleep-times {
+    margin-top: 0;
+  }
+  .sleep-episodes {
+    margin-top: 6px;
+  }
+  .minute-picker {
+    padding-top: 0;
+    gap: 8px;
+  }
+  .minute-picker .glass-button.button-tinted {
+    min-height: 44px;
+    padding-block: 6px;
+  }
+}
+@container sleep (height < 300px) or (height < 16rem) {
+  .sleep-options {
+    gap: 4px;
+  }
+  .sleep-options h3 {
+    line-height: 1.25;
+  }
+  .sleep-recall {
+    padding-block: 0;
+  }
+  .sleep-times {
+    grid-template-columns: repeat(5, clamp(44px, 17cqh, 3.75rem));
+  }
+  .sleep-times button {
+    font-size: min(0.875rem, 5cqh);
+  }
+  .sleep-recall .glass-switch {
+    gap: 5px;
+  }
+  .sleep-recall .glass-switch > :last-child span {
+    font-size: min(0.9375rem, 6cqw);
+  }
+  .sleep-episodes {
+    margin-top: 3px;
+  }
+  .minute-picker {
+    gap: 3px;
+  }
+  .player-sleep .minute-value input {
+    font-size: min(2.5rem, 18cqh);
+  }
+  .minute-scale::after {
+    height: 26px;
+  }
+  .minute-ticks > span {
+    height: 46px;
+    font-size: min(0.8125rem, 15px);
+  }
+  .minute-ticks > span::before {
+    height: 15px;
+  }
+  .minute-ruler [data-mark="half"]::before {
+    height: 19px;
+  }
+  .minute-ruler [data-mark="major"]::before {
+    height: 23px;
+  }
+  .minute-ticks > span > span {
+    margin-top: 3px;
+  }
+}
+@container sleep (height < 220px) {
+  .sleep-options {
+    gap: 0;
+  }
+  .sleep-recall {
+    border-bottom: 0;
+  }
+  .sleep-options h3 {
+    font-size: min(0.875rem, 5.6cqw);
+    line-height: 1.15;
+  }
+  .sleep-episodes {
+    margin-top: 2px;
+  }
+  .sleep-times button {
+    aspect-ratio: auto;
+  }
+  .minute-value label {
+    font-size: min(1rem, 6cqw);
+  }
+  .player-sleep .minute-value input {
+    font-size: min(2rem, 13cqw);
+  }
+  .minute-picker {
+    gap: 1px;
+  }
+}

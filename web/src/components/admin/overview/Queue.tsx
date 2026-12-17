@@ -75,6 +75,16 @@ export function QueueDetail({
           {data.paused ? "恢复任务领取" : "暂停任务领取"}
         </GlassButton>
       </div>
+      {data.scan_automation && (
+        <p className="text-sm leading-relaxed text-[var(--ink-secondary)]">
+          自动扫描{!data.scan_automation.enabled || data.scan_automation.worker_interval_seconds === 0
+            ? "已关闭"
+            : `等待文件稳定 ${data.scan_automation.debounce_seconds} 秒`}
+          {data.scan_automation.cleanup.pending_runs > 0
+            ? `，另有 ${formatPoints(data.scan_automation.cleanup.pending_runs)} 份临时清单待清理。`
+            : "，临时清单已清理。"}
+        </p>
+      )}
       {!data.queues.length && <p>没有排队中、执行中或失败的任务。</p>}
       {data.queues.map((row) => (
         <Link

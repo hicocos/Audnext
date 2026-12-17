@@ -124,21 +124,7 @@ pub struct Bibliography {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub subtitle: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub published_year: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub published_date: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub publisher: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub language: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub isbn: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub asin: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub explicit: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub abridged: Option<bool>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub genres: Vec<String>,
 }
@@ -176,14 +162,7 @@ impl Metadata {
             };
         }
         detail!(subtitle);
-        detail!(published_year);
-        detail!(published_date);
-        detail!(publisher);
-        detail!(language);
-        detail!(isbn);
-        detail!(asin);
         detail!(explicit);
-        detail!(abridged);
         if !input.bibliography.genres.is_empty() {
             self.bibliography.genres = input.bibliography.genres;
             self.sources.insert("genres".into(), source.into());
@@ -395,6 +374,14 @@ pub(crate) const RECENT_PAGE: &str = include_str!("../../queries/recent_page.sql
 pub const ITEM_VIEW: &str = item_view!(catalog);
 pub(crate) const PAGE_VIEW: &str = item_view!(page);
 
+// Old catalog rows may still contain publication fields. Project only supported
+// scan metadata in both the native and Audiobookshelf responses.
+pub(crate) const SCAN_DETAILS: &str = "jsonb_strip_nulls(jsonb_build_object(
+    'subtitle',i.metadata->'bibliography'->'subtitle',
+    'genres',i.metadata->'bibliography'->'genres',
+    'explicit',i.metadata->'bibliography'->'explicit'))";
+const SCAN_SOURCES: &str = include_str!("../../queries/scan_sources.sql");
+
 #[derive(Deserialize, sqlx::FromRow)]
 pub struct ItemSummary {
     pub item_id: Uuid,
@@ -451,12 +438,12 @@ pub async fn get_item(
             'cover', CASE WHEN s.cover_id IS NOT NULL THEN jsonb_build_object(
                 'resource_id', s.cover_id, 'media_version_id', s.media_version_id,
                 'url', format('/api/v1/media/%s/covers/%s',s.media_version_id,s.cover_id)) END,
-            'bibliography', COALESCE(i.metadata->'bibliography','{{}}'),
+            'bibliography', {SCAN_DETAILS},
             'tags', COALESCE(i.overrides->'tags',i.metadata->'fields'->'tags','[]'),
             'aliases', COALESCE(i.overrides->'aliases',i.metadata->'fields'->'aliases','[]'),
             'favorite', EXISTS(SELECT 1 FROM user_shelf WHERE user_id=$1 AND item_id=$2),
             'description', COALESCE(i.overrides->'description',i.metadata->'fields'->'description'),
-            'metadata_sources', i.metadata->'sources' ||
+            'metadata_sources', {SCAN_SOURCES} ||
                 COALESCE((SELECT jsonb_object_agg(k,'manual'::text) FROM jsonb_object_keys(i.overrides) k),'{{}}'),
             'authors', COALESCE(e.authors,'[]'),
             'narrators', COALESCE(e.narrators,'[]'),
@@ -485,13 +472,15 @@ pub async fn get_item(
          ) e ON true
          WHERE s.item_id=$2 AND CASE WHEN $3 THEN COALESCE(g.can_edit,g.can_manage) ELSE g.can_read AND NOT i.hidden END"
     );
-    sqlx::query_scalar(&statement)
+    let mut item = sqlx::query_scalar(&statement)
         .bind(user)
         .bind(id)
         .bind(manage)
         .fetch_optional(conn)
         .await?
-        .ok_or(Error::Missing)
+        .ok_or(Error::Missing)?;
+    super::playback::names::catalog(&mut item);
+    Ok(item)
 }
 
 pub type MetadataRow = (Uuid, i64, Json<Metadata>, Json<Fields>);

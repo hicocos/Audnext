@@ -45,6 +45,7 @@ impl From<Error> for Failure {
     fn from(error: Error) -> Self {
         Self(match error {
             Error::Conflict | Error::MediaStore => "DERIVED_STOPPED",
+            Error::Missing => "DERIVED_SOURCE_CHANGED",
             Error::Scan(code) => code,
             _ => "DERIVED_DATABASE",
         })
@@ -64,7 +65,7 @@ impl From<io::Error> for Failure {
 
 type Result<T> = std::result::Result<T, Failure>;
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct Stamp {
     dev: u64,
     inode: u64,
@@ -88,9 +89,10 @@ impl Stamp {
     }
 }
 
-struct VerifiedSource {
-    path: PathBuf,
-    stamp: Stamp,
+#[derive(Clone)]
+enum VerifiedSource {
+    Copy { path: PathBuf, stamp: Stamp },
+    Original(Box<scan::source::Original>),
 }
 
 #[derive(Default)]
@@ -114,9 +116,37 @@ struct VerifiedFile {
 }
 
 struct ToolLimits {
+    duration_ms: i64,
     staging: i64,
     file: i64,
     pcm_bytes: Option<u64>,
+}
+
+// For a remux reserve the source bytes plus mux overhead, for encoding
+// reserve twice the 64 kbit/s target. Never charge both on the same track.
+fn archive_reservation(tracks: &[Source], chapters: usize) -> Result<(i64, i32)> {
+    let limit = Failure("DERIVED_LIMIT");
+    let files = i32::try_from(tracks.len())
+        .ok()
+        .and_then(|n| n.checked_add(2))
+        .ok_or(limit)?;
+    let extra = i64::try_from(chapters)
+        .ok()
+        .and_then(|n| n.checked_mul(4096))
+        .and_then(|n| n.checked_add(4 * 1024 * 1024))
+        .ok_or(limit)?;
+    let bytes = tracks
+        .iter()
+        .try_fold(extra, |total, track| {
+            let output = if track.copy {
+                track.size.checked_add(track.duration)
+            } else {
+                track.duration.checked_mul(16)
+            }?;
+            total.checked_add(output)?.checked_add(64 * 1024)
+        })
+        .ok_or(limit)?;
+    Ok((bytes, files))
 }
 
 pub(super) struct Attempt<'a> {
@@ -156,17 +186,9 @@ impl<'a> Attempt<'a> {
         if !timeline.complete() || timeline.has_unavailable_snapshot() || !spec.matches(&timeline) {
             return Err(Failure("DERIVED_SOURCE_CHANGED"));
         }
-        let (duration, count, source_bytes) = match spec.output {
-            Output::Mp4 => (
-                timeline.duration_ms,
-                spec.tracks.len() as i32 * 2 + 4,
-                spec.tracks
-                    .iter()
-                    .filter(|track| track.copy)
-                    .map(|track| track.size)
-                    .sum::<i64>(),
-            ),
-            Output::Hls { track, window } => {
+        let (bytes, count) = match spec.output {
+            Output::Mp4 => archive_reservation(&spec.tracks, timeline.chapters.len())?,
+            Output::Hls { track, window } | Output::Transport { track, window } => {
                 let input = spec
                     .tracks
                     .iter()
@@ -183,25 +205,27 @@ impl<'a> Attempt<'a> {
                 if !(1..=4096).contains(&segments) {
                     return Err(Failure("DERIVED_LIMIT"));
                 }
-                (duration, segments as i32 * 2 + 6, segments * segments * 60)
+                (
+                    duration * 16 + segments * segments * 60 + 4 * 1024 * 1024,
+                    segments as i32 * 2 + 6,
+                )
             }
         };
-        let bytes = duration
-            .checked_mul(16)
-            .and_then(|bytes| bytes.checked_add(source_bytes))
-            .and_then(|bytes| bytes.checked_add(4 * 1024 * 1024))
-            .ok_or(Failure("DERIVED_LIMIT"))?;
         cache::reserve(self.runtime.pg(), self.settings, self.job, bytes, count).await?;
         let version = (spec.version, spec.source_version.clone());
         let publication = match spec.output {
             Output::Mp4 => self.complete(&spec, &timeline, bytes).await?,
-            Output::Hls { track, window } => {
+            Output::Hls { track, window } | Output::Transport { track, window } => {
                 let input = spec
                     .tracks
                     .iter()
                     .find(|input| input.track == track)
                     .ok_or(Failure("DERIVED_SOURCE_CHANGED"))?;
-                self.hls(version.clone(), input, window, bytes).await?
+                if matches!(spec.output, Output::Transport { .. }) {
+                    self.transport(input, window, bytes).await?
+                } else {
+                    self.hls(version.clone(), input, window, bytes).await?
+                }
             }
         };
         Ok(Publication {
@@ -212,16 +236,26 @@ impl<'a> Attempt<'a> {
     }
 
     async fn open_source(&self, input: &Source) -> Result<(File, VerifiedSource)> {
-        let path = objects::path(&self.settings.media, &input.digest, input.size);
-        let file = open(&path).await?;
-        let stamp = Stamp::read(file.metadata()?)?;
+        let pg = self.runtime.pg();
+        let (file, source) =
+            if let Some(original) = scan::source::lookup(pg, input.track, None).await? {
+                let (original, file, _) = original
+                    .checked(pg)
+                    .await
+                    .map_err(|_| Failure("DERIVED_SOURCE_CHANGED"))?;
+                (file, VerifiedSource::Original(Box::new(original)))
+            } else {
+                let path = objects::path(&self.settings.media, &input.digest, input.size);
+                let file = open(&path).await?;
+                let stamp = Stamp::read(file.metadata()?)?;
+                (file, VerifiedSource::Copy { path, stamp })
+            };
         let (digest, size) = media::hash(
             file.try_clone()?,
             input.size as u64,
             &mut self.cancel.clone(),
         )
         .await?;
-        let source = VerifiedSource { path, stamp };
         if digest != input.digest || size != input.size || !source.unchanged().await {
             return Err(Failure("DERIVED_SOURCE_CHANGED"));
         }
@@ -285,7 +319,7 @@ impl<'a> Attempt<'a> {
                 "mp4".into(),
                 path_arg(&output)?,
             ]);
-            self.tool(&file, &args, budget).await?;
+            self.tool(&file, &args, remaining, input.duration).await?;
             let probe_file = open(&output).await?;
             let result = media::probe_derived(
                 self.runtime.pg(),
@@ -351,7 +385,8 @@ impl<'a> Attempt<'a> {
                 "-",
             ]
             .map(str::to_owned);
-            self.tool(&probe_file, &validation, budget).await?;
+            self.tool(&probe_file, &validation, remaining, input.duration)
+                .await?;
             let sealed = self
                 .verify(
                     file_id,
@@ -405,14 +440,24 @@ impl<'a> Attempt<'a> {
         })
     }
 
-    async fn tool(&self, input: &File, args: &[String], budget: i64) -> Result<()> {
+    async fn tool(
+        &self,
+        input: &File,
+        args: &[String],
+        remaining: i64,
+        duration_ms: i64,
+    ) -> Result<()> {
         let (_stop, stopped) = watch::channel(false);
         self.tool_with_stop(
             input,
             args,
             ToolLimits {
-                staging: budget,
-                file: budget,
+                // One output file per invocation. RLIMIT_FSIZE and -fs
+                // bound the remaining bytes without re-statting the entire
+                // archive on every tick of every track.
+                duration_ms,
+                staging: 0,
+                file: remaining,
                 pcm_bytes: None,
             },
             stopped,
@@ -440,7 +485,7 @@ impl<'a> Attempt<'a> {
             slot,
             &self.settings.ffmpeg,
             &args.iter().map(String::as_str).collect::<Vec<_>>(),
-            self.settings.timeout,
+            self.settings.tool_timeout(limits.duration_ms),
             Duration::from_millis(200),
         )?;
         child.env(process::OUTPUT_LIMIT, limits.file.to_string());
@@ -512,7 +557,7 @@ impl<'a> Attempt<'a> {
             _ = cancel.wait_for(|x| *x) => Err(Failure("DERIVED_STOPPED")),
             _ = stopped.wait_for(|x| *x) => Err(Failure("DERIVED_STOPPED")),
             result = async {
-                if validation { run.await } else { self.disk_guard(limits.staging, run).await }
+                if limits.staging == 0 { run.await } else { self.disk_guard(limits.staging, run).await }
             } => result,
         };
         drop(socket);
@@ -555,8 +600,14 @@ impl<'a> Attempt<'a> {
         if !valid {
             return Err(Failure("DERIVED_SOURCE_CHANGED"));
         }
-        for source in &data.sources {
-            if !source.unchanged().await {
+        // Keep the job fence transaction short on multi-thousand track
+        // editions: batch filesystem checks and database writes separately.
+        for sources in data.sources.chunks(256) {
+            let sources = sources.to_vec();
+            if !tokio::task::spawn_blocking(move || sources.iter().all(VerifiedSource::matches))
+                .await
+                .map_err(io::Error::other)?
+            {
                 return Err(Failure("DERIVED_SOURCE_CHANGED"));
             }
         }
@@ -566,19 +617,49 @@ impl<'a> Attempt<'a> {
         sync_dir(self.dir.clone()).await?;
         cache::confirm_publication(
             conn,
-            self.settings,
+            self.job,
             &data.files.iter().map(|file| file.bytes).collect::<Vec<_>>(),
         )
         .await?;
-        for file in &data.files {
-            let staged = self.dir.join(file.id.to_string());
-            if Stamp::read(tokio::fs::symlink_metadata(&staged).await?)? != file.stamp {
-                return Err(Failure("DERIVED_INVALID_OUTPUT"));
-            }
-            tokio::fs::hard_link(staged, object_path(&self.settings.media, file.id)).await?;
-            sqlx::query("INSERT INTO derived_files(file_id,job_id,generation,kind,track_id,origin_ms,sha256,size_bytes) VALUES($1,$2,$3,$4,$5,$6,$7,$8)")
-                .bind(file.id).bind(self.job.job_id).bind(self.job.generation).bind(file.kind).bind(file.track)
-                .bind(file.origin).bind(&file.digest).bind(file.bytes).execute(&mut *conn).await.map_err(Error::from)?;
+        for batch in data.files.chunks(256) {
+            let paths: Vec<_> = batch
+                .iter()
+                .map(|f| {
+                    (
+                        self.dir.join(f.id.to_string()),
+                        object_path(&self.settings.media, f.id),
+                        f.stamp,
+                    )
+                })
+                .collect();
+            tokio::task::spawn_blocking(move || -> Result<()> {
+                for (staged, destination, stamp) in paths {
+                    if Stamp::read(std::fs::symlink_metadata(&staged)?)? != stamp {
+                        return Err(Failure("DERIVED_INVALID_OUTPUT"));
+                    }
+                    std::fs::hard_link(staged, destination)?;
+                }
+                Ok(())
+            })
+            .await
+            .map_err(io::Error::other)??;
+            let mut rows = sqlx::QueryBuilder::<sqlx::Postgres>::new(
+                "INSERT INTO derived_files(file_id,job_id,generation,kind,track_id,origin_ms,sha256,size_bytes) ",
+            );
+            rows.push_values(batch, |mut row, file| {
+                row.push_bind(file.id)
+                    .push_bind(self.job.job_id)
+                    .push_bind(self.job.generation)
+                    .push_bind(file.kind)
+                    .push_bind(file.track)
+                    .push_bind(file.origin)
+                    .push_bind(&file.digest)
+                    .push_bind(file.bytes);
+            });
+            rows.build()
+                .execute(&mut *conn)
+                .await
+                .map_err(Error::from)?;
         }
         sync_dir(self.settings.objects()).await?;
         self.job.check_volume(&self.settings.media).await?;
@@ -645,11 +726,20 @@ impl<'a> Attempt<'a> {
 }
 
 impl VerifiedSource {
+    fn matches(&self) -> bool {
+        match self {
+            Self::Copy { path, stamp } => std::fs::symlink_metadata(path)
+                .and_then(Stamp::read)
+                .is_ok_and(|actual| actual == *stamp),
+            Self::Original(source) => source.open().is_ok(),
+        }
+    }
+
     async fn unchanged(&self) -> bool {
-        tokio::fs::symlink_metadata(&self.path)
+        let source = self.clone();
+        tokio::task::spawn_blocking(move || source.matches())
             .await
-            .and_then(Stamp::read)
-            .is_ok_and(|stamp| stamp == self.stamp)
+            .unwrap_or(false)
     }
 }
 
@@ -734,4 +824,37 @@ fn escape(value: &str) -> String {
         escaped.push(ch);
     }
     escaped
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn input(copy: bool, duration: i64, size: i64) -> Source {
+        Source {
+            track: Uuid::new_v4(),
+            digest: vec![0; 32],
+            stream: 0,
+            offset: 0,
+            duration,
+            size,
+            copy,
+            label: None,
+        }
+    }
+
+    #[test]
+    fn large_mixed_archives_do_not_pay_for_both_remux_and_encoding() {
+        let gib = 1 << 30;
+        let tracks = [
+            input(true, 3_000_000_000, 50 * gib),
+            input(false, 30_000_000, 8 * gib),
+        ];
+        let Ok((bytes, files)) = archive_reservation(&tracks, 6416) else {
+            panic!("valid large edition")
+        };
+        assert!((53 * gib..54 * gib).contains(&bytes));
+        assert_eq!(files, 4);
+        assert!(archive_reservation(&[input(true, 1, i64::MAX)], 0).is_err());
+    }
 }

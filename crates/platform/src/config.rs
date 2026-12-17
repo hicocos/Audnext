@@ -65,6 +65,8 @@ pub struct Config {
     pub inflight: usize,
     pub waiting: usize,
     pub password_jobs: usize,
+    pub thumbnail_prebuild: bool,
+    pub thumbnail_memory_bytes: usize,
     pub body_limit: usize,
     pub retry_after: u32,
     pub access_ttl: u32,
@@ -100,6 +102,10 @@ impl Config {
             inflight: number("AB_HTTP_INFLIGHT", 64, 1, 1_000)? as usize,
             waiting: number("AB_HTTP_WAITING", 16, 0, 1_000)? as usize,
             password_jobs: number("AB_PASSWORD_JOBS", 2, 1, 32)? as usize,
+            thumbnail_prebuild: number("AB_THUMBNAIL_PREBUILD", 1, 0, 1)? == 1,
+            thumbnail_memory_bytes: number("AB_THUMBNAIL_MEMORY_MIB", 128, 0, 1024)? as usize
+                * 1024
+                * 1024,
             body_limit: number("AB_HTTP_BODY_BYTES", 262_144, 1_024, 262_144)? as usize,
             retry_after: number("AB_RETRY_AFTER_SECONDS", 1, 1, 3_600)?,
             access_ttl: number("AB_ACCESS_SECONDS", 900, 1, 900)?,

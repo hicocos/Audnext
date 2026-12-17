@@ -1,0 +1,17 @@
+<section id="explorer" aria-label="接口筛选" hidden>
+  <div class="scope">
+    <button data-scope="0" aria-pressed="true">原生 API</button>
+    <button data-scope="1" aria-pressed="false">ABS 兼容</button>
+    <a id="json" download>下载 JSON ↓</a>
+  </div>
+  <div class="filters">
+    <input id="query" type="search" aria-label="查找接口" placeholder="输入路径、操作名或中文用途" autocomplete="off">
+    <select id="method" aria-label="请求方法"><option value="">全部方法</option></select>
+    <select id="tag" aria-label="接口分类"><option value="">全部分类</option></select>
+  </div>
+  <div class="stats"><span role="status" id="count"></span><button id="clear">清空筛选</button></div>
+  <div id="operations"></div>
+  <div class="pager"><button id="prev">上一页</button><span id="page"></span><button id="next">下一页</button></div>
+</section>
+<noscript>启用 JavaScript 可筛选接口，也可直接下载下方的完整定义。</noscript>
+<script defer src="../reference.js"></script>

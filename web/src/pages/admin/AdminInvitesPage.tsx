@@ -1,3 +1,4 @@
+import { TrailPager } from "@/components/Pager";
 import { useState } from "react";
 import { Link, useSearchParams } from "react-router";
 import { ChevronRight, CircleCheck, CircleSlash, Plus, Ticket, X } from "lucide-react";
@@ -24,6 +25,7 @@ import "@/styles/invites.css";
 interface Ledger {
   items: InviteBatch[];
   next_after: string | null;
+  total_pages?: number;
   statistics: { active: number; joined: number; revoked: number; pending: number };
 }
 
@@ -296,21 +298,14 @@ export function AdminInvitesPage() {
                 )}
               </GlassCard>
             ))}
-          {(trail.length > 0 || data?.next_after) && (
-            <div className="invite-pagination">
-              {trail.length > 0 && (
-                <GlassButton size="sm" onClick={() => setTrail(trail.slice(0, -1))}>
-                  上一页
-                </GlassButton>
-              )}
-              <span>第 {trail.length + 1} 页</span>
-              {data?.next_after && (
-                <GlassButton size="sm" onClick={() => setTrail([...trail, data.next_after!])}>
-                  下一页
-                </GlassButton>
-              )}
-            </div>
-          )}
+          <TrailPager
+            label="邀请批次翻页"
+            trail={trail}
+            setTrail={setTrail}
+            busy={loading}
+            next={current?.next_after}
+            total={current?.total_pages}
+          />
         </div>
       </div>
       {(generating || resume) && (

@@ -132,7 +132,7 @@ export function ScanPolicyDialog({
             </GlassButton>
           </div>
           <p className="text-xs leading-relaxed text-[var(--ink-secondary)]">
-            每个字段从上往下取值，人工编辑和 book.json 始终优先。下次扫描生效。
+            每个字段从上往下取值，人工编辑和 book.json 始终优先。目录已标明的作者和演播者不会被音频标签覆盖。下次扫描生效。
           </p>
           <ol className="divide-y divide-[var(--glass-border-subtle)]" aria-label="识别来源">
             {priority.map((source, i) => (
@@ -192,7 +192,9 @@ export function ScanPolicyDialog({
                   </div>
                 </div>
               </div>
-              <p>第一集的标题填「科学边界」，艺术家填「刘慈欣」，专辑填「三体」。</p>
+              <p>
+                第一集的标题可填「科学边界」，专辑填「三体」。即使音频的艺术家填了「张三」，也会识别为刘慈欣著、张三演播。
+              </p>
               <p>封面和简介与音频放在一起。直接放在书库根目录的音频各自成书。</p>
             </div>
           </details>

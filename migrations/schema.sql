@@ -2901,3 +2901,493 @@ LEFT JOIN (
 -- Inspect recent candidates using this index, then check for older editions
 -- using the existing unique keys starting with item_id.
 CREATE INDEX media_versions_newest ON media_versions (created_at DESC, item_id);
+-- migration: 0050_original_audio
+-- Bind the ordered tracks of a version to read-only originals. A binding
+-- belongs to a version, never to a shared digest or to a different library.
+CREATE TABLE media_source_versions (
+    version_id uuid PRIMARY KEY REFERENCES media_versions ON DELETE CASCADE,
+    root_id uuid NOT NULL REFERENCES library_roots,
+    binding bytea NOT NULL CHECK (octet_length(binding)=32),
+    source_key uuid NOT NULL DEFAULT gen_random_uuid(),
+    unavailable boolean NOT NULL DEFAULT false
+);
+CREATE INDEX media_source_by_root ON media_source_versions(root_id);
+CREATE TABLE media_source_tracks (
+    version_id uuid NOT NULL REFERENCES media_source_versions ON DELETE CASCADE,
+    ordinal integer NOT NULL,
+    relative_path text NOT NULL CHECK (relative_path<>'' AND left(relative_path,1)<>'/'),
+    stamp text NOT NULL CHECK (stamp<>''),
+    PRIMARY KEY(version_id,ordinal),
+    FOREIGN KEY(version_id,ordinal) REFERENCES media_tracks(version_id,ordinal)
+);
+
+-- A fault in an immutable copy must not disable a separately checked original
+-- with the same SHA-256. Keep the old per-object semantics for legacy versions.
+CREATE VIEW media_track_access WITH (security_invoker=true) AS
+SELECT t.*,s.source_key,
+       CASE WHEN s.version_id IS NULL THEN c.snapshot_cache_key ELSE s.source_key END AS snapshot_cache_key,
+       coalesce(s.unavailable,c.snapshot_unavailable) AS snapshot_unavailable
+FROM media_tracks t
+JOIN media_snapshot_access c USING(sha256,size_bytes)
+LEFT JOIN media_source_versions s USING(version_id);
+
+CREATE OR REPLACE VIEW media_version_snapshot_states WITH (security_invoker=true) AS
+SELECT s.version_id, CASE WHEN s.unavailable THEN 'faulted' ELSE 'installed' END AS state
+FROM media_source_versions s
+UNION ALL
+SELECT v.version_id,
+       CASE problems.severity
+           WHEN 3 THEN 'faulted'
+           WHEN 2 THEN 'uninstalled'
+           WHEN 1 THEN 'unknown'
+           ELSE 'installed'
+       END AS state
+FROM media_versions v
+LEFT JOIN (
+    SELECT t.version_id, max(issue.severity) AS severity
+    FROM (
+        SELECT DISTINCT sha256, size_bytes, 3 AS severity FROM version_snapshot_faults
+        UNION ALL
+        SELECT sha256, size_bytes, CASE WHEN snapshot_installed IS FALSE THEN 2 ELSE 1 END
+        FROM media_contents WHERE snapshot_installed IS NOT TRUE
+    ) issue JOIN media_tracks t USING (sha256, size_bytes)
+    -- Do not aggregate source-only catalogs on every home page request.
+    WHERE EXISTS (SELECT FROM media_versions x WHERE NOT EXISTS (
+        SELECT FROM media_source_versions y WHERE y.version_id=x.version_id))
+      AND NOT EXISTS (SELECT FROM media_source_versions y WHERE y.version_id=t.version_id)
+    GROUP BY t.version_id
+) problems USING (version_id)
+WHERE NOT EXISTS (SELECT FROM media_source_versions s WHERE s.version_id=v.version_id);
+
+-- Keep counters independent of the bounded size of an enumeration page.
+ALTER TABLE scan_inventory_work ALTER COLUMN entries TYPE bigint, ALTER COLUMN slices TYPE bigint;
+-- Store per-directory totals in the same transaction as every page.
+-- A new library must not depend on autovacuum collecting planner statistics
+-- before the scanner can identify which directories contain audio.
+ALTER TABLE scan_inventory_dirs ALTER COLUMN entries TYPE bigint,
+    ADD COLUMN track_count bigint NOT NULL DEFAULT 0 CHECK (track_count >= 0);
+UPDATE scan_inventory_dirs d SET track_count=found.n
+FROM (SELECT dir_id,count(*) AS n FROM scan_inventory_tracks GROUP BY dir_id) found
+WHERE found.dir_id=d.dir_id;
+ALTER TABLE scan_inventory_dirs DROP CONSTRAINT scan_inventory_dirs_depth_check,
+    ADD CONSTRAINT scan_inventory_dirs_depth_check CHECK (depth >= 0);
+ALTER TABLE scan_runs ALTER COLUMN walked_entries TYPE bigint, ALTER COLUMN inventory_slices TYPE bigint,
+    ALTER COLUMN reused_entries TYPE bigint;
+-- migration: 0051_collection_members
+-- Web editors can send just the visible slice they are changing. Retain
+-- the order, revision and access semantics of already saved collections.
+ALTER TABLE user_collections DROP CONSTRAINT user_collections_item_ids_check;
+-- migration: 0052_entity_avatars
+-- A named entity is stable across scans and distinct for each role.
+-- Keep these manual images separate from both book covers and account photos.
+CREATE TABLE entity_avatars (
+    entity_id uuid PRIMARY KEY REFERENCES named_entities ON DELETE CASCADE,
+    avatar_id uuid NOT NULL UNIQUE DEFAULT gen_random_uuid(),
+    jpeg bytea CHECK (octet_length(jpeg) BETWEEN 1 AND 131072),
+    image_url text CHECK (image_url LIKE 'https://%'),
+    CHECK (num_nonnulls(jpeg, image_url) = 1)
+);
+-- migration: 0053_avatar_search
+-- The operator opts in separately for each site. Only a submitted person
+-- search contacts a provider. Enabling the feature never queues a job.
+INSERT INTO builtin_plugins (id) VALUES ('avatar-search');
+-- migration: 0054_media_policy_packages
+-- Existing catalog packages retain their original manifests and digests.
+ALTER TABLE plugin_packages DROP CONSTRAINT plugin_packages_check,
+    ADD CONSTRAINT plugin_packages_check CHECK (
+        jsonb_typeof(manifest) = 'object' AND manifest->>'id' IS NOT DISTINCT FROM id
+        AND octet_length(manifest::text) <= 32768
+        AND (manifest->'schema_version' IS NOT DISTINCT FROM '1'::jsonb OR
+            (manifest->'schema_version' IS NOT DISTINCT FROM '2'::jsonb
+             AND jsonb_typeof(manifest->'media') IS NOT DISTINCT FROM 'object'
+             AND manifest->'permissions' IS NOT DISTINCT FROM '["media.restrict"]'::jsonb))),
+    ADD COLUMN settings jsonb NOT NULL DEFAULT '{}'::jsonb
+        CHECK (jsonb_typeof(settings) = 'object' AND octet_length(settings::text) <= 8192);
+CREATE UNIQUE INDEX plugin_packages_media_active ON plugin_packages ((true))
+    WHERE enabled AND manifest->'schema_version' = '2'::jsonb;
+
+-- Rows from earlier releases have no trustworthy channel. They can sync
+-- progress as before, but will be retired on first policy activation.
+ALTER TABLE playback_sessions ADD COLUMN media_channel text CHECK (
+    media_channel IN ('web','app','bound_app','audiobookshelf'));
+ALTER TABLE download_leases ADD COLUMN media_channel text CHECK (
+    media_channel IN ('web','public_api','app','bound_app'));
+-- migration: 0055_telegram_bot
+-- This integration is private to a single operator. There is no web session,
+-- device credential, chat transcript or plaintext bot token in this table.
+INSERT INTO builtin_plugins (id) VALUES ('telegram-bot');
+CREATE TABLE telegram_settings (
+    singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
+    revision bigint NOT NULL DEFAULT 1 CHECK (revision BETWEEN 1 AND 9007199254740991),
+    owner_id uuid REFERENCES users,
+    chat_id bigint CHECK (chat_id BETWEEN 1 AND 4503599627370495),
+    bot_id bigint CHECK (bot_id BETWEEN 1 AND 4503599627370495),
+    username text CHECK (username ~ '^[a-zA-Z0-9_]{1,64}$'),
+    token_ciphertext bytea CHECK (octet_length(token_ciphertext) BETWEEN 48 AND 256),
+    CHECK (num_nonnulls(owner_id,chat_id,bot_id,username,token_ciphertext) IN (0,5)),
+    allow_writes boolean NOT NULL DEFAULT false,
+    time_zone text NOT NULL DEFAULT 'Asia/Shanghai' CHECK (char_length(time_zone) BETWEEN 1 AND 64),
+    digest_minute integer CHECK (digest_minute BETWEEN 0 AND 1439),
+    notify_new boolean NOT NULL DEFAULT false,
+    notify_updates boolean NOT NULL DEFAULT false,
+    notify_failures boolean NOT NULL DEFAULT false,
+    enabled_at timestamptz,
+    digest_after timestamptz,
+    notice_since timestamptz,
+    test_after timestamptz,
+    -- Fence competing API processes without holding a connection during I/O.
+    poller uuid,
+    lease_until timestamptz,
+    next_update bigint CHECK (next_update >= 0),
+    last_poll_at timestamptz,
+    last_update_at timestamptz,
+    last_command_at timestamptz,
+    last_sent_at timestamptz,
+    last_failure_at timestamptz,
+    last_error text CHECK (last_error ~ '^[a-z_]{1,40}$'),
+    retry_at timestamptz,
+    commands bigint NOT NULL DEFAULT 0 CHECK (commands>=0),
+    sent bigint NOT NULL DEFAULT 0 CHECK (sent>=0),
+    quiz_round jsonb CHECK (octet_length(quiz_round::text)<=512),
+    quiz_played bigint NOT NULL DEFAULT 0 CHECK (quiz_played>=0),
+    quiz_won bigint NOT NULL DEFAULT 0 CHECK (quiz_won BETWEEN 0 AND quiz_played),
+    quiz_streak bigint NOT NULL DEFAULT 0 CHECK (quiz_streak BETWEEN 0 AND quiz_won)
+);
+INSERT INTO telegram_settings DEFAULT VALUES;
+-- migration: 0056_telegram_accounts
+-- A registration draft belongs to one private Telegram chat. Store hashes only for
+-- short-lived invitation, binding and browser secrets. A completed row can never start a session.
+CREATE TABLE telegram_registrations (
+    bot_id bigint NOT NULL CHECK (bot_id BETWEEN 1 AND 4503599627370495),
+    chat_id bigint NOT NULL CHECK (chat_id BETWEEN 1 AND 4503599627370495),
+    flow_id uuid NOT NULL UNIQUE DEFAULT gen_random_uuid(),
+    stage text NOT NULL CHECK (stage IN ('invite','username','password','bind','complete')),
+    invite_hash bytea CHECK (octet_length(invite_hash)=32),
+    username text CHECK (char_length(username) BETWEEN 6 AND 128),
+    ticket_hash bytea UNIQUE CHECK (octet_length(ticket_hash)=32),
+    code_hash bytea UNIQUE CHECK (octet_length(code_hash)=32),
+    expires_at timestamptz NOT NULL,
+    user_id uuid UNIQUE REFERENCES users ON DELETE CASCADE,
+    registered_at timestamptz,
+    created_here boolean NOT NULL DEFAULT false,
+    notify_after timestamptz,
+    notify_attempts smallint NOT NULL DEFAULT 0 CHECK (notify_attempts BETWEEN 0 AND 4),
+    PRIMARY KEY(bot_id,chat_id),
+    CHECK ((stage='password')=(ticket_hash IS NOT NULL)),
+    CHECK ((stage='bind')=(code_hash IS NOT NULL)),
+    CHECK ((stage='password')=(username IS NOT NULL)),
+    CHECK ((stage='complete')=(user_id IS NOT NULL)),
+    CHECK ((stage='complete')=(registered_at IS NOT NULL)),
+    CHECK (stage<>'complete' OR invite_hash IS NULL),
+    CHECK (notify_after IS NULL OR user_id IS NOT NULL)
+);
+CREATE INDEX telegram_draft_expiry ON telegram_registrations(expires_at) WHERE user_id IS NULL;
+CREATE INDEX telegram_pending_receipts ON telegram_registrations(notify_after) WHERE notify_after IS NOT NULL;
+
+-- Keep erasure effective even if the Telegram integration is disabled.
+CREATE FUNCTION erase_telegram_registration() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public,pg_temp AS $$
+BEGIN
+    DELETE FROM telegram_registrations WHERE user_id=NEW.user_id;
+    RETURN NEW;
+END
+$$;
+REVOKE ALL ON FUNCTION erase_telegram_registration() FROM PUBLIC;
+CREATE TRIGGER erase_telegram_registration AFTER UPDATE OF erased_at ON users
+    FOR EACH ROW WHEN (NEW.erased_at IS NOT NULL) EXECUTE FUNCTION erase_telegram_registration();
+
+-- This is an account policy. Migrating the former private integration must
+-- never opt a site into freezing its readers. Keep the original AEAD context.
+DELETE FROM builtin_plugins WHERE id='telegram-bot';
+ALTER TABLE telegram_settings ADD COLUMN enabled boolean NOT NULL DEFAULT false;
+ALTER TABLE telegram_settings ADD CONSTRAINT telegram_enabled_has_credentials
+    CHECK (NOT enabled OR (token_ciphertext IS NOT NULL AND enabled_at IS NOT NULL));
+UPDATE telegram_settings SET revision=revision+1,poller=NULL,lease_until=NULL,enabled_at=NULL,
+    last_poll_at=NULL,last_error=NULL,last_failure_at=NULL,retry_at=NULL,last_command_at=NULL,
+    last_sent_at=NULL,commands=0,sent=0,test_after=NULL;
+ALTER TABLE telegram_settings
+    DROP COLUMN allow_writes, DROP COLUMN time_zone, DROP COLUMN digest_minute,
+    DROP COLUMN notify_new, DROP COLUMN notify_updates, DROP COLUMN notify_failures,
+    DROP COLUMN digest_after, DROP COLUMN notice_since, DROP COLUMN quiz_round,
+    DROP COLUMN quiz_played, DROP COLUMN quiz_won, DROP COLUMN quiz_streak;
+COMMENT ON COLUMN telegram_settings.chat_id IS 'AEAD context for the stored bot token, never a reader identity or an automatic binding';
+
+-- Every access/refresh transport observes the same policy. Missing settings
+-- must fail closed for readers. Operators retain the recovery path.
+CREATE FUNCTION telegram_access_allowed(reader uuid) RETURNS boolean
+LANGUAGE sql STABLE SECURITY INVOKER SET search_path=pg_catalog,public,pg_temp AS $$
+    SELECT EXISTS (
+        SELECT FROM telegram_settings t WHERE singleton AND (NOT t.enabled OR EXISTS (
+            SELECT FROM telegram_registrations b WHERE b.user_id=reader AND b.bot_id=t.bot_id
+        ))
+    )
+$$;
+REVOKE ALL ON FUNCTION telegram_access_allowed(uuid) FROM PUBLIC;
+-- migration: 0057_telegram_self_service
+-- Null uses the built-in menu and never opts a reader into reminders.
+ALTER TABLE telegram_settings ADD COLUMN menu jsonb
+    CHECK (jsonb_typeof(menu)='object' AND octet_length(menu::text)<=32768);
+ALTER TABLE telegram_registrations
+    ADD COLUMN expiry_opt_in boolean NOT NULL DEFAULT false,
+    ADD COLUMN reminded_for timestamptz,
+    ADD CONSTRAINT telegram_reminder_requires_binding
+        CHECK (user_id IS NOT NULL OR (NOT expiry_opt_in AND reminded_for IS NULL));
+CREATE INDEX telegram_expiry_subscribers ON telegram_registrations(bot_id,user_id) WHERE expiry_opt_in;
+
+-- A confirmation is scoped to the live binding, price, term and current expiry.
+-- Issuing another one supersedes the first. An unbind removes it immediately.
+CREATE TABLE telegram_renewals (
+    flow_id uuid PRIMARY KEY REFERENCES telegram_registrations(flow_id) ON DELETE CASCADE,
+    confirmation uuid UNIQUE NOT NULL DEFAULT gen_random_uuid(),
+    days integer NOT NULL CHECK (days BETWEEN 1 AND 3650),
+    price bigint NOT NULL CHECK (price BETWEEN 1 AND 9007199254740991),
+    membership_expires_at timestamptz NOT NULL,
+    valid_until timestamptz NOT NULL DEFAULT (now()+interval '5 minutes')
+);
+CREATE INDEX telegram_confirmation_expiry ON telegram_renewals(valid_until);
+
+-- At most one ten-minute game per binding. No titles, chat text or permanent
+-- scores. A digest lets us discard a question if its metadata has changed.
+CREATE TABLE telegram_quizzes (
+    flow_id uuid PRIMARY KEY REFERENCES telegram_registrations(flow_id) ON DELETE CASCADE,
+    question uuid UNIQUE NOT NULL DEFAULT gen_random_uuid(),
+    choices uuid[] NOT NULL CHECK (cardinality(choices)=3),
+    clues uuid[] NOT NULL CHECK (cardinality(clues) BETWEEN 1 AND 5),
+    fingerprint bytea NOT NULL CHECK (octet_length(fingerprint)=32),
+    score smallint NOT NULL CHECK (score>=0 AND score<cardinality(clues)),
+    valid_until timestamptz NOT NULL DEFAULT (now()+interval '10 minutes')
+);
+CREATE INDEX telegram_quiz_expiry ON telegram_quizzes(valid_until);
+-- migration: 0058_scan_automation
+-- A change is a hint, never proof of coverage. Keep it outside the work
+-- queue until it is stable so that it cannot block a manual request.
+CREATE TABLE scan_automation (
+    singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
+    revision bigint NOT NULL DEFAULT 1 CHECK (revision BETWEEN 1 AND 9007199254740991),
+    enabled boolean NOT NULL DEFAULT true,
+    debounce_seconds integer NOT NULL DEFAULT 60 CHECK (debounce_seconds BETWEEN 1 AND 3600),
+    reconcile_seconds integer CHECK (reconcile_seconds BETWEEN 5 AND 86400),
+    local_scans boolean NOT NULL DEFAULT true
+);
+INSERT INTO scan_automation DEFAULT VALUES;
+ALTER TABLE scan_workers ADD COLUMN reconcile_seconds integer NOT NULL DEFAULT 0
+    CHECK (reconcile_seconds BETWEEN 0 AND 86400);
+
+-- The empty path requests a complete root check. A hash avoids the btree
+-- size limit on deep multibyte paths. All path comparisons are bytewise.
+CREATE TABLE scan_changes (
+    root_id uuid NOT NULL REFERENCES library_roots ON DELETE CASCADE,
+    path text NOT NULL COLLATE "C" CHECK (octet_length(path)<=4096),
+    path_hash bytea NOT NULL,
+    first_seen timestamptz NOT NULL DEFAULT statement_timestamp(),
+    changed_at timestamptz NOT NULL DEFAULT statement_timestamp(),
+    not_before timestamptz,
+    deferrals smallint NOT NULL DEFAULT 0 CHECK (deferrals BETWEEN 0 AND 3),
+    PRIMARY KEY (root_id,path_hash),
+    CHECK (path_hash=sha256(convert_to(path,'UTF8')))
+);
+ALTER TABLE scan_jobs
+    ADD COLUMN local_paths text[] CHECK (local_paths IS NULL OR
+        (automatic AND target_root_id IS NOT NULL AND cardinality(local_paths) BETWEEN 1 AND 64)),
+    ADD COLUMN deferrals smallint NOT NULL DEFAULT 0 CHECK (deferrals BETWEEN 0 AND 3),
+    ADD COLUMN reconciled_by uuid REFERENCES scan_jobs,
+    DROP CONSTRAINT scan_jobs_state_check,
+    ADD CONSTRAINT scan_jobs_state_check CHECK (
+        state IN ('queued','running','retry_wait','succeeded','failed','cancel_requested','cancelled')
+        OR (automatic AND state='deferred'));
+ALTER TABLE scan_attempts DROP CONSTRAINT scan_attempts_outcome_check,
+    ADD CONSTRAINT scan_attempts_outcome_check CHECK (
+        outcome IN ('succeeded','failed','expired','cancelled','deferred'));
+CREATE INDEX scan_jobs_unresolved_coverage ON scan_jobs(library_id,ended_at)
+    WHERE automatic AND state='failed' AND error_code='COVERAGE_INTERRUPTED' AND reconciled_by IS NULL;
+
+-- No filenames or absolute paths are exposed to status readers.
+CREATE VIEW scan_change_status AS
+    WITH hints AS (
+        SELECT c.*,a.local_scans,greatest(c.not_before,
+            c.changed_at+a.debounce_seconds*interval '1 second') AS ready_at
+        FROM scan_changes c CROSS JOIN scan_automation a
+    )
+    SELECT root_id,count(*) AS pending_paths,min(first_seen) AS pending_since,
+           max(changed_at) AS last_change_at,max(deferrals) AS deferrals,
+           CASE WHEN local_scans THEN greatest(min(ready_at) FILTER (WHERE path<>''),
+                                                max(ready_at) FILTER (WHERE path=''))
+                ELSE max(ready_at) END AS next_check_at
+    FROM hints GROUP BY root_id,local_scans;
+CREATE VIEW scan_cleanup_status AS
+    SELECT count(*) AS pending_runs,coalesce(sum(w.entries),0) AS pending_entries,
+           min(j.ended_at) AS oldest_ended_at
+    FROM scan_inventory_work w JOIN scan_jobs j USING(job_id)
+    WHERE j.state IN ('succeeded','failed','cancelled','deferred');
+-- migration: 0059_telegram_community
+-- A missing community policy never opts an existing installation into enforcement.
+-- This suspension belongs to a binding, not to users.disabled_at or a membership term.
+ALTER TABLE telegram_settings ADD COLUMN community jsonb
+    CHECK (jsonb_typeof(community)='object' AND octet_length(community::text)<=8192);
+ALTER TABLE telegram_registrations
+    ADD COLUMN community_verified_at timestamptz,
+    ADD COLUMN community_checked_at timestamptz,
+    ADD COLUMN community_next_at timestamptz,
+    ADD COLUMN community_failed_at timestamptz,
+    ADD COLUMN community_missing smallint NOT NULL DEFAULT 0 CHECK (community_missing BETWEEN 0 AND 3),
+    ADD COLUMN community_frozen_at timestamptz,
+    ADD COLUMN community_delete_at timestamptz,
+    ADD CONSTRAINT community_freeze_has_cause CHECK (
+        (community_frozen_at IS NULL)=(community_missing=0)
+        AND (community_frozen_at IS NULL OR user_id IS NOT NULL)
+        AND (community_delete_at IS NULL OR (community_verified_at IS NOT NULL
+            AND community_frozen_at IS NOT NULL AND community_delete_at>community_frozen_at)));
+CREATE INDEX telegram_community_due ON telegram_registrations(bot_id,community_next_at,flow_id)
+    WHERE community_next_at IS NOT NULL;
+CREATE INDEX telegram_community_frozen ON telegram_registrations(bot_id,community_delete_at)
+    WHERE community_frozen_at IS NOT NULL;
+
+CREATE OR REPLACE FUNCTION telegram_access_allowed(reader uuid) RETURNS boolean
+LANGUAGE sql STABLE SECURITY INVOKER SET search_path=pg_catalog,public,pg_temp AS $$
+    SELECT EXISTS (
+        SELECT FROM telegram_settings t WHERE singleton AND (NOT t.enabled OR EXISTS (
+            SELECT FROM telegram_registrations b WHERE b.user_id=reader AND b.bot_id=t.bot_id
+                AND b.community_frozen_at IS NULL
+        ))
+    )
+$$;
+
+-- Never expose erase_reader_account directly to the API. Require a current policy,
+-- the exact binding and due date, and a successful check *after* the deadline.
+CREATE FUNCTION erase_departed_telegram_reader(binding uuid, observed_revision bigint, deadline timestamptz)
+RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public,pg_temp AS $$
+DECLARE
+    subject uuid;
+    bot bigint;
+    days integer;
+    required_mask integer;
+BEGIN
+    SELECT bot_id,(community->>'delete_after_days')::integer,
+        CASE WHEN community#>>'{channel,enabled}'='true' THEN 1 ELSE 0 END
+        + CASE WHEN community#>>'{group,enabled}'='true' THEN 2 ELSE 0 END
+    INTO bot,days,required_mask FROM telegram_settings
+    WHERE singleton AND enabled AND revision=observed_revision FOR SHARE;
+    IF NOT FOUND OR days IS NULL OR days NOT BETWEEN 1 AND 90 OR required_mask=0 THEN RETURN false; END IF;
+    SELECT u.user_id INTO subject FROM users u JOIN telegram_registrations b USING(user_id)
+    WHERE b.flow_id=binding AND b.bot_id=bot AND NOT u.is_operator AND u.erased_at IS NULL
+      AND u.disabled_at IS NULL FOR NO KEY UPDATE OF u;
+    IF NOT FOUND THEN RETURN false; END IF;
+    PERFORM 1 FROM telegram_registrations WHERE flow_id=binding AND user_id=subject
+        AND bot_id=bot AND (community_missing & required_mask)<>0
+        AND registered_at<=community_verified_at AND community_verified_at<=community_frozen_at
+        AND community_delete_at=deadline AND deadline<=clock_timestamp()
+        AND community_frozen_at+make_interval(hours=>days*24)<=deadline
+        AND community_checked_at>=deadline AND community_failed_at IS NULL
+        AND community_checked_at BETWEEN clock_timestamp()-interval '15 seconds' AND clock_timestamp()
+        FOR UPDATE;
+    IF NOT FOUND THEN RETURN false; END IF;
+    UPDATE users SET closure_decided_at=clock_timestamp() WHERE user_id=subject;
+    PERFORM erase_reader_account(subject);
+    INSERT INTO account_events(subject,action,details)
+        VALUES(subject,'telegram_departure_erased',jsonb_build_object('days',days));
+    RETURN true;
+END $$;
+REVOKE ALL ON FUNCTION erase_departed_telegram_reader(uuid,bigint,timestamptz) FROM PUBLIC;
+-- migration: 0060_abs_reader
+-- ABS names an empty playlist's library explicitly. Native collections can
+-- still span libraries and keep using the same ordered members and revision.
+ALTER TABLE user_collections
+    ADD COLUMN playlist_library_id uuid REFERENCES libraries ON DELETE SET NULL,
+    ADD COLUMN description text CHECK (char_length(description) <= 2048),
+    ADD COLUMN created_at timestamptz NOT NULL DEFAULT now(),
+    ADD COLUMN updated_at timestamptz NOT NULL DEFAULT now();
+
+CREATE FUNCTION stamp_collection_update() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    NEW.updated_at=clock_timestamp();
+    RETURN NEW;
+END $$;
+CREATE TRIGGER collection_updated BEFORE UPDATE OF revision ON user_collections
+    FOR EACH ROW EXECUTE FUNCTION stamp_collection_update();
+
+-- Keep createdAt stable across edits, including edits through the native API.
+ALTER TABLE user_bookmarks ADD COLUMN created_at timestamptz;
+UPDATE user_bookmarks SET created_at=updated_at;
+ALTER TABLE user_bookmarks ALTER COLUMN created_at SET DEFAULT now(),
+    ALTER COLUMN created_at SET NOT NULL;
+
+ALTER TABLE download_leases DROP CONSTRAINT download_leases_media_channel_check,
+    ADD CONSTRAINT download_leases_media_channel_check CHECK (
+        media_channel IN ('web','public_api','app','bound_app','audiobookshelf'));
+-- migration: 0061_abs_listening
+-- A reset must have a timestamp too, so a delayed offline session cannot
+-- silently repopulate a position that the reader deliberately cleared.
+ALTER TABLE user_progress ADD COLUMN started_at timestamptz;
+UPDATE user_progress p SET started_at=least(p.last_confirmed_at,(
+    SELECT min(e.committed_at) FROM playback_events e
+    WHERE e.user_id=p.user_id AND e.item_id=p.item_id AND e.entry IS NOT NULL AND NOT e.hidden_from_history
+)) WHERE p.position IS NOT NULL;
+CREATE FUNCTION stamp_progress_history() RETURNS trigger LANGUAGE plpgsql
+SET search_path=pg_catalog,public AS $$
+BEGIN
+    IF NEW.position IS NULL THEN
+        NEW.started_at=NULL;
+        NEW.last_confirmed_at=statement_timestamp();
+    ELSIF TG_OP='INSERT' OR OLD.position IS NULL OR OLD.started_at IS NULL THEN
+        NEW.started_at=statement_timestamp();
+    END IF;
+    RETURN NEW;
+END $$;
+CREATE TRIGGER progress_history_stamp BEFORE INSERT OR UPDATE OF position ON user_progress
+    FOR EACH ROW EXECUTE FUNCTION stamp_progress_history();
+
+-- Seek to a position without sorting every track in a long audiobook.
+CREATE INDEX media_tracks_by_offset ON media_tracks (version_id,offset_ms);
+-- A series preference is separate from the native per-item hidden revision.
+CREATE TABLE abs_hidden_series (
+    user_id uuid NOT NULL REFERENCES users,
+    entity_id uuid NOT NULL REFERENCES named_entities ON DELETE CASCADE,
+    PRIMARY KEY (user_id,entity_id)
+);
+-- Store offline history separately from trusted playback events. Client clocks
+-- and claimed listening time must never award membership points.
+CREATE TABLE abs_local_sessions (
+    user_id uuid NOT NULL REFERENCES users,
+    local_id text NOT NULL CHECK (char_length(local_id) BETWEEN 1 AND 128),
+    item_id uuid NOT NULL REFERENCES catalog_items,
+    version_id uuid NOT NULL,
+    started_at timestamptz NOT NULL,
+    updated_at timestamptz NOT NULL,
+    start_ms bigint NOT NULL CHECK (start_ms >= 0),
+    book_ms bigint NOT NULL CHECK (book_ms >= 0),
+    listened_ms bigint NOT NULL CHECK (listened_ms >= 0),
+    PRIMARY KEY (user_id,local_id),
+    FOREIGN KEY (item_id,version_id) REFERENCES media_versions(item_id,version_id),
+    CHECK (updated_at >= started_at)
+);
+CREATE INDEX abs_local_history ON abs_local_sessions(user_id,updated_at DESC,local_id);
+CREATE FUNCTION erase_abs_listening() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER
+SET search_path=pg_catalog,public,pg_temp AS $$
+BEGIN
+    DELETE FROM abs_hidden_series WHERE user_id=NEW.user_id;
+    DELETE FROM abs_local_sessions WHERE user_id=NEW.user_id;
+    RETURN NEW;
+END $$;
+REVOKE ALL ON FUNCTION erase_abs_listening() FROM PUBLIC;
+CREATE TRIGGER abs_listening_erasure AFTER UPDATE OF erased_at ON users
+    FOR EACH ROW WHEN (OLD.erased_at IS NULL AND NEW.erased_at IS NOT NULL)
+    EXECUTE FUNCTION erase_abs_listening();
+
+ALTER TABLE user_completion ADD COLUMN finished_at timestamptz;
+UPDATE user_completion c SET finished_at=p.last_confirmed_at FROM user_progress p
+    WHERE c.completed AND c.user_id=p.user_id AND c.item_id=p.item_id;
+CREATE FUNCTION stamp_book_completion() RETURNS trigger LANGUAGE plpgsql
+SET search_path=pg_catalog,public AS $$
+BEGIN
+    NEW.finished_at=CASE WHEN NEW.completed THEN
+         CASE WHEN TG_OP='UPDATE' AND OLD.completed THEN coalesce(OLD.finished_at,statement_timestamp())
+              ELSE statement_timestamp() END END;
+    RETURN NEW;
+END $$;
+CREATE TRIGGER completion_stamp BEFORE INSERT OR UPDATE OF completed ON user_completion
+    FOR EACH ROW EXECUTE FUNCTION stamp_book_completion();
+
+-- One authorized archive can occupy several per-book reservations. Nginx
+-- reports its completion once; the observer releases all of them together.
+ALTER TABLE download_transfers DROP CONSTRAINT download_transfers_pkey,
+    ADD PRIMARY KEY (request_id,version_id);

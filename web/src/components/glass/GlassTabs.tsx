@@ -5,6 +5,7 @@ import clsx from "clsx";
 export interface GlassTabItem<T extends string = string> {
   value: T;
   label: string;
+  compactLabel?: string;
   icon?: ReactNode;
   badge?: string | number;
 }
@@ -51,6 +52,7 @@ export function GlassTabs<T extends string>({
         <button
           type="button"
           key={item.value}
+          aria-label={item.compactLabel ? item.label : undefined}
           aria-pressed={item.value === value}
           onClick={() => onChange(item.value)}
           onKeyDown={(event) => {
@@ -72,7 +74,14 @@ export function GlassTabs<T extends string>({
           )}
         >
           {item.icon}
-          {item.label}
+          {item.compactLabel ? (
+            <>
+              <span className="tabs-label">{item.label}</span>
+              <span className="tabs-compact hidden">{item.compactLabel}</span>
+            </>
+          ) : (
+            item.label
+          )}
           {item.badge !== undefined && (
             <span className="rounded-full bg-[var(--accent-soft)] px-1.5 py-0.5 text-xs tabular-nums">
               {item.badge}

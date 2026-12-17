@@ -57,8 +57,7 @@
   }
 }
 
-:root[data-theme="dark"],
-.reader-shell[data-page="book"] {
+:root[data-theme="dark"] {
   color-scheme: dark;
   --canvas-bg: #0c1517;
   --canvas-bg-2: #142225;
@@ -324,7 +323,7 @@
     --glass-bg: var(--paper);
     --glass-bg-strong: var(--paper);
   }
-  :is(.liquid-dock-shell, .toast-note, .toast-tools > button, .liquid-popup, .liquid-dock-fixed nav) {
+  :is(.liquid-dock-shell, .toast-note, .toast-clear, .liquid-popup, .liquid-dock-fixed nav) {
     -webkit-backdrop-filter: none;
     backdrop-filter: none;
   }

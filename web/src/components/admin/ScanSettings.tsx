@@ -1,3 +1,4 @@
+import { PendingScan, ScanAutomationButton } from "./ScanAutomation";
 import { useEffect, useRef, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router";
 import {
@@ -30,8 +31,9 @@ import { LoadError } from "@/components/ReaderState";
 import { DirectoryPicker, type Binding } from "./DirectoryPicker";
 import { ScanPolicyDialog } from "./ScanPolicyDialog";
 
-function timeFor(root: ScanRoot) {
-  return root.reconciled_at ? "上次扫描 " + formatShortDateTime(root.reconciled_at) : "尚未扫描";
+function timeFor(root: ScanRoot, active: boolean) {
+  if (root.reconciled_at) return "上次目录核对 " + formatShortDateTime(root.reconciled_at);
+  return active || root.item_count > 0 ? "首次扫描尚未完成" : "尚未扫描";
 }
 
 function rootLabel(root: ScanRoot, roots: ScanRoot[]) {
@@ -136,6 +138,7 @@ export function ScanSettings({
   const missingRoot = rootId && !selectedRoot && !!roots.data;
   const issue = params.get("library") === library?.library_id ? params.get("issue") : null;
   const affected = (root: ScanRoot) =>
+    (issue === "waiting" && !!root.pending) ||
     (issue === "offline" && root.availability === "offline") ||
     (issue === "interrupted" && root.coverage === "interrupted");
   // Surface the affected directories without silently narrowing the scan scope.
@@ -159,9 +162,10 @@ export function ScanSettings({
     setRootId("");
     setMode("incremental");
   };
-  useVisibleRefresh(!!job && !busy && !picker && !details, () => {
-    if (!roots.loading) roots.reload();
-  }, 4500);
+  const waiting = bound.some((root) => !!root.pending);
+  useVisibleRefresh(!!bound.length && !busy && !picker && !details && !settings && !detach, () => {
+    if (!roots.loading && !document.querySelector("dialog[open]")) roots.reload();
+  }, waiting || job ? 4500 : 15000, { onFocus: true, minInterval: 3000 });
   function boundDirectory(binding: Binding) {
     setPicker(undefined);
     setSelected(binding.library_id);
@@ -368,7 +372,7 @@ export function ScanSettings({
                     {root.availability === "offline" ? (
                       <GlassBadge tone="danger">离线</GlassBadge>
                     ) : root.coverage === "interrupted" ? (
-                      <GlassBadge tone="warning">扫描中断</GlassBadge>
+                      <GlassBadge tone="warning">上次扫描中断</GlassBadge>
                     ) : (
                       <GlassBadge tone="success">
                         <CheckCircle2 size={13} />
@@ -401,8 +405,10 @@ export function ScanSettings({
                     </div>
                   </div>
                   <DirectoryPath path={root.path} />
+                  <PendingScan root={root} automatic={roots.data?.automatic} />
                   <p className="mt-1 text-[.78rem] leading-relaxed text-[var(--ink-muted)]">
-                    {timeFor(root)} · <span className="inline-block">{root.item_count} 条入库记录</span>
+                    {timeFor(root, !!job && bound.length === 1)} ·{" "}
+                    <span className="inline-block">{root.item_count.toLocaleString("zh-CN")} 条入库记录</span>
                   </p>
                 </section>
               ))}
@@ -414,6 +420,7 @@ export function ScanSettings({
           {isAdmin ? "新建书库并绑定服务器目录后，即可扫描入库。" : "当前账号没有管理书库目录的权限。"}
         </p>
       )}
+      {isAdmin && !close && <ScanAutomationButton active={roots.data?.automatic} onSaved={roots.reload} />}
       {picker && (
         <DirectoryPicker
           library={picker === "existing" ? library : undefined}

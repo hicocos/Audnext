@@ -15,7 +15,9 @@ use super::{
     reading::{Media, SourceLayout},
 };
 
-const ROW_LIMIT: usize = 512;
+// This bounds a write batch and receipt prefetch, never the number of
+// records a book or account may have.
+const ROW_BATCH: usize = 512;
 
 pub(super) async fn lock_accounts(conn: &mut PgConnection, map: &Mapping) -> Result<(), pg::Error> {
     if !map.users.is_empty() {
@@ -163,7 +165,6 @@ pub(super) async fn inspect(
         receipts,
         inserts: Vec::new(),
     };
-    let mut remaining = ROW_LIMIT;
     for user in &bundle.users {
         let rows = user.for_item(book.id);
         let Some(&uid) = map.users.get(&user.id) else {
@@ -177,11 +178,6 @@ pub(super) async fn inspect(
             results.push(json!({"source_user":user.id,"target_user":uid,"outcome":"conflict","reason":reason}));
             continue;
         }
-        if rows.len() > remaining {
-            results.push(json!({"source_user":user.id, "outcome":"failed", "reason":"SOURCE_LISTENING_ROW_LIMIT"}));
-            continue;
-        }
-        remaining -= rows.len();
         if write && !account.bound {
             sqlx::query("INSERT INTO abs_import_users VALUES($1,$2,$3) ON CONFLICT DO NOTHING")
                 .bind(bundle.source_instance)
@@ -487,7 +483,7 @@ async fn record<'a>(
     });
     // Only a freshly inserted book is guaranteed to have no local records.
     // On an existing book the next row may need to see this bookmark receipt.
-    if !target.new_item {
+    if !target.new_item || batch.inserts.len() >= ROW_BATCH {
         batch.flush(conn).await?;
     }
     evidence["position"] = json!(position);
@@ -595,10 +591,10 @@ async fn book_receipts(
     .bind(bundle.source_instance)
     .bind(users)
     .bind(item)
-    .bind(ROW_LIMIT as i64 + 1)
+    .bind(ROW_BATCH as i64 + 1)
     .fetch_all(conn)
     .await?;
-    if rows.len() > ROW_LIMIT {
+    if rows.len() > ROW_BATCH {
         return Ok(None);
     }
     Ok(Some(

@@ -19,6 +19,7 @@ use super::{
     auth::Api,
     books::{Receipt, input, path_id},
     media,
+    media_access::{self, Channel},
 };
 use crate::{
     derived::store as derived,
@@ -98,25 +99,6 @@ async fn require_playback_channel(
     if !playback_channel(request.extensions().get(), request.headers()) {
         return Err(APP_PLAYBACK_REQUIRED);
     }
-    Ok(next.run(request).await)
-}
-
-pub(super) fn check_app(
-    channel: Option<&super::AppChannel>,
-    headers: &HeaderMap,
-) -> Result<(), Problem> {
-    if app_access(channel, headers) {
-        Ok(())
-    } else {
-        Err(APP_PLAYBACK_REQUIRED)
-    }
-}
-
-pub(super) async fn require_app(
-    request: Request,
-    next: axum::middleware::Next,
-) -> Result<axum::response::Response, Problem> {
-    check_app(request.extensions().get(), request.headers())?;
     Ok(next.run(request).await)
 }
 
@@ -206,7 +188,10 @@ impl Create {
                 "设备能力与可用的音频封装和编码不兼容",
             ));
         }
+        // Where supported, use a short HLS window for incompatible AAC
+        // containers too, so the first play need not remux an entire edition.
         if mp4
+            && !self.capabilities.hls
             && timeline
                 .tracks
                 .iter()
@@ -257,9 +242,12 @@ pub(super) async fn available(
     {
         return Err(MEDIA_UNAVAILABLE);
     }
+    // Originals are checked on their actual byte requests. Opening every
+    // track before playback would turn one seek into thousands of disk reads.
     let tracks = timeline
         .tracks
         .iter()
+        .filter(|t| t.source_key.is_none())
         .map(|t| (t.sha256.as_slice(), t.size_bytes));
     if let Some((hash, size)) = objects::first_missing(&media_dir(), tracks)
         .await
@@ -426,6 +414,7 @@ async fn create(
     State(api): State<Api>,
     request: Request,
 ) -> Result<(StatusCode, Json<Description>), Problem> {
+    let channel = request.extensions().get::<super::AppChannel>().copied();
     let mut trace = RequestTimings::new(&request, "playback_create_timings");
     let request_id = request.extensions().get::<RequestId>().copied();
     let headers = request.headers().clone();
@@ -439,6 +428,8 @@ async fn create(
             api.authenticate_credential(&mut conn, &credential),
         )
         .await?;
+    let client = Channel::native(channel.as_ref(), &headers, &principal);
+    client.playback(&mut conn).await?;
     cmd.validate()?;
     if cmd.device_id != principal.device_id {
         return Err(Problem::Forbidden);
@@ -479,6 +470,8 @@ async fn create(
             api.authenticate_credential(&mut tx, &credential),
         )
         .await?;
+    media_access::lock(&mut tx).await?;
+    client.playback(&mut tx).await?;
     let current = trace
         .phase(
             "book_lock",
@@ -523,6 +516,8 @@ async fn create(
                 progress.revision,
                 position,
                 store::SessionOptions {
+                    session_id: Uuid::new_v4(),
+                    channel: client.name(),
                     target,
                     mode,
                     hls: cmd.capabilities.hls,
@@ -608,10 +603,14 @@ pub(super) async fn load(
 
 async fn read(
     State(api): State<Api>,
+    channel: Option<Extension<super::AppChannel>>,
     headers: HeaderMap,
     path: Result<Path<String>, PathRejection>,
 ) -> Result<Json<Value>, Problem> {
     let (mut conn, principal, _) = api.authenticate(&headers, false, false).await?;
+    Channel::native(channel.as_deref(), &headers, &principal)
+        .playback(&mut conn)
+        .await?;
     Ok(Json(
         load(&mut conn, &principal, path_id(path)?, false)
             .await?
@@ -621,6 +620,7 @@ async fn read(
 
 async fn description(
     State(api): State<Api>,
+    channel: Option<Extension<super::AppChannel>>,
     headers: HeaderMap,
     request_id: Option<Extension<RequestId>>,
     path: Result<Path<String>, PathRejection>,
@@ -628,6 +628,9 @@ async fn description(
 ) -> Result<Json<Description>, Problem> {
     let target = query.map_err(|_| Problem::Invalid)?.0.target_id;
     let (mut conn, principal, _) = api.authenticate(&headers, false, false).await?;
+    Channel::native(channel.as_deref(), &headers, &principal)
+        .playback(&mut conn)
+        .await?;
     let session = load(&mut conn, &principal, path_id(path)?, false).await?;
     active(&session)?;
     let position = session
@@ -658,6 +661,7 @@ async fn description(
 
 async fn target(
     State(api): State<Api>,
+    channel: Option<Extension<super::AppChannel>>,
     path: Result<Path<String>, PathRejection>,
     request: Request,
 ) -> Result<Json<Description>, Problem> {
@@ -666,6 +670,8 @@ async fn target(
     let headers = request.headers().clone();
     let (cmd, digest) = input::<Target>(request).await?;
     let (mut conn, principal, _) = api.authenticate(&headers, true, false).await?;
+    let client = Channel::native(channel.as_deref(), &headers, &principal);
+    client.playback(&mut conn).await?;
     let receipt = Receipt::new(
         &headers,
         &principal,
@@ -692,6 +698,8 @@ async fn target(
     let mut conn = api.runtime.pg().acquire().await?;
     let mut tx = conn.begin().await.map_err(pg::Error::from)?;
     api.lock_write(&mut tx, &headers, &principal).await?;
+    media_access::lock(&mut tx).await?;
+    client.playback(&mut tx).await?;
     let session = load(&mut tx, &principal, id, true).await?;
     if let Some(value) = receipt.lookup(&mut tx).await? {
         return Ok(Json(
@@ -739,12 +747,15 @@ async fn target(
 
 async fn renew(
     State(api): State<Api>,
+    channel: Option<Extension<super::AppChannel>>,
     headers: HeaderMap,
     request_id: Option<Extension<RequestId>>,
     path: Result<Path<String>, PathRejection>,
 ) -> Result<Json<Value>, Problem> {
     let id = path_id(path)?;
     let (mut conn, principal, _) = api.authenticate(&headers, true, false).await?;
+    let client = Channel::native(channel.as_deref(), &headers, &principal);
+    client.playback(&mut conn).await?;
     let receipt = Receipt::new(
         &headers,
         &principal,
@@ -767,6 +778,8 @@ async fn renew(
     let mut conn = api.runtime.pg().acquire().await?;
     let mut tx = conn.begin().await.map_err(pg::Error::from)?;
     api.lock_write(&mut tx, &headers, &principal).await?;
+    media_access::lock(&mut tx).await?;
+    client.playback(&mut tx).await?;
     let session = load(&mut tx, &principal, id, true).await?;
     require_snapshot(&mut tx, session.version_id).await?;
     if let Some(value) = receipt.lookup(&mut tx).await? {

@@ -1,3 +1,4 @@
+import { TrailPager } from "@/components/Pager";
 import { useState } from "react";
 import { ArrowUp, ChevronRight, Folder, FolderOpen, FolderPlus, HardDrive, Link2 } from "lucide-react";
 import { useApp } from "@/contexts/AppContext";
@@ -35,13 +36,18 @@ export function DirectoryPicker({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [confirm, setConfirm] = useState<ScanDirectory>();
-  const result = useAccountData<ScanDirectory>("/admin/scan-directories?" + new URLSearchParams({ path }));
+  const [cursors, setCursors] = useState<string[]>([]);
+  const cursor = cursors.at(-1);
+  const query = new URLSearchParams({ path });
+  if (cursor) query.set("cursor", cursor);
+  const result = useAccountData<ScanDirectory>("/admin/scan-directories?" + query);
   const current = result.data;
   const target = library?.name || name.trim();
   function visit(value: string) {
     setError("");
     setManual(value);
-    if (value === path) result.reload();
+    setCursors([]);
+    if (value === path && !cursor) result.reload();
     else setPath(value);
   }
   async function bind() {
@@ -138,18 +144,20 @@ export function DirectoryPicker({
             正在读取目录…
           </p>
         )}
-        {result.error && <LoadError message={result.error} retry={result.reload} />}
+        {result.error && (
+          <LoadError message={result.error} retry={() => visit(path)} />
+        )}
         {current && (
           <>
             {current.overlap && (
               <p className="text-[.8125rem] leading-relaxed text-[var(--warning)]">
                 与「{current.overlap}」的入库范围重叠。
-                {current.items.some((child) => !child.overlap)
+                {current.truncated || cursor || current.items.some((child) => !child.overlap)
                   ? "请打开下方未绑定的子目录。"
                   : "请另选独立目录。"}
               </p>
             )}
-            <div className="folder-browser glass-scroll">
+            <div className="folder-browser glass-scroll" key={cursor ?? ""}>
               {current.items.map((item) => (
                 <button type="button" key={item.name} onClick={() => visit(childPath(path, item.name))}>
                   <Folder size={20} className="shrink-0 text-[var(--accent)]" />
@@ -166,9 +174,18 @@ export function DirectoryPicker({
               )}
             </div>
             <p className="text-xs leading-relaxed text-[var(--ink-muted)]">
-              本层 {current.items.length} 个子目录 · {current.audio_files} 个音频文件
-              {current.truncated && " · 仅展示部分目录，可直接输入相对路径"}
+              {cursor || current.truncated ? "本页" : "本层"} {current.items.length} 个子目录 · 本层共{" "}
+              {current.audio_files} 个音频文件
+              {current.truncated && !current.next_cursor && " · 仅展示部分目录，可直接输入相对路径"}
             </p>
+            <TrailPager
+              label="目录分页"
+              trail={cursors}
+              setTrail={setCursors}
+              busy={busy || result.loading}
+              next={current.next_cursor}
+              total={current.total_pages}
+            />
           </>
         )}
         <details>

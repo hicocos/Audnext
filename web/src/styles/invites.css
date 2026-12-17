@@ -172,7 +172,6 @@
   min-height: 44px;
   min-width: 44px;
 }
-.invite-pagination,
 .invite-end {
   display: flex;
   align-items: center;
@@ -427,7 +426,7 @@
 .invite-results .invite-ledger:not(:empty) {
   margin-top: 0;
 }
-.invite-results .invite-pagination {
+.invite-results .page-nav {
   margin-top: 1rem;
 }
 .invite-first-load {

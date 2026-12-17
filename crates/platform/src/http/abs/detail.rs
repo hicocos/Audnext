@@ -9,7 +9,7 @@ use uuid::Uuid;
 use super::media::seconds;
 use crate::{
     http::Problem,
-    pg::playback::{self, Timeline},
+    pg::playback::{self, Timeline, names},
 };
 
 #[derive(Serialize)]
@@ -18,7 +18,7 @@ pub(super) struct Detail {
     #[serde(flatten)]
     pub fields: Value,
     pub media: Media,
-    library_files: [(); 0],
+    library_files: Vec<LibraryFile>,
 }
 
 #[derive(Serialize)]
@@ -41,6 +41,7 @@ pub(super) struct FileRow {
     offset_ms: i64,
     duration_ms: i64,
     size_bytes: i64,
+    container: Option<String>,
 }
 
 impl From<&playback::Track> for FileRow {
@@ -52,6 +53,7 @@ impl From<&playback::Track> for FileRow {
             offset_ms: t.offset_ms,
             duration_ms: t.duration_ms,
             size_bytes: t.size_bytes,
+            container: t.container.clone(),
         }
     }
 }
@@ -65,13 +67,25 @@ struct AudioFile {
     content_url: &'static str,
     start_offset: f64,
     duration: f64,
-    metadata: Metadata,
+    mime_type: &'static str,
+    metadata: Arc<Metadata>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LibraryFile {
+    ino: Uuid,
+    file_type: &'static str,
+    is_supplementary: bool,
+    metadata: Arc<Metadata>,
+    added_at: i64,
+    updated_at: i64,
 }
 
 #[derive(Serialize, Default)]
 #[serde(rename_all = "camelCase")]
 struct Metadata {
-    filename: &'static str,
+    filename: String,
     ext: &'static str,
     path: &'static str,
     rel_path: &'static str,
@@ -80,17 +94,25 @@ struct Metadata {
 
 impl From<FileRow> for AudioFile {
     fn from(row: FileRow) -> Self {
+        // Downloaders use this extension when storing a file locally. Never
+        // publish the operator's original filename, directory or object key.
+        let (mime_type, ext) = crate::http::media::downloads::abs_format(row.container.as_deref());
+        let title = names::track(row.label.as_deref(), row.ordinal).into_owned();
+        let filename = names::filename(Some(&title), row.ordinal, ext);
         Self {
             index: row.ordinal,
             ino: row.track_id,
-            title: row.label.unwrap_or_default(),
+            title,
             content_url: "",
             start_offset: seconds(row.offset_ms),
             duration: seconds(row.duration_ms),
-            metadata: Metadata {
+            mime_type,
+            metadata: Arc::new(Metadata {
+                filename,
+                ext,
                 size: row.size_bytes,
                 ..Default::default()
-            },
+            }),
         }
     }
 }
@@ -137,13 +159,42 @@ impl Detail {
             None => files.into_iter().map(AudioFile::from).collect(),
         };
         let chapters = layout.map_or(chapters.as_slice(), |t| &t.chapters);
+        let added_at = fields["addedAt"].as_i64().unwrap_or_default();
+        let updated_at = fields["updatedAt"].as_i64().unwrap_or_default();
+        let chapters = chapters
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                let title =
+                    names::chapter(&c.title, i + 1, c.start_ms, c.end_ms, &audio_files, |f| {
+                        (
+                            (f.start_offset * 1000.).round() as i64,
+                            (f.duration * 1000.).round() as i64,
+                            Some(f.title.as_str()),
+                        )
+                    });
+                Chapter {
+                    id: i,
+                    title: title.into_owned(),
+                    start: seconds(c.start_ms),
+                    end: seconds(c.end_ms),
+                }
+            })
+            .collect();
+        let library_files = audio_files
+            .iter()
+            .map(|file| LibraryFile {
+                ino: file.ino,
+                file_type: "audio",
+                is_supplementary: false,
+                metadata: file.metadata.clone(),
+                added_at,
+                updated_at,
+            })
+            .collect();
         let media = Media {
             fields: media_fields,
-            chapters: chapters
-                .iter()
-                .enumerate()
-                .map(|(i, c)| Chapter::from_tracklist(i, c))
-                .collect(),
+            chapters,
             tracks: expanded.then(|| {
                 if playable {
                     audio_files.clone()
@@ -157,7 +208,7 @@ impl Detail {
         Ok(Self {
             fields,
             media,
-            library_files: [],
+            library_files,
         })
     }
 }

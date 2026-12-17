@@ -1,0 +1,21 @@
+# Optional. Merge into the local compose.override.yaml only to use a separate
+# directory. Prebuilding is on by default. Set AB_THUMBNAIL_DIR in .env.
+# Use an existing, dedicated directory. prepare manages its ownership.
+x-thumbnails: &thumbnails
+  type: bind
+  source: ${AB_THUMBNAIL_DIR:?set a dedicated thumbnail directory}
+  target: /srv/audiobook/media/thumbnails
+  bind:
+    create_host_path: false
+
+services:
+  prepare:
+    volumes:
+      - *thumbnails
+  worker:
+    volumes:
+      - *thumbnails
+  api:
+    volumes:
+      - <<: *thumbnails
+        read_only: true

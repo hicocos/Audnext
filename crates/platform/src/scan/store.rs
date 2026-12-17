@@ -1,7 +1,4 @@
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    path::PathBuf,
-};
+use std::{collections::BTreeMap, path::PathBuf};
 
 use futures_util::TryStreamExt;
 use serde::{Deserialize, Serialize};
@@ -12,7 +9,6 @@ use uuid::Uuid;
 use crate::pg::{
     Error, Pg,
     catalog::{self, Fields, Metadata},
-    jobs,
 };
 
 use super::{
@@ -24,7 +20,15 @@ use super::{
 };
 
 #[derive(Default, Serialize)]
+pub struct BookCounts {
+    pub available: i64,
+    pub pending: i64,
+    pub invalid: i64,
+}
+
+#[derive(Default, Serialize)]
 pub struct Counts {
+    pub books: BookCounts,
     pub enumerated: i64,
     pub processed: i64,
     pub cache_hits: i64,
@@ -32,6 +36,8 @@ pub struct Counts {
     pub catalog_writes: i64,
     #[serde(skip)]
     pub storage_issue: Option<&'static str>,
+    #[serde(skip)]
+    pub postponed: Vec<String>,
 }
 
 pub struct Prepared {
@@ -101,11 +107,12 @@ fn move_identity(keys: &[FileKey], tracks: &[Track], chapters: &[Chapter]) -> Ve
     catalog::digest(&("linux-birth-v1", keys, tracks, chapters))
 }
 
-pub async fn root_list(pg: &Pg) -> Result<Vec<Root>, Error> {
+pub async fn root_list(pg: &Pg, watch_slots: usize) -> Result<Vec<Root>, Error> {
     let mut conn = pg.acquire().await?;
     Ok(sqlx::query_as(
-        "SELECT * FROM library_roots WHERE detached_at IS NULL ORDER BY root_id LIMIT 1025",
+        "SELECT * FROM library_roots WHERE detached_at IS NULL ORDER BY root_id LIMIT $1",
     )
+    .bind(watch_slots as i64)
     .fetch_all(&mut *conn)
     .await?)
 }
@@ -136,29 +143,25 @@ pub async fn roots_for_job(
     let mut tx = conn.begin().await?;
     guard(&mut tx, job).await?;
     let roots: Vec<Root> = sqlx::query_as(
-        "WITH selected AS (SELECT root_id FROM library_roots r WHERE library_id=$1 AND detached_at IS NULL
-           AND EXISTS(SELECT FROM scan_jobs j WHERE j.job_id=$3 AND (j.target_root_id IS NULL OR j.target_root_id=r.root_id))
-           AND ($2::uuid IS NULL OR EXISTS(
-           SELECT FROM scan_locations l WHERE l.item_id=$2 AND l.root_id=r.root_id AND l.path_claimed))
-           ORDER BY root_id LIMIT 1025)
-         UPDATE library_roots r SET generation=generation+1 FROM selected s WHERE r.root_id=s.root_id
-         RETURNING r.*"
-    ).bind(job.library_id).bind(target).bind(job.job_id).fetch_all(&mut *tx).await?;
-    if roots.len() > 1024 {
-        return Err(Error::Capacity);
-    }
-    for root in &roots {
-        sqlx::query(
-            "INSERT INTO scan_runs(job_id,root_id,generation,state,execution_generation)
-             VALUES($1,$2,$3,'enumerating',$4)",
-        )
-        .bind(job.job_id)
-        .bind(root.root_id)
-        .bind(root.generation)
-        .bind(job.generation)
-        .execute(&mut *tx)
-        .await?;
-    }
+        "WITH selected AS (
+            UPDATE library_roots r SET generation=generation+1
+             WHERE r.library_id=$1 AND r.detached_at IS NULL
+               AND EXISTS(SELECT FROM scan_jobs j WHERE j.job_id=$3
+                    AND (j.target_root_id IS NULL OR j.target_root_id=r.root_id))
+               AND ($2::uuid IS NULL OR EXISTS(SELECT FROM scan_locations l
+                    WHERE l.item_id=$2 AND l.root_id=r.root_id AND l.path_claimed))
+             RETURNING r.*
+         ), started AS (
+            INSERT INTO scan_runs(job_id,root_id,generation,state,execution_generation)
+            SELECT $3,root_id,generation,'enumerating',$4 FROM selected
+         ) SELECT * FROM selected ORDER BY root_id",
+    )
+    .bind(job.library_id)
+    .bind(target)
+    .bind(job.job_id)
+    .bind(job.generation)
+    .fetch_all(&mut *tx)
+    .await?;
     guard(&mut tx, job).await?;
     tx.commit().await?;
     Ok(roots)
@@ -177,12 +180,25 @@ pub(super) async fn guard_root(conn: &mut PgConnection, root: &Root) -> Result<(
     }
 }
 
-pub async fn heartbeat(pg: &Pg, worker: Uuid, active: bool, ttl_seconds: i64) -> Result<(), Error> {
+pub async fn heartbeat(
+    pg: &Pg,
+    worker: Uuid,
+    interval: Option<u32>,
+    ttl_seconds: i64,
+) -> Result<(), Error> {
     let mut conn = pg.acquire().await?;
-    if active {
-        sqlx::query("INSERT INTO scan_workers(worker_id,claiming_until) VALUES($1,now()+$2*interval '1 second')
-                     ON CONFLICT(worker_id) DO UPDATE SET claiming_until=excluded.claiming_until")
-            .bind(worker).bind(ttl_seconds).execute(&mut *conn).await?;
+    if let Some(seconds) = interval {
+        sqlx::query(
+            "INSERT INTO scan_workers(worker_id,claiming_until,reconcile_seconds)
+                     VALUES($1,now()+$2*interval '1 second',$3)
+                     ON CONFLICT(worker_id) DO UPDATE SET claiming_until=excluded.claiming_until,
+                         reconcile_seconds=excluded.reconcile_seconds",
+        )
+        .bind(worker)
+        .bind(ttl_seconds)
+        .bind(seconds as i32)
+        .execute(&mut *conn)
+        .await?;
     } else {
         sqlx::query("DELETE FROM scan_workers WHERE worker_id=$1")
             .bind(worker)
@@ -190,44 +206,6 @@ pub async fn heartbeat(pg: &Pg, worker: Uuid, active: bool, ttl_seconds: i64) ->
             .await?;
     }
     Ok(())
-}
-
-pub async fn schedule(
-    pg: &Pg,
-    hints: &[Uuid],
-    interval: i64,
-    max_queue: u32,
-) -> Result<BTreeSet<Uuid>, Error> {
-    let mut conn = pg.acquire().await?;
-    if hints.is_empty() {
-        let due: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT FROM library_roots WHERE detached_at IS NULL
-             AND coalesce(reconciled_at,configured_at) < statement_timestamp()-$1*interval '1 second')",
-        )
-        .bind(interval)
-        .fetch_one(&mut *conn)
-        .await?;
-        if !due {
-            return Ok(BTreeSet::new());
-        }
-    }
-    let mut tx = conn.begin().await?;
-    jobs::queue_lock(&mut tx).await?;
-    let scheduled = sqlx::query_scalar(
-        "WITH capacity AS (SELECT greatest(0,least($3,(SELECT scan_queue FROM automatic_scan_limits))-count(*)) AS slots FROM scan_jobs WHERE kind='scan' AND state='queued'),
-          eligible AS (
-            SELECT DISTINCT library_id FROM library_roots r
-            WHERE r.detached_at IS NULL AND (r.root_id=ANY($1) OR coalesce(r.reconciled_at,r.configured_at) < now()-$2*interval '1 second')
-              AND NOT EXISTS(SELECT 1 FROM scan_jobs j WHERE j.kind='scan' AND j.library_id=r.library_id AND
-                  (j.state IN ('queued','retry_wait','running','cancel_requested') OR j.available_at > now()-interval '2 seconds'))
-            ORDER BY library_id LIMIT (SELECT slots FROM capacity)),
-          added AS (
-            INSERT INTO scan_jobs(library_id,mode,available_at,priority,automatic)
-            SELECT library_id,'incremental',clock_timestamp()+interval '500 milliseconds',10,true FROM eligible RETURNING library_id)
-          SELECT root_id FROM library_roots JOIN added USING(library_id) WHERE detached_at IS NULL AND root_id=ANY($1)",
-    ).bind(hints).bind(interval).bind(i64::from(max_queue)).fetch_all(&mut *tx).await?;
-    tx.commit().await?;
-    Ok(scheduled.into_iter().collect())
 }
 
 pub async fn progress(
@@ -244,6 +222,12 @@ pub async fn progress(
          total=CASE WHEN $7 THEN $2 ELSE total END WHERE job_id=$1",
     ).bind(job.job_id).bind(counts.enumerated).bind(counts.processed).bind(counts.cache_hits)
         .bind(counts.probe_calls).bind(counts.catalog_writes).bind(set_total).execute(&mut *tx).await?;
+    sqlx::query("UPDATE scan_attempts SET counts=$3 WHERE job_id=$1 AND generation=$2")
+        .bind(job.job_id)
+        .bind(job.generation)
+        .bind(Json(counts))
+        .execute(&mut *tx)
+        .await?;
     guard(&mut tx, job).await?;
     tx.commit().await?;
     Ok(())
@@ -266,29 +250,79 @@ pub async fn cached(
     .await?)
 }
 
-pub async fn cache(
+pub(super) struct CacheEntry<'a> {
+    pub key: &'a str,
+    pub hash: &'a [u8],
+    pub size: i64,
+    pub probe: &'a Probe,
+}
+
+// All probes in one bounded window share a single fenced commit. Readers
+// never see a partially registered hash, stream or probe.
+pub(super) async fn cache(
     pg: &Pg,
-    job: Execution,
-    root: &Root,
-    fingerprint: &str,
-    hash: &[u8],
-    size: i64,
-    probe: &Probe,
+    input: super::ScanInput<'_>,
+    entries: &[CacheEntry<'_>],
 ) -> Result<(), Error> {
+    use sqlx::{Postgres, QueryBuilder};
+    debug_assert!((1..=super::warm::WINDOW).contains(&entries.len()));
     let mut conn = pg.acquire_for_scan().await?;
     let mut tx = conn.begin().await?;
-    guard(&mut tx, job).await?;
-    guard_root(&mut tx, root).await?;
-    register_media(&mut tx, hash, size, probe).await?;
-    sqlx::query("INSERT INTO scan_file_cache VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING")
-        .bind(root.root_id)
-        .bind(fingerprint)
-        .bind(hash)
-        .bind(size)
-        .bind(Json(probe))
+    guard(&mut tx, input.job).await?;
+    guard_root(&mut tx, input.root).await?;
+    let mut contents =
+        QueryBuilder::<Postgres>::new("INSERT INTO media_contents(sha256,size_bytes) ");
+    contents.push_values(entries, |mut b, row| {
+        b.push_bind(row.hash).push_bind(row.size);
+    });
+    contents
+        .push(" ON CONFLICT DO NOTHING")
+        .build()
         .execute(&mut *tx)
         .await?;
-    guard(&mut tx, job).await?;
+    let streams: Vec<_> = entries
+        .iter()
+        .filter_map(|row| {
+            let Probe::Valid(audio) = row.probe else {
+                return None;
+            };
+            Some((row, audio.stream, audio.format.as_ref()?))
+        })
+        .collect();
+    if !streams.is_empty() {
+        let mut formats = QueryBuilder::<Postgres>::new(
+            "INSERT INTO media_formats(sha256,size_bytes,stream_index,container,codec,content_type) ",
+        );
+        formats.push_values(streams, |mut b, (row, stream, format)| {
+            b.push_bind(row.hash)
+                .push_bind(row.size)
+                .push_bind(stream)
+                .push_bind(&format.container)
+                .push_bind(&format.codec)
+                .push_bind(&format.content_type);
+        });
+        formats
+            .push(" ON CONFLICT DO NOTHING")
+            .build()
+            .execute(&mut *tx)
+            .await?;
+    }
+    let mut cache = QueryBuilder::<Postgres>::new(
+        "INSERT INTO scan_file_cache(root_id,fingerprint,sha256,size_bytes,probe) ",
+    );
+    cache.push_values(entries, |mut b, row| {
+        b.push_bind(input.root.root_id)
+            .push_bind(row.key)
+            .push_bind(row.hash)
+            .push_bind(row.size)
+            .push_bind(Json(row.probe));
+    });
+    cache
+        .push(" ON CONFLICT DO NOTHING")
+        .build()
+        .execute(&mut *tx)
+        .await?;
+    guard(&mut tx, input.job).await?;
     tx.commit().await?;
     Ok(())
 }
@@ -526,6 +560,7 @@ pub async fn publish(
     root: &Root,
     path: &str,
     mut data: Prepared,
+    copy_tracks: bool,
     sources_current: impl FnOnce(&Prepared) -> bool,
 ) -> Result<Publication, Error> {
     let mut conn = pg.acquire_for_scan().await?;
@@ -665,7 +700,22 @@ pub async fn publish(
         }
     }
     if data.state == "available" {
-        super::track_health::finish_verification(&mut tx, &data.tracks).await?;
+        let version = version.ok_or(Error::Schema)?;
+        if copy_tracks {
+            super::track_health::finish_verification(&mut tx, &data.tracks).await?;
+            if !data
+                .tracks
+                .iter()
+                .any(|t| matches!(t.snapshot, super::objects::Verification::WriteFailed))
+            {
+                sqlx::query("DELETE FROM media_source_versions WHERE version_id=$1")
+                    .bind(version)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+        } else {
+            super::source::bind(&mut tx, version, root, &data).await?;
+        }
     }
     // A lock wait or version insert can outlast the filesystem view checked by the worker.
     // Keep the new rows private until the final bounded stat checks succeed.
@@ -760,13 +810,22 @@ pub struct FileDiagnostic {
 
 pub type FileDiagnostics = BTreeMap<String, FileDiagnostic>;
 
-pub async fn target_for_job(pg: &Pg, job: Execution) -> Result<Option<Uuid>, Error> {
+#[derive(sqlx::FromRow)]
+pub(super) struct Scope {
+    pub target_item_id: Option<Uuid>,
+    pub automatic: bool,
+    pub local_paths: Option<Vec<String>>,
+}
+
+pub(super) async fn scope(pg: &Pg, job: Execution) -> Result<Scope, Error> {
     let mut conn = pg.acquire_for_scan().await?;
     Ok(
-        sqlx::query_scalar("SELECT target_item_id FROM scan_jobs WHERE job_id=$1")
-            .bind(job.job_id)
-            .fetch_one(&mut *conn)
-            .await?,
+        sqlx::query_as(
+            "SELECT target_item_id,automatic,local_paths FROM scan_jobs WHERE job_id=$1",
+        )
+        .bind(job.job_id)
+        .fetch_one(&mut *conn)
+        .await?,
     )
 }
 
@@ -818,6 +877,7 @@ pub async fn finish_target(
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum RootCoverage {
     Complete,
+    Changed,
     Interrupted,
     Offline,
 }
@@ -826,7 +886,7 @@ impl RootCoverage {
     fn state(self) -> &'static str {
         match self {
             Self::Complete => "complete",
-            Self::Interrupted => "interrupted",
+            Self::Interrupted | Self::Changed => "interrupted",
             Self::Offline => "offline",
         }
     }
@@ -835,6 +895,7 @@ impl RootCoverage {
         match self {
             Self::Complete => None,
             Self::Interrupted => Some("COVERAGE_INTERRUPTED"),
+            Self::Changed => Some(super::automation::CHANGED),
             Self::Offline => Some("ROOT_OFFLINE"),
         }
     }
@@ -846,6 +907,7 @@ pub(super) async fn finish_root(
     root: &Root,
     proposed: RootCoverage,
     settle_missing: bool,
+    automatic: bool,
 ) -> Result<(RootCoverage, i64), Error> {
     let mut conn = pg.acquire_for_scan().await?;
     let mut tx = conn.begin().await?;
@@ -882,6 +944,7 @@ pub(super) async fn finish_root(
         Checkpoint { pg, job, root },
         proposed,
         missing > 0,
+        automatic,
     )
     .await?;
     let written = if actual == proposed {
@@ -902,15 +965,20 @@ async fn confirm_coverage(
     checkpoint: Checkpoint<'_>,
     proposed: RootCoverage,
     has_missing: bool,
+    automatic: bool,
 ) -> Result<RootCoverage, Error> {
     let root = checkpoint.root;
     let Ok(pin) = root.open() else {
         return Ok(RootCoverage::Offline);
     };
-    if proposed != RootCoverage::Complete {
-        return Ok(RootCoverage::Interrupted);
+    if proposed == RootCoverage::Changed {
+        return Ok(proposed);
     }
-    let mut current = checkpoint.current_on(conn, &pin, None).await?;
+    let mut current =
+        proposed == RootCoverage::Complete && checkpoint.current_on(conn, &pin, None).await?;
+    if !current && automatic && checkpoint.changed_on(conn, &pin).await? {
+        return Ok(RootCoverage::Changed);
+    }
     if current && has_missing {
         let mut paths = sqlx::query_scalar::<_, String>(
             // A former per-disc item can now belong to its parent book (or
@@ -959,12 +1027,13 @@ async fn write_coverage(
     sqlx::query(
         "UPDATE library_roots SET
             availability=CASE WHEN $2='offline' THEN 'offline' ELSE 'online' END,
-            scan_coverage=CASE WHEN $2='complete' THEN 'complete' ELSE 'interrupted' END,
+            scan_coverage=CASE WHEN $3 THEN scan_coverage WHEN $2='complete' THEN 'complete' ELSE 'interrupted' END,
             reconciled_at=clock_timestamp()
          WHERE root_id=$1",
     )
     .bind(root.root_id)
     .bind(state)
+    .bind(coverage==RootCoverage::Changed)
     .execute(&mut *conn)
     .await?;
     sqlx::query(

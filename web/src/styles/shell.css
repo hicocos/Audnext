@@ -625,24 +625,20 @@
   }
 }
 
-/* The jacket and text share one dark surface all the way down to the dock. */
+/* The detail canvas extends below the content, including while a book loads. */
 .site-shell.reader-shell[data-page="book"] {
-  --canvas-bg: #10161b;
-  --ink-primary: #f7f9fa;
-  --ink-secondary: #d3dbdf;
-  --ink-muted: #aab9c1;
-  --glass-bg: #19242b;
-  --glass-bg-subtle: #cde7f20b;
-  --glass-bg-hover: #ffffff19;
-  --glass-border: #f0f8ff26;
-  --glass-border-subtle: #ebf5ff1a;
-  --prism: #192329de;
-  --prism-ink: #e6edee;
-  --sheen: #ffffff0f;
-  --input-bg: #18242a;
-  --input-border: #617079;
+  --canvas-bg: #f5f7f5;
   color: var(--ink-primary);
   background: var(--canvas-bg);
+}
+:root[data-theme="dark"] .reader-shell[data-page="book"] {
+  --canvas-bg: #20333c;
+  --ink-primary: #f5f8f7;
+  --ink-secondary: #d2e0e2;
+  --ink-muted: #b2c6cb;
+  --input-bg: #253c45;
+  --input-border: #6c858b;
+  --prism: #243b43e0;
 }
 .reader-shell[data-page="book"] .reader-stage:not(:has(.reader-home)) {
   width: 100%;

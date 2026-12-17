@@ -6,6 +6,7 @@ use uuid::Uuid;
 use super::Error;
 
 pub const MAX_QUEUE_DEFAULT: u32 = 64;
+pub(crate) const HISTORY: &str = include_str!("../../queries/job_history.sql");
 const LOCK: i64 = 6_064_872_021;
 const DERIVED_LOCK: i64 = 6_064_872_023;
 
@@ -23,6 +24,9 @@ pub struct Job {
     pub target_root_id: Option<Uuid>,
     automatic: bool,
     quiet: bool,
+    reconciled_by: Option<Uuid>,
+    #[sqlx(default)]
+    local_count: Option<i32>,
     started_at: Option<DateTime<Utc>>,
     ended_at: Option<DateTime<Utc>>,
     enumerated: i64,
@@ -38,6 +42,14 @@ pub struct Job {
     lease_until: Option<DateTime<Utc>>,
     error_code: Option<String>,
     retry_of_job_id: Option<Uuid>,
+    #[sqlx(default)]
+    retry_job_id: Option<Uuid>,
+    #[sqlx(default)]
+    retry_state: Option<String>,
+    #[sqlx(default)]
+    walked_entries: Option<i64>,
+    #[sqlx(default)]
+    books: Option<Value>,
 }
 
 impl Job {
@@ -48,7 +60,20 @@ impl Job {
         j.target_item_id,j.target_root_id,j.automatic,j.quiet,j.started_at,j.ended_at,
         j.enumerated,j.cache_hits,j.probe_calls,j.catalog_writes,j.result_artifact_ids,
         j.processed,j.total,j.generation,j.available_at,j.submitted_at,j.lease_until,
-        j.error_code,j.retry_of_job_id";
+        j.error_code,j.retry_of_job_id,j.reconciled_by,cardinality(j.local_paths) AS local_count";
+
+    // Fetch progress and retry status in the same snapshot as the job counters.
+    // Mutations can still use RETURNING *.
+    pub(crate) const READ_FIELDS: &'static str = ",
+        j.retry_job_id,j.retry_state,
+        CASE WHEN j.kind='scan' AND j.generation>0 THEN
+           (SELECT coalesce(sum(r.walked_entries),0)::bigint FROM scan_runs r
+            WHERE r.job_id=j.job_id AND r.execution_generation=j.generation)
+        END AS walked_entries,
+        CASE WHEN j.kind='scan' AND j.generation>0 THEN
+           (SELECT a.counts->'books' FROM scan_attempts a
+            WHERE a.job_id=j.job_id AND a.generation=j.generation)
+        END AS books";
 
     pub fn value(&self) -> Value {
         let mut result = json!({
@@ -63,9 +88,24 @@ impl Job {
             "available_at": self.available_at, "lease_until": self.lease_until,
             "newest_error_code": self.error_code, "result_artifact_ids": self.result_artifact_ids
         });
+        if let Some(walked) = self.walked_entries {
+            result["scan_counts"]["walked_entries"] = json!(walked);
+        }
+        if let Some(books) = &self.books {
+            result["scan_counts"]["books"] = books.clone();
+        }
+        if let Some(id) = self.retry_job_id {
+            result["retry"] = json!({"job_id": id, "state": self.retry_state});
+        }
         if self.automatic {
             result["automatic"] = json!(true);
             result["unchanged"] = json!(self.quiet);
+        }
+        if let Some(id) = self.reconciled_by {
+            result["reconciled_by"] = json!(id);
+        }
+        if let Some(n) = self.local_count {
+            result["local_count"] = json!(n);
         }
         if let Some(id) = self.target_root_id {
             result["root_id"] = json!(id);

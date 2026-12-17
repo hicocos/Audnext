@@ -8,7 +8,7 @@ use regex::Regex;
 
 use super::{Metadata, disc_folder, genres, list, names, naming::stem, series, text};
 use crate::{
-    pg::catalog::{Bibliography, MAX_SAFE},
+    pg::catalog::MAX_SAFE,
     scan::{
         Verified,
         media::{Audio, Chapter, Probe},
@@ -58,15 +58,7 @@ pub(in crate::scan) fn audio_tags(
     data.fields.description = tag(&["description", "desc", "comment", "comm", "com"])
         .and_then(|v| text(v, 8192))
         .map(Some);
-    data.bibliography = Bibliography {
-        subtitle: tag(&["subtitle", "tit3", "tt3"]).and_then(|v| text(v, 512)),
-        publisher: tag(&["publisher", "tpub", "tpb"]).and_then(|v| text(v, 256)),
-        published_year: tag(&["date", "year", "tyer", "tye"]).and_then(|v| text(v, 32)),
-        language: tag(&["language", "lang"]).and_then(|v| text(v, 64)),
-        asin: tag(&["asin", "audible_asin"]).and_then(|v| text(v, 64)),
-        isbn: tag(&["isbn"]).and_then(|v| text(v, 64)),
-        ..Default::default()
-    };
+    data.bibliography.subtitle = tag(&["subtitle", "tit3", "tt3"]).and_then(|v| text(v, 512));
     if let Some(value) = tag(&["genre", "tcon", "tco"]) {
         genres(&mut data, list(value.split(['/', ';', '；']), 128));
     }
@@ -97,7 +89,19 @@ pub(in crate::scan) fn audio_tags(
     )
 }
 
-fn path_numbers(path: &str, data: &Metadata) -> Numbers {
+fn folder_prefix<'a>(group: &'a str, book: &Metadata) -> Option<&'a str> {
+    let title = book.fields.title.as_deref()?;
+    let (prefix, _) = group.rsplit('/').next()?.split_once(title)?;
+    let token = prefix
+        .strip_suffix(" - ")?
+        .rsplit(" - ")
+        .next()?
+        .trim_matches(['(', ')']);
+    // One- to three-digit prefixes are series volumes and can also be track numbers.
+    (token.len() == 4).then_some(token)
+}
+
+fn path_numbers(path: &str, data: &Metadata, prefix: Option<&str>) -> Numbers {
     let dir_disc = Path::new(path)
         .parent()
         .and_then(Path::file_name)
@@ -111,7 +115,6 @@ fn path_numbers(path: &str, data: &Metadata) -> Numbers {
         .iter()
         .chain(data.fields.authors.iter().flatten())
         .chain(data.fields.series.iter().flatten())
-        .chain(data.bibliography.published_year.iter())
     {
         // A book called "1" or "1984" can still have a track called "1".
         if rest.len() > token.len()
@@ -125,7 +128,17 @@ fn path_numbers(path: &str, data: &Metadata) -> Numbers {
         disc = disc.or_else(|| m[1].parse().ok());
         rest.replace_range(m.get(0).unwrap().range(), "");
     }
-    let track = NUMBER.find(&rest).and_then(|m| m.as_str().parse().ok());
+    // A numeric directory prefix is sometimes repeated before the actual
+    // track number. Only skip an exact match when another number follows.
+    let mut numbers = NUMBER.find_iter(&rest);
+    let track = numbers.next().and_then(|first| {
+        if prefix == Some(first.as_str())
+            && let Some(next) = numbers.next()
+        {
+            return next.as_str().parse().ok();
+        }
+        first.as_str().parse().ok()
+    });
     Numbers { track, disc }
 }
 
@@ -155,15 +168,20 @@ impl Evidence {
 
 /// Sort the file together with its snapshot and probe. A stable sort retains
 /// the inventory's natural path order when neither source can break a tie.
-pub(in crate::scan) fn order_tracks(book: &Metadata, tracks: &mut [(&String, Verified)]) {
+pub(in crate::scan) fn order_tracks(
+    book: &Metadata,
+    group: &str,
+    tracks: &mut [(&String, Verified)],
+) {
     if tracks.len() < 2 {
         return;
     }
+    let prefix = folder_prefix(group, book);
     let mut paths = Evidence::default();
     let mut tags = Evidence::default();
     let mut keys = BTreeMap::new();
     for (path, file) in tracks.iter() {
-        let from_path = path_numbers(path, book);
+        let from_path = path_numbers(path, book, prefix);
         let from_tags = match &file.probe {
             Probe::Valid(audio) => Numbers {
                 track: audio.track_number,
@@ -232,8 +250,7 @@ pub(super) fn timeline(
     }
 
     let markers = super::overdrive::chapters(files.iter().map(|(_, a)| *a));
-    let embedded = !first.chapters.is_empty();
-    let repeated = embedded
+    let repeated = !first.chapters.is_empty()
         && files.len() > 1
         && files.iter().skip(1).all(|(_, a)| {
             a.chapters.len() == first.chapters.len()
@@ -256,13 +273,8 @@ pub(super) fn timeline(
         } else {
             label(path)
         };
-        if !embedded && files.len() > 1 {
-            prepared.chapters.push(Chapter {
-                title: title.clone(),
-                start_ms: duration,
-                end_ms: next,
-            });
-        } else if embedded && (!repeated || duration == 0) {
+        if !repeated || duration == 0 {
+            let before = prepared.chapters.len();
             for c in audio.chapters.iter() {
                 if prepared.chapters.len() > limit {
                     break;
@@ -276,6 +288,16 @@ pub(super) fn timeline(
                     title: c.title.clone(),
                     start_ms: duration + c.start_ms,
                     end_ms: duration + c.end_ms,
+                });
+            }
+            // Files in a series may have been tagged by different tools.
+            // A track without usable chapter markers still needs an entry,
+            // irrespective of whether the first track supplied markers.
+            if files.len() > 1 && before <= limit && prepared.chapters.len() == before {
+                prepared.chapters.push(Chapter {
+                    title: title.clone(),
+                    start_ms: duration,
+                    end_ms: next,
                 });
             }
         }
@@ -338,13 +360,19 @@ mod tests {
                 disc: Some(2)
             }
         );
-        assert_eq!(book.bibliography.language.unwrap(), "zh");
-        assert_eq!(book.bibliography.asin.unwrap(), "ABCDEFGHIJ");
+        assert_eq!(
+            serde_json::to_value(&book.bibliography).unwrap(),
+            serde_json::json!({"genres": ["悬疑", "推理"]})
+        );
     }
 
     #[test]
     fn disc_numbers_are_independent_from_track_numbers() {
-        let book = super::super::book_metadata("作者/合集/2020 - 1984", false, false);
+        let volume = "作者/合集/1 - 北方";
+        let first = super::super::book_metadata(volume, false, false);
+        assert_eq!(folder_prefix(volume, &first), None);
+        let group = "作者/合集/2020 - 1984";
+        let book = super::super::book_metadata(group, false, false);
         for (path, track, disc) in [
             ("1984 Disc 2 - 0010.mp3", 10, Some(2)),
             ("作者 1984 2020 CD12 0003.m4b", 3, Some(12)),
@@ -353,9 +381,11 @@ mod tests {
             ("刘慈欣/三体{张三}/0010 第5天.mp3", 10, None),
             ("书/CD1/标题 125.mp3", 125, Some(1)),
             ("2020 - 1984 - 0000.mp3", 0, None),
+            ("2020.mp3", 2020, None),
+            ("2021 第3幕.mp3", 2021, None),
         ] {
             assert_eq!(
-                path_numbers(path, &book),
+                path_numbers(path, &book, folder_prefix(group, &book)),
                 Numbers {
                     track: Some(track),
                     disc

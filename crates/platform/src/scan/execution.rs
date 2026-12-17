@@ -9,7 +9,7 @@ use crate::{
     pg::{Error, Pg, jobs},
 };
 
-use super::{process, store::Counts};
+use super::{automation, process, store::Counts};
 
 #[derive(Clone, Copy, sqlx::FromRow)]
 pub struct Execution {
@@ -389,7 +389,9 @@ async fn settle(
         Completion::Expired => ("expired", Some("SCAN_LEASE_EXPIRED"), None),
         Completion::Finished { counts, .. } if cancelled => ("cancelled", None, Some(counts)),
         Completion::Finished { error, counts } => (
-            if error.is_some() {
+            if matches!(error, Some(automation::CHANGED | automation::RECONCILE)) {
+                "deferred"
+            } else if error.is_some() {
                 "failed"
             } else {
                 "succeeded"
@@ -410,6 +412,9 @@ async fn settle(
                 | "SCAN_LEASE_UNCONFIRMED"
                 | "WORKER_DRAINED"
                 | "SCAN_DATABASE_ERROR"
+                | "SCAN_POOL_TIMEOUT"
+                | "SCAN_LOCK_TIMEOUT"
+                | "SCAN_STATEMENT_TIMEOUT"
                 | "FFPROBE_UNAVAILABLE"
                 | "PROBE_TIMEOUT"
                 | "TRACK_SPACE_EXHAUSTED"
@@ -452,6 +457,7 @@ async fn settle(
     } else {
         outcome
     };
+    let postponed = counts.map_or(&[][..], |c| c.postponed.as_slice());
     let counts = counts
         .map(serde_json::to_value)
         .transpose()
@@ -459,7 +465,7 @@ async fn settle(
     sqlx::query(
         "UPDATE scan_attempts a SET ended_at=clock_timestamp(),outcome=$3,error_code=$4,
             recovery_reason=$5,reaped_at=clock_timestamp(),reap_evidence='slot_released',
-            counts=coalesce($6,jsonb_build_object('enumerated',j.enumerated,'processed',j.processed,
+            counts=coalesce($6,coalesce(a.counts,'{}'::jsonb) || jsonb_build_object('enumerated',j.enumerated,'processed',j.processed,
                 'cache_hits',j.cache_hits,'probe_calls',j.probe_calls,'catalog_writes',j.catalog_writes))
          FROM scan_jobs j WHERE a.job_id=$1 AND a.generation=$2 AND j.job_id=a.job_id",
     )
@@ -484,6 +490,9 @@ async fn settle(
             catalog_writes=coalesce(($5->>'catalog_writes')::bigint,catalog_writes),
             quiet=automatic AND $2='succeeded' AND $3 IS NULL AND generation=1
                   AND coalesce(($5->>'catalog_writes')::bigint,catalog_writes)=0 AND coverage<>'{}'::jsonb
+                  AND coalesce(($5#>>'{books,invalid}')::bigint,0)=0
+                  AND coalesce(($5#>>'{books,pending}')::bigint,0)=0
+                  AND NOT EXISTS (SELECT FROM scan_run_files f WHERE f.job_id=$1)
                   AND NOT EXISTS (SELECT FROM scan_runs r WHERE r.job_id=$1
                       AND (r.state<>'complete' OR r.file_diagnostics<>'{}'::jsonb)),
             result=CASE WHEN $2='succeeded' THEN jsonb_build_object(
@@ -496,9 +505,20 @@ async fn settle(
     .bind(policy.retry_ms(execution.generation))
     .bind(counts.as_ref().map(Json::<&Value>))
     .bind(matches!(completion, Completion::Expired))
-    .fetch_optional(conn)
+    .fetch_optional(&mut *conn)
     .await?
     .ok_or(Error::Conflict)?;
+    if state == "deferred" {
+        automation::defer(
+            conn,
+            execution,
+            error == Some(automation::RECONCILE),
+            postponed,
+        )
+        .await?;
+    } else if state == "succeeded" && execution.slot <= 32 {
+        automation::resolved(conn, execution).await?;
+    }
     tracing::info!(event="scan_attempt_settled", job_id=%execution.job_id, generation=execution.generation,
         outcome, state, error_code=error, reason);
     Ok(state)
@@ -514,6 +534,20 @@ pub async fn report_queue(pg: &Pg) -> Result<(), Error> {
                 (SELECT active_slots FROM scan_limits),(SELECT delayed_retries FROM scan_limits)
          FROM scan_jobs WHERE kind='scan' AND state IN ('queued','retry_wait','running','cancel_requested')",
     ).fetch_one(&mut *conn).await?;
+    let (changes,runs,entries):(i64,i64,i64)=sqlx::query_as(
+        "SELECT (SELECT count(*) FROM scan_changes c JOIN library_roots r USING(root_id)
+                  WHERE r.detached_at IS NULL),pending_runs,pending_entries::bigint FROM scan_cleanup_status")
+        .fetch_one(&mut *conn).await?;
+    for (unit, count) in [
+        ("paths", changes),
+        ("inventories", runs),
+        ("entries", entries),
+    ] {
+        pg.metrics()
+            .scan_backlog
+            .with_label_values(&[unit])
+            .set(count);
+    }
     pg.metrics().scan_queue(
         queued,
         retry,

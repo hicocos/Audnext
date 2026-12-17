@@ -102,7 +102,7 @@ async fn invited_email_signup_can_retry_after_a_case_insensitive_name_collision(
         Err(JoinError::Store(Error::EmailRestricted))
     ));
     assert!(matches!(
-        join(&mut tx, &available, hash, Some(&digest), email()).await,
+        join(&mut tx, &available, hash, Some(&digest), email(), None).await,
         Err(JoinError::Store(Error::EmailRestricted))
     ));
     sqlx::query(
@@ -112,15 +112,23 @@ async fn invited_email_signup_can_retry_after_a_case_insensitive_name_collision(
     .await
     .unwrap();
     assert!(matches!(
-        join(&mut tx, &available, hash, None, email()).await,
+        join(&mut tx, &available, hash, None, email(), None).await,
         Err(JoinError::Required)
     ));
     assert!(matches!(
-        join(&mut tx, &name.to_lowercase(), hash, Some(&digest), email()).await,
+        join(
+            &mut tx,
+            &name.to_lowercase(),
+            hash,
+            Some(&digest),
+            email(),
+            None
+        )
+        .await,
         Err(JoinError::NameTaken)
     ));
     validate(&mut tx, &digest).await.unwrap();
-    let reader = join(&mut tx, &available, hash, Some(&digest), email())
+    let reader = join(&mut tx, &available, hash, Some(&digest), email(), None)
         .await
         .unwrap();
     assert!(matches!(

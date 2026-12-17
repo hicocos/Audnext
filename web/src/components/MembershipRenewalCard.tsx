@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { useVisibleRefresh } from "@/hooks/useVisibleRefresh";
 import { useListeningRefresh } from "@/hooks/useListeningRefresh";
 import { Coins, Sparkles } from "lucide-react";
 import { ApiError, describeError } from "@/lib/api";
@@ -57,6 +58,7 @@ interface MembershipRenewalCardProps {
   membership: MembershipInfo | null;
   loading?: boolean;
   grace?: boolean;
+  syncWithBot?: boolean;
   onReload: (password?: string) => Promise<MembershipInfo | null>;
   onRenew: (
     quote: { days: number; max_points: number },
@@ -72,6 +74,7 @@ export function MembershipRenewalCard({
   membership,
   loading = false,
   grace = false,
+  syncWithBot = false,
   onReload,
   onRenew,
   onUpdate,
@@ -103,6 +106,16 @@ export function MembershipRenewalCard({
     if (trackListening && !busy && !loading && !claiming && !quote) void onReload();
   }, [trackListening, busy, loading, claiming, quote, onReload]);
   useListeningRefresh(syncListening);
+  // A private check-in or renewal can update the same ledger while this
+  // page is open. Never refresh through a CAPTCHA or a pending browser quote.
+  useVisibleRefresh(
+    syncWithBot && !grace,
+    () => {
+      if (!busy && !loading && !claiming && !renewOpen && !quote) void onReload();
+    },
+    30_000,
+    { minInterval: 2000, onFocus: true },
+  );
   const taskDay = membership?.progress?.day;
   useEffect(() => {
     if (!taskDay || busy || claiming || quote || loading) return;

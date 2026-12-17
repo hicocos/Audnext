@@ -13,6 +13,7 @@ import { ApiError, authorized, describeError } from "@/lib/api";
 import { playbackBlock, sections } from "@/lib/books";
 import { nextPlayable, type Collections } from "@/lib/collections";
 import { streamHls } from "@/lib/hls";
+import { retryMediaRequest } from "@/lib/mediaRequest";
 import {
   mediaFor,
   Sessions,
@@ -20,7 +21,9 @@ import {
   type PlaybackReceipt,
   type SessionCreation,
 } from "@/lib/session";
-import { positionAt } from "@/lib/position";
+import { chapterProgressAt, positionAt } from "@/lib/position";
+import { episodeTimer, readSleepPlan, validMinutes, type SleepPlan, type SleepTimer } from "@/lib/sleep";
+import { maxRate, minRate, readPlaybackRate } from "@/lib/playbackRate";
 import { seekAudio } from "@/lib/mediaSeek";
 import { Branch, Sync, type SyncAction } from "@/lib/sync";
 import type {
@@ -52,6 +55,17 @@ export interface ListeningList {
   name: string;
 }
 
+type SeekAction = "preserve" | "play";
+
+// Some browsers grant autoplay per element. Keep that element across tracks,
+// but tie every listener and asynchronous continuation to a single source.
+interface MediaBinding {
+  audio: HTMLAudioElement;
+  resource: MediaResource;
+  endMs: number;
+  stop: AbortController;
+}
+
 interface PlayerContextValue {
   book: ActivePlayerBook | null;
   state: PlayerLifecycleState;
@@ -61,6 +75,7 @@ interface PlayerContextValue {
   position: Position | null;
   durationMs: number;
   chapters: Chapter[];
+  chapterProgress: ReturnType<typeof chapterProgressAt>;
   isPlaying: boolean;
   isBusy: boolean;
   rate: number;
@@ -68,10 +83,8 @@ interface PlayerContextValue {
   setVolume: (volume: number) => void;
   sequence: ListeningList | null;
   endSequence: () => void;
-  sleepDeadline: number | null;
-  sleepAtChapter: () => void;
-  sleepLabel: string;
-  sleepArmed: boolean;
+  sleep: SleepTimer | null;
+  lastSleep: SleepPlan | null;
   conflict: SyncConflict | null;
   conflictStatus: string;
   expanded: boolean;
@@ -79,10 +92,11 @@ interface PlayerContextValue {
   playBook: (detail: BookDetail, startMs?: number, sequence?: ListeningList) => void;
   togglePlay: () => void;
   stop: () => void;
-  seekTo: (ms: number) => void;
+  seekTo: (ms: number, action?: SeekAction) => void;
   skip: (deltaMs: number) => void;
   setRate: (rate: number) => void;
-  startSleep: (minutes: number) => void;
+  startSleep: (plan: SleepPlan) => SleepTimer | undefined;
+  setFinishEpisode: (enabled: boolean) => void;
   cancelSleep: () => void;
   checkConflicts: () => Promise<void>;
   resolveConflict: (record: SyncConflict, selection: ProgressChoice, key: string) => Promise<void>;
@@ -102,6 +116,10 @@ export function usePlayerControls(): PlayerControls {
   return controls;
 }
 
+function autoplayBlocked(error: unknown): boolean {
+  return error instanceof DOMException && error.name === "NotAllowedError";
+}
+
 function samePosition(a?: Position | null, b?: Position | null): boolean {
   return (
     a?.media_version_id === b?.media_version_id &&
@@ -112,7 +130,7 @@ function samePosition(a?: Position | null, b?: Position | null): boolean {
 }
 
 export function PlayerProvider({ children }: { children: ReactNode }) {
-  const { identity, openFeedback, accountRequest, site, profile } = useApp();
+  const { identity, openFeedback, accountRequest, site, profile, refreshSite } = useApp();
   const syncLimit = useRef(profile?.limits?.sync_batch);
   useEffect(() => {
     syncLimit.current = profile?.limits?.sync_batch;
@@ -129,15 +147,12 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   const [isPlaying, setIsPlaying] = useState(false);
   const [isBusy, setIsBusy] = useState(false);
   const preferenceKey = "audnext:rate:" + identity?.user_id;
-  const [rate, setRateState] = useState(() => {
-    const saved = Number(localStorage.getItem(preferenceKey));
-    return saved >= 0.5 && saved <= 3 ? saved : 1;
-  });
+  const [rate, setRateState] = useState(() => readPlaybackRate(preferenceKey));
   const [volume, setVolumeState] = useState(1);
   const [sequence, setSequence] = useState<ListeningList | null>(null);
-  const [sleepDeadline, setSleepDeadline] = useState<number | null>(null);
-  const [sleepLabel, setSleepLabel] = useState("");
-  const [sleepArmed, setSleepArmed] = useState(false);
+  const sleepKey = "audnext:sleep:" + identity?.user_id;
+  const [lastSleep, setLastSleep] = useState(() => readSleepPlan(sleepKey));
+  const [sleep, setSleep] = useState<SleepTimer | null>(null);
   const [conflict, setConflict] = useState<SyncConflict | null>(null);
   const [conflictStatus, setConflictStatus] = useState("");
   const [expanded, setExpanded] = useState(false);
@@ -149,14 +164,14 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   const timelineRef = useRef<Timeline | null>(null);
   const cursorRef = useRef<Position | null>(null);
   const playbackRef = useRef<PlaybackReceipt | undefined>(undefined);
-  const resourceRef = useRef<MediaResource | undefined>(undefined);
-  const trackRef = useRef<Track | undefined>(undefined);
-  const audioRef = useRef<HTMLAudioElement | undefined>(undefined);
+  const elementRef = useRef<HTMLAudioElement | undefined>(undefined);
+  const mediaRef = useRef<MediaBinding | undefined>(undefined);
   const branchRef = useRef<Branch | undefined>(undefined);
   const releasingRef = useRef<Promise<void> | undefined>(undefined);
-  const mediaStopRef = useRef<AbortController | undefined>(undefined);
   const lifecycleRef = useRef<AbortController>(new AbortController());
-  const playbackWorkRef = useRef<{ abort: AbortController; done: Promise<void> } | undefined>(undefined);
+  const playbackWorkRef = useRef<
+    { abort: AbortController; done: Promise<void>; seekAction?: SeekAction } | undefined
+  >(undefined);
   const selectingRef = useRef<Promise<PlaybackReceipt> | undefined>(undefined);
   const pendingCreationRef = useRef<SessionCreation | undefined>(undefined);
   const pendingTargetRef = useRef<{ key: string; position: Position; session: string } | undefined>(
@@ -170,10 +185,9 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   const sampleAtRef = useRef<number | undefined>(undefined);
   const rateRef = useRef(rate);
   const volumeRef = useRef(volume);
-  const sleepBoundaryRef = useRef<number | null>(null);
+  const sleepRef = useRef<SleepTimer | null>(null);
   const naturalEndRef = useRef(false);
   const stallTimerRef = useRef<number | undefined>(undefined);
-  const sleepTimerRef = useRef<number | undefined>(undefined);
   const renewingRef = useRef(false);
   const nextRenewalAttemptRef = useRef(0);
   const feedbackErrorRef = useRef<{ error_code: string; related_request_id?: string } | undefined>(undefined);
@@ -193,27 +207,18 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     setTimeline(layout);
   }, []);
 
-  const clearSleepTimer = useCallback(() => {
-    if (sleepTimerRef.current !== undefined) {
-      window.clearTimeout(sleepTimerRef.current);
-      sleepTimerRef.current = undefined;
-    }
-    sleepBoundaryRef.current = null;
-    setSleepDeadline(null);
-    setSleepLabel("");
-    setSleepArmed(false);
+  const replaceSleep = useCallback((timer: SleepTimer | null) => {
+    sleepRef.current = timer;
+    setSleep(timer);
   }, []);
+  const clearSleepTimer = useCallback(() => replaceSleep(null), [replaceSleep]);
 
   const computePosition = useCallback((): Position => {
-    const audio = audioRef.current;
-    const track = trackRef.current;
-    const resource = resourceRef.current;
+    const media = mediaRef.current;
     const layout = timelineRef.current;
-    if (!audio || !track || !resource || !layout) {
-      return cursorRef.current!;
-    }
-    const limit = track.offset_ms + track.duration_ms;
-    return positionAt(layout, Math.min(limit - 1, resource.time_origin_ms + audio.currentTime * 1000));
+    if (!media || !layout) return cursorRef.current!;
+    const { audio, resource, endMs } = media;
+    return positionAt(layout, Math.min(endMs - 1, resource.time_origin_ms + audio.currentTime * 1000));
   }, []);
 
   const emitEvent = useCallback((action: SyncAction, pos: Position, elapsed?: number) => {
@@ -223,7 +228,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       branch.add(action, pos, elapsed);
       void branch.flush();
     } catch (error) {
-      audioRef.current?.pause();
+      mediaRef.current?.audio.pause();
       setIsPlaying(false);
       sampleAtRef.current = undefined;
       intendedRef.current = false;
@@ -233,7 +238,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
 
   const capture = useCallback(
     (pos?: Position) => {
-      const audio = audioRef.current;
+      const audio = mediaRef.current?.audio;
       if (!audio || sampleAtRef.current === undefined) return;
       const currentPos = pos ?? computePosition();
       const branch = branchRef.current;
@@ -252,24 +257,21 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     [computePosition, emitEvent],
   );
 
-  const cancelMedia = useCallback(() => {
-    const old = audioRef.current;
-    audioRef.current = undefined;
-    trackRef.current = undefined;
-    resourceRef.current = undefined;
-    mediaStopRef.current?.abort();
-    mediaStopRef.current = undefined;
+  const cancelMedia = useCallback((switching = false) => {
+    const old = mediaRef.current;
+    mediaRef.current = undefined;
+    old?.stop.abort();
     if (stallTimerRef.current !== undefined) {
       window.clearTimeout(stallTimerRef.current);
       stallTimerRef.current = undefined;
     }
     bufferedSeekRef.current = undefined;
     setIsPlaying(false);
-    if (!old) return;
-    old.pause();
-    old.removeAttribute("src");
-    old.load();
-    old.remove();
+    const audio = elementRef.current;
+    if (!audio || switching || !audio.hasAttribute("src")) return;
+    audio.pause();
+    audio.removeAttribute("src");
+    audio.load();
   }, []);
 
   const cancelCreation = useCallback(() => {
@@ -289,14 +291,17 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   }, [cancelCreation]);
 
   const pauseAudio = useCallback(
-    (record: boolean) => {
-      const audio = audioRef.current;
+    (record: boolean, boundary?: Position) => {
+      const audio = mediaRef.current?.audio;
       if (!audio) return;
-      capture();
+      capture(boundary);
       sampleAtRef.current = undefined;
       audio.pause();
       setIsPlaying(false);
-      const pos = computePosition();
+      const pos = boundary ?? computePosition();
+      if (boundary && mediaRef.current) {
+        audio.currentTime = (boundary.book_ms - mediaRef.current.resource.time_origin_ms) / 1000;
+      }
       displayPosition(pos);
       if (record) {
         emitEvent("pause", pos);
@@ -312,8 +317,13 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     const layout = timelineRef.current;
     if (branch && layout) {
       let pos = branch.last;
-      const audio = audioRef.current;
-      if (audio && audio.played.length > 0 && cursorRef.current?.book_ms !== layout.duration_ms) {
+      const audio = mediaRef.current?.audio;
+      if (
+        audio &&
+        !audio.ended &&
+        audio.played.length > 0 &&
+        cursorRef.current?.book_ms !== layout.duration_ms
+      ) {
         if (bufferedSeekRef.current && cursorRef.current) pos = cursorRef.current;
         else if (!audio.seeking) pos = computePosition();
       }
@@ -333,8 +343,104 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     feedbackErrorRef.current = undefined;
   }, [cancelMedia, capture, computePosition, displayPosition, emitEvent]);
 
+  const pauseForSleep = useCallback(() => {
+    clearSleepTimer();
+    naturalEndRef.current = false;
+    intendedRef.current = false;
+    if (playbackWorkRef.current) {
+      // An optimistic buffered seek may already have moved the audio element.
+      // Release it at the last confirmed cursor, ignoring a late selection.
+      cancelPlaybackWork();
+      finishSession();
+    } else if (mediaRef.current && !mediaRef.current.audio.paused) {
+      pauseAudio(true);
+    }
+    updateStatus("paused", "睡眠定时已到期");
+    notify("睡眠定时已到期，播放已暂停", "info");
+  }, [cancelPlaybackWork, clearSleepTimer, finishSession, notify, pauseAudio, updateStatus]);
+
+  // A countdown runs in real time, independent of playback speed. Resolve
+  // "finish this episode" at expiry, after any seeks and track changes.
+  const checkSleepDeadline = useCallback(() => {
+    const timer = sleepRef.current;
+    if (timer?.phase !== "countdown" || Date.now() < timer.deadline) return false;
+    const audio = mediaRef.current?.audio;
+    const layout = timelineRef.current;
+    // The final timeupdate precedes ended. Only ended knows the exact next
+    // track/window position, even when the deadline coincides with that event.
+    if (audio?.ended && intendedRef.current && !playbackWorkRef.current) return false;
+    if (
+      timer.plan.finishEpisode &&
+      layout &&
+      audio &&
+      !audio.paused &&
+      intendedRef.current &&
+      !audio.seeking
+    ) {
+      const pos = computePosition();
+      replaceSleep(episodeTimer(timer.plan, sections(layout), pos.book_ms, layout.duration_ms));
+      return false;
+    }
+    pauseForSleep();
+    return true;
+  }, [computePosition, pauseForSleep, replaceSleep]);
+
+  useEffect(() => {
+    if (sleep?.phase !== "countdown") return;
+    let timeout: number;
+    const check = () => {
+      window.clearTimeout(timeout);
+      if (sleepRef.current !== sleep) return;
+      const delay = sleep.deadline - Date.now();
+      if (delay > 0) timeout = window.setTimeout(check, delay);
+      else checkSleepDeadline();
+    };
+    check();
+    document.addEventListener("visibilitychange", check);
+    return () => {
+      window.clearTimeout(timeout);
+      document.removeEventListener("visibilitychange", check);
+    };
+  }, [sleep, checkSleepDeadline]);
+
+  const checkEpisodeEnd = useCallback(() => {
+    const timer = sleepRef.current;
+    if (timer?.phase !== "episode") return false;
+    const end = timer.endMs;
+    const audio = mediaRef.current?.audio;
+    const layout = timelineRef.current;
+    if (!audio || !layout || audio.paused || audio.seeking || playbackWorkRef.current) return false;
+    if (computePosition().book_ms < end) return false;
+    clearSleepTimer();
+    intendedRef.current = false;
+    pauseAudio(true, positionAt(layout, end));
+    updateStatus("paused", "本集结束，已暂停");
+    return true;
+  }, [clearSleepTimer, computePosition, pauseAudio, updateStatus]);
+
+  // Embedded episodes can end between two native timeupdate events, especially
+  // at 2–3×. Schedule a closer check in the last second, keeping ended in
+  // charge of actual track boundaries.
+  useEffect(() => {
+    const media = mediaRef.current;
+    if (!isPlaying || sleep?.phase !== "episode" || !position || !media) return;
+    if (sleep.endMs >= media.endMs || sleep.endMs - position.book_ms > 1000 * rate) return;
+    let timeout: number;
+    const check = () => {
+      if (sleepRef.current !== sleep || mediaRef.current !== media || media.audio.paused) return;
+      const delay = (sleep.endMs - computePosition().book_ms) / rate;
+      if (delay <= 0) checkEpisodeEnd();
+      else timeout = window.setTimeout(check, Math.max(12, delay));
+    };
+    check();
+    return () => window.clearTimeout(timeout);
+  }, [checkEpisodeEnd, computePosition, isPlaying, position, rate, sleep]);
+
   const showError = useCallback(
     (error: unknown) => {
+      if (error instanceof ApiError && error.code === "MEDIA_CHANNEL_RESTRICTED") {
+        void refreshSite();
+      }
       if (!playbackRef.current && error instanceof ApiError && error.code === "MEDIA_UNAVAILABLE") {
         failedRef.current = true;
       }
@@ -342,29 +448,26 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
         error_code: error instanceof ApiError && error.code ? error.code : "PLAYER_ERROR",
         related_request_id: error instanceof ApiError ? error.requestId : undefined,
       };
-      let msg =
-        error instanceof DOMException && error.name === "NotAllowedError"
-          ? "浏览器暂停了自动播放，请再次点击播放"
-          : describeError(error);
+      let msg = autoplayBlocked(error) ? "浏览器暂停了自动播放，请再次点击播放" : describeError(error);
       if (error instanceof ApiError && error.code === "RESUME_POSITION_REQUIRED") {
         msg += "。可拖动时间轴或从头播放";
       }
       updateStatus("failed", msg);
     },
-    [updateStatus],
+    [updateStatus, refreshSite],
   );
 
   const runPlayback = useCallback(
-    (command: (signal: AbortSignal) => Promise<void>, seek = false) => {
+    (command: (signal: AbortSignal) => Promise<void>, seekAction?: SeekAction) => {
       const lifecycle = lifecycleRef.current.signal;
       if (lifecycle.aborted) return;
       if (playbackWorkRef.current) {
-        if (!seek) return;
+        if (!seekAction) return;
         playbackWorkRef.current.abort.abort();
       }
       const abort = new AbortController();
       const signal = anySignal([lifecycle, abort.signal]);
-      updateStatus(seek ? "seeking" : "preparing", seek ? "正在跳转…" : "正在准备音频…");
+      updateStatus(seekAction ? "seeking" : "preparing", seekAction ? "正在跳转…" : "正在准备音频…");
       setIsBusy(true);
       const done = Promise.resolve()
         .then(() => {
@@ -380,7 +483,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
             if (!lifecycle.aborted) setIsBusy(false);
           }
         });
-      playbackWorkRef.current = { abort, done };
+      playbackWorkRef.current = { abort, done, seekAction };
     },
     [showError, updateStatus],
   );
@@ -454,7 +557,9 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
         if (branch !== branchRef.current && branchRef.current) {
           throw new DOMException("播放已切换", "AbortError");
         }
-        return selectPosition(branch, pos, lifecycleRef.current.signal);
+        // Finish any selection already sent before a newer seek can change the
+        // server target. Cancel its retry as soon as this command is superseded.
+        return retryMediaRequest(() => selectPosition(branch, pos, lifecycleRef.current.signal), signal);
       })();
       selectingRef.current = task;
       try {
@@ -468,7 +573,8 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     [selectPosition],
   );
 
-  const playAudioElement = useCallback(async (audio: HTMLAudioElement, signal: AbortSignal) => {
+  const playAudioElement = useCallback(async (media: MediaBinding, signal: AbortSignal) => {
+    const { audio } = media;
     const deadline = anySignal([signal, timeoutSignal(10_000)]);
     checkAbort(deadline);
     let aborted = () => {};
@@ -481,7 +587,15 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
         }),
       ]);
     } catch (error) {
-      if (audioRef.current === audio && !signal.aborted) audio.pause();
+      if (mediaRef.current === media && !signal.aborted) {
+        // pause() dispatches asynchronously, after the command can have failed.
+        // Never classify an internal timeout as a reader's pause or sync 0:00.
+        const blocked = autoplayBlocked(error);
+        if (blocked) intendedRef.current = false;
+        failedRef.current = !blocked;
+        audio.pause();
+        setIsPlaying(false);
+      }
       throw error;
     } finally {
       deadline.removeEventListener("abort", aborted);
@@ -495,9 +609,12 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   const recoverRef = useRef<(signal: AbortSignal) => Promise<void>>(async () => {});
 
   const afterPlayback = useCallback(
-    async (audio: HTMLAudioElement, command: (signal: AbortSignal) => Promise<void>) => {
+    async (media: MediaBinding, command: (signal: AbortSignal) => Promise<void>) => {
       const isCurrent = () =>
-        !lifecycleRef.current.signal.aborted && audioRef.current === audio && intendedRef.current;
+        !lifecycleRef.current.signal.aborted &&
+        mediaRef.current === media &&
+        !media.stop.signal.aborted &&
+        intendedRef.current;
       while (isCurrent() && playbackWorkRef.current) {
         await playbackWorkRef.current.done;
       }
@@ -507,11 +624,11 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   );
 
   const requestRecovery = useCallback(
-    (audio: HTMLAudioElement) => {
+    (media: MediaBinding) => {
       if (!failedRef.current || !intendedRef.current || attemptedRecoveryRef.current) return;
-      void afterPlayback(audio, async (signal) => {
+      void afterPlayback(media, async (signal) => {
         if (
-          audioRef.current === audio &&
+          mediaRef.current === media &&
           intendedRef.current &&
           failedRef.current &&
           !attemptedRecoveryRef.current
@@ -524,36 +641,33 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   );
 
   const attachAudio = useCallback(
-    (resource: MediaResource, track: Track, offset: number): HTMLAudioElement => {
-      cancelMedia();
-      const audio = document.createElement("audio");
+    (resource: MediaResource, track: Track, offset: number): MediaBinding => {
+      cancelMedia(true);
+      const audio = (elementRef.current ??= document.createElement("audio"));
+      const stop = new AbortController();
+      const media: MediaBinding = {
+        audio,
+        resource,
+        endMs: resource.window_end_ms ?? track.offset_ms + track.duration_ms,
+        stop,
+      };
+      mediaRef.current = media;
       audio.preload = "auto";
       audio.defaultPlaybackRate = rateRef.current;
       audio.playbackRate = rateRef.current;
       audio.volume = volumeRef.current;
-      audioRef.current = audio;
-      trackRef.current = track;
-      resourceRef.current = resource;
 
       const on = (eventName: string, cb: () => void) =>
-        audio.addEventListener(eventName, () => {
-          if (audioRef.current === audio && !lifecycleRef.current.signal.aborted) cb();
-        });
+        audio.addEventListener(
+          eventName,
+          () => {
+            if (mediaRef.current === media && !lifecycleRef.current.signal.aborted) cb();
+          },
+          { signal: stop.signal },
+        );
 
       on("timeupdate", () => {
-        if (
-          sleepBoundaryRef.current !== null &&
-          !audio.paused &&
-          !audio.seeking &&
-          !playbackWorkRef.current &&
-          computePosition().book_ms >= sleepBoundaryRef.current
-        ) {
-          clearSleepTimer();
-          intendedRef.current = false;
-          pauseAudio(true);
-          updateStatus("paused", "本章结束，已暂停");
-          return;
-        }
+        if (checkSleepDeadline() || checkEpisodeEnd()) return;
         if (sampleAtRef.current !== undefined && performance.now() - sampleAtRef.current > 2000) {
           const pos = computePosition();
           if (branchRef.current && pos.book_ms > branchRef.current.last.book_ms) {
@@ -617,11 +731,11 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
         updateStatus("buffering", "正在缓冲…");
         if (stallTimerRef.current !== undefined) window.clearTimeout(stallTimerRef.current);
         stallTimerRef.current = window.setTimeout(() => {
-          if (audioRef.current !== audio || audio.paused || !intendedRef.current) return;
+          if (mediaRef.current !== media || audio.paused || !intendedRef.current) return;
           failedRef.current = true;
           feedbackErrorRef.current = { error_code: "BUFFER_TIMEOUT" };
           updateStatus("failed", "音频缓冲超时，可重试播放");
-          requestRecovery(audio);
+          requestRecovery(media);
         }, 12_000);
       });
 
@@ -636,35 +750,44 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       });
 
       on("ended", () => {
-        void afterPlayback(audio, async (signal) => {
+        void afterPlayback(media, async (signal) => {
           const layout = timelineRef.current;
           if (!audio.ended || !playbackRef.current || !layout) return;
-          const nativeWindowEnd =
-            resource.kind === "manifests" && !audio.currentSrc.startsWith("blob:")
-              ? resource.window_end_ms
-              : undefined;
-          const next = positionAt(layout, nativeWindowEnd ?? track.offset_ms + track.duration_ms);
+          const at = media.endMs;
+          const timer = sleepRef.current;
+          let end = timer?.phase === "episode" ? timer.endMs : undefined;
+          if (timer?.phase === "countdown" && Date.now() >= timer.deadline) {
+            if (timer.plan.finishEpisode) {
+              const waiting = episodeTimer(timer.plan, sections(layout), at - 1, layout.duration_ms);
+              replaceSleep(waiting);
+              end = waiting.endMs;
+            } else end = at;
+          }
+          const sleepHere = end !== undefined && at >= end;
+          const next = positionAt(layout, Math.min(at, end ?? at));
           capture(next);
           sampleAtRef.current = undefined;
           displayPosition(next);
           if (branchRef.current && branchRef.current.last.book_ms !== next.book_ms) {
             emitEvent("play", next);
           }
-          const sleepHere = sleepBoundaryRef.current !== null && next.book_ms >= sleepBoundaryRef.current;
           if (next.book_ms === layout.duration_ms) {
             naturalEndRef.current = !sleepHere;
             finishSession();
             updateStatus("ended", "已到书尾");
-            clearSleepTimer();
+            if (sleepHere) clearSleepTimer();
           } else if (sleepHere) {
             clearSleepTimer();
             finishSession();
             displayPosition(next);
-            updateStatus("paused", "本章结束，已暂停");
+            updateStatus("paused", "本集结束，已暂停");
           } else if (intendedRef.current && branchRef.current) {
+            // Retire the exhausted source *before* a fallible request. A retry
+            // must use the confirmed boundary even if the response never arrives.
+            cancelMedia(true);
             const current = playbackRef.current;
             const following =
-              !nativeWindowEnd && current.state === "ready" && mediaFor(current, next)
+              resource.kind !== "manifests" && current.state === "ready" && mediaFor(current, next)
                 ? current
                 : await selectTarget(branchRef.current, next, signal);
             await applyRef.current(following, next, false, signal);
@@ -675,34 +798,43 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       on("error", () => {
         failedRef.current = true;
         feedbackErrorRef.current = { error_code: "MEDIA_ELEMENT_ERROR" };
+        void refreshSite();
         updateStatus("failed", "媒体暂不可读，可重试播放");
-        requestRecovery(audio);
+        requestRecovery(media);
       });
 
       if (resource.kind === "manifests" && syncRef.current && sessionsRef.current) {
-        const stopCtrl = new AbortController();
-        mediaStopRef.current = stopCtrl;
+        // MSE can continue right across track boundaries just like any
+        // other transcode window. Native HLS still ends at its own window.
+        const layout = timelineRef.current!;
         streamHls(
           audio,
           resource,
           offset,
-          track.offset_ms + track.duration_ms,
+          resource.window_end_ms === undefined ? media.endMs : layout.duration_ms,
           syncRef.current.identity,
-          stopCtrl.signal,
-          async (ms) => {
-            const at = positionAt(timelineRef.current!, ms);
-            const receipt = await selectTarget(branchRef.current!, at, stopCtrl.signal);
-            const ready = await sessionsRef.current!.ready(receipt, stopCtrl.signal);
-            checkAbort(stopCtrl.signal);
-            const following = mediaFor(ready, at);
-            if (!following || following.kind !== "manifests") throw new Error("缺少后续播放窗口");
-            return following;
-          },
-          (error) => {
-            if (audioRef.current !== audio) return;
-            failedRef.current = true;
-            showError(error);
-            requestRecovery(audio);
+          stop.signal,
+          {
+            nextWindow: async (ms) => {
+              const timer = sleepRef.current;
+              if (timer?.phase === "episode" && timer.endMs <= ms) return null;
+              const at = positionAt(layout, ms);
+              const receipt = await selectTarget(branchRef.current!, at, stop.signal);
+              const ready = await sessionsRef.current!.ready(receipt, stop.signal);
+              checkAbort(stop.signal);
+              const following = mediaFor(ready, at);
+              if (following?.kind !== "manifests") throw new Error("缺少后续播放窗口");
+              return following;
+            },
+            onAdvance: (endMs) => {
+              media.endMs = endMs;
+            },
+            onError: (error) => {
+              if (mediaRef.current !== media) return;
+              failedRef.current = true;
+              showError(error);
+              requestRecovery(media);
+            },
           },
         );
       } else if (resource.kind === "tracks" && resource.etag) {
@@ -712,13 +844,15 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       } else {
         audio.src = resource.url;
       }
-      return audio;
+      return media;
     },
     [
       afterPlayback,
       cancelMedia,
       cancelPlaybackWork,
       capture,
+      checkEpisodeEnd,
+      checkSleepDeadline,
       clearSleepTimer,
       computePosition,
       displayPosition,
@@ -726,6 +860,8 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       ensureActive,
       finishSession,
       pauseAudio,
+      replaceSleep,
+      refreshSite,
       requestRecovery,
       selectTarget,
       showError,
@@ -739,8 +875,22 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     setPlaybackMode(receipt.mode);
     applyTimeline(receipt.timeline);
     displayPosition(pos);
+    // Commit a chapter's play request only after its seek is confirmed.
+    // A cancelled selection must never start the old audio.
+    const playFromHere = seek && playbackWorkRef.current?.seekAction === "play";
+    if (playFromHere) intendedRef.current = true;
     if (seek) emitEvent("seek", pos);
+    const timer = sleepRef.current;
+    if (timer?.phase === "pending") {
+      replaceSleep(
+        episodeTimer(timer.plan, sections(receipt.timeline), pos.book_ms, receipt.timeline.duration_ms),
+      );
+    } else if (timer?.phase === "episode" && pos.book_ms >= timer.endMs) {
+      clearSleepTimer();
+      if (!playFromHere) intendedRef.current = false;
+    }
     if (pos.book_ms === receipt.timeline.duration_ms) {
+      clearSleepTimer();
       cancelMedia();
       intendedRef.current = false;
       updateStatus("ended", "已到书尾");
@@ -750,7 +900,8 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       cancelMedia();
       updateStatus("preparing", "正在准备选中位置的音频…");
     }
-    const description = await sessionsRef.current!.ready(receipt, signal);
+    const description =
+      receipt.state === "ready" ? receipt : await sessionsRef.current!.ready(receipt, signal);
     checkAbort(signal);
     playbackRef.current = description;
     const track = description.timeline.tracks.find((t) => t.track_id === pos.track_id)!;
@@ -765,26 +916,31 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       return false;
     };
 
+    const active = mediaRef.current;
     const sameResource =
-      audioRef.current &&
-      resourceRef.current?.url === resource.url &&
-      resourceRef.current.etag === resource.etag &&
-      !audioRef.current.error &&
-      (resource.kind !== "manifests" ||
-        (!mediaStopRef.current?.signal.aborted && inBuffer(audioRef.current, offset)));
+      active &&
+      !active.stop.signal.aborted &&
+      active.resource.url === resource.url &&
+      active.resource.etag === resource.etag &&
+      !active.audio.error &&
+      (resource.kind !== "manifests" || inBuffer(active.audio, offset));
 
-    const audio = sameResource ? audioRef.current! : attachAudio(resource, track, offset);
+    const media = sameResource ? active : attachAudio(resource, track, offset);
     failedRef.current = false;
     feedbackErrorRef.current = undefined;
     try {
-      await seekAudio(audio, offset, signal);
+      // At a fresh track start there is nothing to seek. Request playback in
+      // the same turn as src, even if background preloading is delayed.
+      if (sameResource || offset !== 0 || !intendedRef.current) {
+        await seekAudio(media.audio, offset, signal);
+      }
       checkAbort(signal);
-      if (intendedRef.current) await playAudioElement(audio, signal);
+      if (intendedRef.current) await playAudioElement(media, signal);
       else updateStatus("paused", "已暂停");
     } catch (error) {
-      if (!signal.aborted && audioRef.current === audio) {
+      if (!signal.aborted && mediaRef.current === media && !autoplayBlocked(error)) {
         failedRef.current = true;
-        requestRecovery(audio);
+        requestRecovery(media);
       }
       throw error;
     }
@@ -911,27 +1067,31 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
         branch.conflict ||
         branch.historyOnly
       ) {
+        // A sleep stop at a track boundary releases the session. Seeking
+        // afterwards must preserve pause just as an in-session seek does.
+        const resume = intendedRef.current;
         finishSession();
-        intendedRef.current = true;
+        intendedRef.current = resume;
         await openSession(signal, pos);
         return;
       }
       pauseAudio(false);
       updateStatus("seeking", "正在跳转…");
-      mediaStopRef.current?.abort();
+      const active = mediaRef.current;
+      if (active?.resource.kind === "manifests") active.stop.abort();
 
       let prepared: { audio: HTMLAudioElement; previousTime: number } | undefined;
-      const audio = audioRef.current;
+      const audio = mediaRef.current?.audio;
       if (
         audio &&
-        resourceRef.current?.kind !== "manifests" &&
-        trackRef.current?.track_id === pos.track_id &&
+        active?.resource.kind !== "manifests" &&
+        active?.resource.track_id === pos.track_id &&
         !audio.error &&
         audio.paused &&
         pos.book_ms !== layout.duration_ms &&
         Date.parse(branch.session.active_until) - Date.now() > 30_000
       ) {
-        const t = (pos.book_ms - resourceRef.current!.time_origin_ms) / 1000;
+        const t = (pos.book_ms - active.resource.time_origin_ms) / 1000;
         for (let i = 0; i < audio.buffered.length; i++) {
           if (audio.buffered.start(i) <= t && t < audio.buffered.end(i)) {
             prepared = { audio, previousTime: audio.currentTime };
@@ -969,7 +1129,8 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
         await openSession(signal);
         return;
       }
-      if (!audioRef.current || failedRef.current) {
+      const media = mediaRef.current;
+      if (!media || media.stop.signal.aborted || media.audio.ended || failedRef.current) {
         await recoverRef.current(signal);
         return;
       }
@@ -980,7 +1141,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       }
       checkAbort(signal);
       if (cursorRef.current?.book_ms === timelineRef.current?.duration_ms) return;
-      await playAudioElement(audioRef.current, signal);
+      await playAudioElement(media, signal);
     },
     [ensureActive, finishSession, openSession, playAudioElement, selectTarget],
   );
@@ -1015,8 +1176,8 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
         setSyncMessage(message);
         if (
           (branchRef.current?.historyOnly || branchRef.current?.conflict) &&
-          audioRef.current &&
-          !audioRef.current.paused
+          mediaRef.current &&
+          !mediaRef.current.audio.paused
         ) {
           intendedRef.current = false;
           pauseAudio(false);
@@ -1038,7 +1199,10 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     };
     const onOnline = () => {
       attemptedRecoveryRef.current = false;
-      if (audioRef.current) requestRecovery(audioRef.current);
+      if (mediaRef.current) requestRecovery(mediaRef.current);
+      else if (intendedRef.current && branchRef.current && playbackRef.current && !playbackWorkRef.current) {
+        runPlayback(recoverRef.current);
+      }
     };
     window.addEventListener("pagehide", onPageHide);
     window.addEventListener("online", onOnline);
@@ -1058,7 +1222,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   const togglePlay = useCallback(() => {
     naturalEndRef.current = false;
     runPlayback(async (signal) => {
-      if (!failedRef.current && audioRef.current && !audioRef.current.paused) {
+      if (!failedRef.current && mediaRef.current && !mediaRef.current.audio.paused) {
         intendedRef.current = false;
         pauseAudio(true);
       } else {
@@ -1074,7 +1238,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   }, [jumpTo, pauseAudio, runPlayback, startPlayback]);
 
   const playBook = useCallback(
-    (detail: BookDetail, startMs?: number, list?: ListeningList) => {
+    (detail: BookDetail, startMs?: number, list?: ListeningList, autoAdvance = false) => {
       const reason = playbackBlock(detail, site);
       if (!identity || reason || !detail.timeline?.tracks?.length) {
         if (reason) notify(reason, "error");
@@ -1088,7 +1252,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       if (changed) {
         cancelPlaybackWork();
         finishSession();
-        clearSleepTimer();
+        if (!autoAdvance || sleepRef.current?.phase !== "countdown") clearSleepTimer();
         lifecycleRef.current.abort();
         lifecycleRef.current = new AbortController();
 
@@ -1112,9 +1276,8 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       }
       if (startMs !== undefined) {
         const pos = positionAt(detail.timeline, startMs);
-        intendedRef.current = true;
-        runPlayback((signal) => jumpTo(pos, signal), true);
-      } else if (!playbackWorkRef.current && (!audioRef.current || audioRef.current.paused)) {
+        runPlayback((signal) => jumpTo(pos, signal), "play");
+      } else if (!playbackWorkRef.current && (!mediaRef.current || mediaRef.current.audio.paused)) {
         // Session creation already resolves server progress and local pending
         // changes. A second progress fetch races this authoritative position.
         togglePlay();
@@ -1139,14 +1302,18 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   const endSequence = useCallback(() => setSequence(null), []);
 
   useEffect(() => {
-    if (state !== "ended" || !naturalEndRef.current || !book || !sequence) return;
+    if (state !== "ended") return;
+    if (!naturalEndRef.current || !book || !sequence) {
+      clearSleepTimer();
+      return;
+    }
     const controller = new AbortController();
     const { signal } = controller;
     // Re-read the list when a book actually ends. Never remove an entry, and
     // never start a different book because the user dragged to the end.
     void (async () => {
       const result = await accountRequest<Collections>(
-        "/me/collections?preview=true",
+        "/me/collections?preview=true&collection_id=" + sequence.id,
         "GET",
         undefined,
         undefined,
@@ -1169,14 +1336,26 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       if (signal.aborted || !naturalEndRef.current || bookRef.current !== book) return;
       const reason = playbackBlock(detail, site);
       if (reason) throw new Error(reason);
-      playBook(detail, undefined, { ...sequence, name: list?.name || "收听队列" });
+      if (!checkSleepDeadline())
+        playBook(detail, undefined, { ...sequence, name: list?.name || "收听队列" }, true);
     })().catch((error) => {
       if (signal.aborted) return;
       notify("连播已停止。" + describeError(error), "error");
       endSequence();
     });
     return () => controller.abort();
-  }, [accountRequest, book, endSequence, notify, playBook, sequence, site, state]);
+  }, [
+    accountRequest,
+    book,
+    checkSleepDeadline,
+    clearSleepTimer,
+    endSequence,
+    notify,
+    playBook,
+    sequence,
+    site,
+    state,
+  ]);
 
   const stop = useCallback(() => {
     naturalEndRef.current = false;
@@ -1192,10 +1371,19 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   }, [cancelPlaybackWork, clearSleepTimer, finishSession, updateStatus]);
 
   useEffect(() => {
+    if (!isPlaying) return;
+    // A long, already-buffered track need not make another media request.
+    const timer = window.setInterval(() => {
+      if (navigator.onLine) void refreshSite();
+    }, 30_000);
+    return () => window.clearInterval(timer);
+  }, [isPlaying, refreshSite]);
+
+  useEffect(() => {
     if (!bookRef.current || !site) return;
     if (!site.web_playback) {
       stop();
-      notify("站点已暂停网页播放", "info");
+      notify(site.media_notice?.message || "站点已暂停网页播放", "info");
     } else if (site.maintenance && sequence) {
       // Maintenance blocks new sessions. Let an admitted session finish.
       endSequence();
@@ -1204,12 +1392,12 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   }, [site, sequence, endSequence, stop, notify]);
 
   const seekTo = useCallback(
-    (ms: number) => {
+    (ms: number, action: SeekAction = "preserve") => {
       const layout = timelineRef.current;
       if (!layout) return;
       naturalEndRef.current = false;
       const pos = positionAt(layout, ms);
-      runPlayback((signal) => jumpTo(pos, signal), true);
+      runPlayback((signal) => jumpTo(pos, signal), action);
     },
     [jumpTo, runPlayback],
   );
@@ -1226,7 +1414,13 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
 
   const setRate = useCallback(
     (nextRate: number) => {
-      if (!Number.isFinite(nextRate) || nextRate < 0.5 || nextRate > 3) return;
+      if (
+        !Number.isFinite(nextRate) ||
+        nextRate < minRate ||
+        nextRate > maxRate ||
+        rateRef.current === nextRate
+      )
+        return;
       capture();
       rateRef.current = nextRate;
       try {
@@ -1235,7 +1429,10 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
         /* Optional. */
       }
       setRateState(nextRate);
-      if (audioRef.current) audioRef.current.playbackRate = nextRate;
+      if (mediaRef.current) {
+        mediaRef.current.audio.defaultPlaybackRate = nextRate;
+        mediaRef.current.audio.playbackRate = nextRate;
+      }
     },
     [capture, preferenceKey],
   );
@@ -1244,41 +1441,55 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     if (next < 0 || next > 1 || !Number.isFinite(next)) return;
     volumeRef.current = next;
     setVolumeState(next);
-    if (audioRef.current) audioRef.current.volume = next;
+    if (mediaRef.current) mediaRef.current.audio.volume = next;
   }, []);
 
-  const sleepAtChapter = useCallback(() => {
-    const layout = timelineRef.current;
-    const current = cursorRef.current;
-    if (!layout || !current) return;
-    const chapter = sections(layout).find((c) => c.end_ms > current.book_ms);
-    const target = chapter?.end_ms ?? layout.duration_ms;
-    if (target <= current.book_ms) return;
-    clearSleepTimer();
-    sleepBoundaryRef.current = target;
-    setSleepArmed(true);
-    setSleepLabel("本章结束时暂停");
-    notify("已设置本章结束时暂停", "success");
-  }, [clearSleepTimer, notify]);
+  const rememberSleep = useCallback(
+    (plan: SleepPlan) => {
+      setLastSleep(plan);
+      try {
+        localStorage.setItem(sleepKey, JSON.stringify(plan));
+      } catch {
+        // Retain the choice for this session even if storage is unavailable.
+      }
+    },
+    [sleepKey],
+  );
 
   const startSleep = useCallback(
-    (minutes: number) => {
-      if (!Number.isInteger(minutes) || minutes < 1 || minutes > 360) return;
-      clearSleepTimer();
-      setSleepDeadline(Date.now() + minutes * 60_000);
-      setSleepLabel(`${minutes} 分钟后暂停`);
-      setSleepArmed(true);
-      sleepTimerRef.current = window.setTimeout(() => {
-        clearSleepTimer();
-        intendedRef.current = false;
-        cancelPlaybackWork();
-        pauseAudio(true);
-        updateStatus("paused", "睡眠定时已到期");
-        notify("睡眠定时已到期，播放已暂停", "info");
-      }, minutes * 60_000);
-      notify(`已设置睡眠定时：${minutes} 分钟后暂停`, "success");
+    (plan: SleepPlan) => {
+      const layout = timelineRef.current;
+      const current = cursorRef.current;
+      if (!layout || !current || current.book_ms >= layout.duration_ms) return;
+      if (plan.mode === "time" && !validMinutes(plan.minutes)) return;
+      let timer: SleepTimer;
+      if (plan.mode === "time") {
+        timer = { phase: "countdown", plan, deadline: Date.now() + plan.minutes * 60_000 };
+      } else if (playbackWorkRef.current && (!playbackRef.current || pendingTargetRef.current)) {
+        // Until the initial session or seek resolves, the displayed cursor
+        // can still be a placeholder for a different episode.
+        timer = { phase: "pending", plan };
+      } else {
+        const at = mediaRef.current && !mediaRef.current.audio.paused ? computePosition() : current;
+        timer = episodeTimer(plan, sections(layout), at.book_ms, layout.duration_ms);
+      }
+      rememberSleep(plan);
+      replaceSleep(timer);
+      return timer;
     },
-    [cancelPlaybackWork, clearSleepTimer, notify, pauseAudio, updateStatus],
+    [computePosition, rememberSleep, replaceSleep],
+  );
+
+  const setFinishEpisode = useCallback(
+    (enabled: boolean) => {
+      const timer = sleepRef.current;
+      if (timer?.plan.mode !== "time") return;
+      const plan = { ...timer.plan, finishEpisode: enabled };
+      rememberSleep(plan);
+      if (timer.phase === "countdown") replaceSleep({ ...timer, plan });
+      else if (!enabled) pauseForSleep();
+    },
+    [pauseForSleep, rememberSleep, replaceSleep],
   );
 
   const checkConflicts = useCallback(async () => {
@@ -1370,6 +1581,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       position,
       durationMs: timeline?.duration_ms ?? 0,
       chapters: chapterList,
+      chapterProgress: chapterProgressAt(chapterList, position?.book_ms ?? 0, timeline?.duration_ms ?? 0),
       isPlaying,
       isBusy,
       rate,
@@ -1377,10 +1589,9 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       setVolume,
       sequence,
       endSequence,
-      sleepDeadline,
-      sleepAtChapter,
-      sleepLabel,
-      sleepArmed,
+      sleep,
+      lastSleep,
+      setFinishEpisode,
       conflict,
       conflictStatus,
       expanded,
@@ -1414,10 +1625,9 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       setVolume,
       sequence,
       endSequence,
-      sleepDeadline,
-      sleepAtChapter,
-      sleepLabel,
-      sleepArmed,
+      sleep,
+      lastSleep,
+      setFinishEpisode,
       conflict,
       conflictStatus,
       expanded,

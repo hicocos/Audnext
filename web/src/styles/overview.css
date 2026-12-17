@@ -959,3 +959,11 @@
   box-shadow: inset 0 0 0 1px currentColor;
   color: var(--warning);
 }
+
+.desk-attention[data-waiting] {
+  background: var(--accent-soft);
+  border-color: var(--glass-border-subtle);
+}
+.desk-attention[data-waiting] > div > button :is(svg, span) {
+  color: var(--accent);
+}

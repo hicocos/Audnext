@@ -83,6 +83,20 @@ def exercise_pages(client, sql, token, abs_token):
             if not cursor:
                 return result
 
+    def numbered(path, total, limit, **params):
+        # Switching the display flag must preserve both membership and the opaque cursor.
+        cursor = {}
+        pages = (total + limit - 1) // limit
+        for number in range(1, max(1, pages) + 1):
+            url = path + "?" + urlencode(dict(limit=limit, **params, **cursor))
+            page = get(url + "&include_total=true")
+            assert page.pop("total_pages") == pages, (path, params, number, page.keys())
+            assert page.pop("current_page", None) == (number if total else None)
+            assert len(page["items"]) == min(limit, total - limit * (number - 1))
+            assert bool(page["next_cursor"]) == (number < pages)
+            assert page == get(url)
+            cursor = dict(cursor=page["next_cursor"])
+
     library = sql("SELECT md5('library0')::uuid")
     other = sql("SELECT md5('library2')::uuid")
     author = sql("SELECT entity_id FROM named_entities WHERE name='作家3'")
@@ -95,6 +109,13 @@ def exercise_pages(client, sql, token, abs_token):
     assert not items(sort="title", narrator_id=author)["items"]
     assert not items(sort="title", series_id=author)["items"]
     expected = [n for n in range(1, 100) if n % 3 != 2]
+    numbered("items", 0, 12, q="0000002", sort="title")
+    numbered("items", len(expected), 11, q="00000", sort="relevance", cards="true")
+    numbered("items", len(expected), 13, q="00000")
+    numbered("items", 7, 2, series_id=series, sort="volume")
+    numbered("items", 33, 12, q="山海 00000", sort="title", library_id=library,
+             availability="available", has_audio="true")
+    numbered("discovery/entities", 0, 6, kind="authors", q="不存在的作家")
     for params in [{}, dict(sort="title"), dict(sort="relevance"), dict(sort="approximate")]:
         result = pages(13, q="00000", **params)
         assert [int(item["title"].split()[1]) for item in result] == expected
@@ -155,12 +176,14 @@ def exercise_pages(client, sql, token, abs_token):
                        JOIN scan_locations l ON l.item_id=i.item_id
                        WHERE e.kind='{kind}' AND NOT i.hidden AND i.library_id<>'{other}'
                          AND {scan} AND {scope}
-                       GROUP BY e.entity_id ORDER BY e.name COLLATE "C",e.entity_id LIMIT 19""")
+                       GROUP BY e.entity_id ORDER BY e.name COLLATE "C",e.entity_id""")
         expected = [dict(entity_id=entity, name=name, item_count=int(count))
                     for entity, name, count in (line.split("|") for line in rows.splitlines())]
         fetched, cursor = [], {}
-        for _ in range(3):
-            page = entities(kind=kind, limit=6, **params, **cursor)
+        for number in range(1, 4):
+            page = entities(kind=kind, limit=6, include_total="true", **params, **cursor)
+            assert page["total_pages"] == (len(expected) + 5) // 6
+            assert page.get("current_page") == (number if expected else None)
             fetched.extend(page["items"])
             if not page["next_cursor"]:
                 break
@@ -179,6 +202,19 @@ def exercise_pages(client, sql, token, abs_token):
     sql("UPDATE catalog_items SET hidden=false WHERE item_id=ANY(:'ids'::uuid[])",
         "-v", "ids={" + ",".join(changed.splitlines()) + "}")
     assert get("me/continue?limit=10&preview=true")["items"]
+    assert set(get("me/continue")) == {"items"}
+    # Tied timestamps and null confirmation times must not change the count.
+    sql("""INSERT INTO user_shelf(user_id,item_id,added_at)
+           SELECT user_id,md5('item'||n)::uuid,now() FROM users CROSS JOIN generate_series(1,100)n
+           WHERE username='trial'""")
+    for recent in ("true", "false"):
+        numbered("me/shelf", 66, 24, cards="true", recent=recent)
+    sql("DELETE FROM user_shelf")
+    first = get("me/continue?limit=1&include_total=true&preview=true")
+    assert first["total_pages"] > 1 and first["current_page"] == 1
+    second = get("me/continue?limit=1&include_total=true&preview=true&" +
+                 urlencode(dict(cursor=first["next_cursor"])))
+    assert second["total_pages"] == first["total_pages"] and second["current_page"] == 2
     for state in ("in_progress", "completed_history", "completed", "not_started"):
         assert items(sort="title", listening=state)["items"]
 
@@ -230,13 +266,17 @@ def exercise_pages(client, sql, token, abs_token):
         if rows:
             expected_shelves[label] = (len(rows), rows[:3])
     shelves = client.request(path + "/personalized?limit=3", abs_token)
-    assert [s["id"] for s in shelves] == list(expected_shelves)
+    assert [s["id"] for s in shelves if s["id"] in expected_shelves] == list(expected_shelves)
+    assert {"recent-series","newest-authors","discover"}.issubset({s["id"] for s in shelves})
     for shelf in shelves:
+        assert 0<len(shelf["entities"])<=min(3,shelf["total"])
+        if shelf["id"] not in expected_shelves:
+            continue
         total, identifiers = expected_shelves[shelf["id"]]
         assert shelf["total"] == total and [b["id"] for b in shelf["entities"]] == identifiers
     sql(f"UPDATE library_grants SET can_play=false WHERE library_id='{library}'")
     restricted = client.request(path + "/personalized?limit=3", abs_token)
-    assert restricted == [s for s in shelves if s["id"] == "recently-added"]
+    assert restricted == [s for s in shelves if s["id"] in ("recently-added","recent-series","newest-authors")]
     sql(f"UPDATE library_grants SET can_play=true WHERE library_id='{library}'")
     print("Catalog visibility, search, cursor, progress, and ABS pagination passed")
 
@@ -314,6 +354,17 @@ def exercise_home(client, sql, token, abs_token):
     home = client.request("/api/v1/me/library-home", token)
     assert len(home["recently_added"]) == 10
     assert all(row["library_id"] != library for row in home["recently_added"])
+    endpoint = "/api/v1/me/library-home?recent_limit="
+    grid = client.request(endpoint + "13", token)
+    assert grid["counts"] == home["counts"] and grid["continue_series"] == home["continue_series"]
+    assert grid["recently_added"][:10] == home["recently_added"]
+    # The other library (n % 3 == 2) is inaccessible even when requesting extra books.
+    assert [int(row["title"].split()[1]) for row in grid["recently_added"]] == [
+        n for n in range(1, 20) if n % 3 != 2]
+    scoped = client.request(endpoint + "2&library_id=" + library, token)
+    assert [row["title"] for row in scoped["recently_added"]] == ["Old4", "Old3"]
+    for invalid in ("0", "14", "-1", "invalid"):
+        client.request(endpoint + invalid, token, status=400)
     # A recorded edition can still have no tracks. After finishing book 1,
     # skip book 2 (no tracks) and book 3 (pending snapshot), then try book 4.
     sql(f"""

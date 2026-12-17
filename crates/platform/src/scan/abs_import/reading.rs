@@ -121,7 +121,7 @@ pub(super) async fn inspect(
             return Err("SOURCE_SIZE_CHANGED");
         }
         let (hash, size) = tokio::time::timeout(
-            settings.probe_timeout,
+            crate::scan::hash_timeout(settings.probe_timeout, stamp.size()),
             media::hash(file, settings.max_file_bytes, &mut stop),
         )
         .await

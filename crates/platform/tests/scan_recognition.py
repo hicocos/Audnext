@@ -50,7 +50,8 @@ def fixture(root, work):
         mp3(book / f"{n:04d} {title}.mp3", title=title, artist="刘慈欣", album="三体")
     (book / "desc.txt").write_text("第一段简介\n第二段简介")
     (book.parent / "desc.txt").write_text("作者目录的说明不属于任何一本书")
-    mp3(book.parent / "三体{赵六}" / "0001 科学边界.mp3", title="科学边界", artist="刘慈欣", album="三体")
+    mp3(book.parent / "三体{赵六}" / "0001 科学边界.mp3", title="科学边界",
+        artist="发行账号", composer="刘慈欣", album="三体")
     for n in (1, 2):
         mp3(root / f"根目录单书{n}.mp3")
         mp3(book.parent / "球状闪电 {李四、王五}" / f"{n:04d} 音频{n}.mp3")
@@ -83,15 +84,19 @@ def fixture(root, work):
     mp3(mixed / "01.mp3", artist="艺人", album_artist="次选", album="音频", title="开始",
         composer="作曲", narrator="标签", genre="小说//文学", date=2025, language="zh",
         grouping="分组 #1a", publisher="书社")
-    (mixed / "test.nfo").write_text("Title: NFO\nAuthor: 老张\nRead By: 老李\nTags: 在读, 收藏\n")
+    (mixed / "test.nfo").write_text("Title: NFO\nAuthor: 老张\nRead By: 老李\nTags: 在读, 收藏\n"
+                                    "Publisher: 书社\nLanguage: und\nISBN: 123\nUnabridged: yes\nDate: 2025\n")
     (mixed / "desc.txt").write_text("第一行\n第二行")
     (mixed / "reader.txt").write_text("张三,李四\n不采用")
     (mixed / "test.opf").write_text(
         '<package xmlns:dc="http://purl.org/dc/elements/1.1/"><metadata>'
         '<dc:title>OPF</dc:title><dc:creator>作者甲</dc:creator>'
+        '<dc:publisher>书社</dc:publisher><dc:language>und</dc:language><dc:date>2025</dc:date>'
         '<dc:subject>OPF分类</dc:subject><dc:subject>文学</dc:subject></metadata></package>')
     (mixed / "metadata.json").write_text(json.dumps({
         "title": "ABS", "series": ["作品集 #3"], "tags": ["在听"],
+        "publisher": "书社", "publishedYear": 2025, "publishedDate": "2025-01-01", "language": "und",
+        "isbn": "123", "asin": "B0015T963C", "abridged": True,
         "chapters": [{"title": "自定章节", "start": 0, "end": 0.2335}],
     }))
     (mixed / "book.json").write_text('{"metadata":{"title":"原生"}}')
@@ -141,8 +146,8 @@ def check(work, env, sql):
     env.update(AB_PUBLIC_ORIGIN="https://localhost", AB_API_LISTEN=f"127.0.0.1:{port}",
                AB_WORKER_LISTEN="127.0.0.1:0", AB_SCAN_RECONCILE_SECONDS="0", AB_SCAN_STABLE_MS="0",
                AB_MEDIA_DIR=str(media), AB_FFPROBE=FFPROBE, AB_FFMPEG=FFMPEG)
-    if LONG > 4096:
-        env.update(AB_SCAN_MAX_TRACKS=str(LONG), AB_SCAN_MAX_CHAPTERS=str(LONG))
+    # Explicitly exercise the optional snapshot journal and repair paths.
+    env.update(AB_SCAN_COPY_TRACKS="1")
 
     def scan(item=None, mode="incremental", expected_error=None, library_id=library):
         target = f"'{uuid.UUID(item)}'" if item else "NULL"
@@ -211,7 +216,7 @@ def check(work, env, sql):
         assert book["title"] == "三体" and book["authors"][0]["name"] == "刘慈欣"
         assert book["narrators"][0]["name"] == "张三" and not book["series"]
         assert book["description"] == "第一段简介\n第二段简介" and book["cover"]
-        assert book["metadata_sources"] == {"authors": "audio_tag", "title": "audio_tag",
+        assert book["metadata_sources"] == {"authors": "directory", "title": "audio_tag",
                                            "narrators": "directory", "description": "desc_txt"}
         expected = ["科学边界", "台球", "宇宙闪烁"]
         assert [c["title"] for c in book["timeline"]["chapters"]] == expected
@@ -223,6 +228,7 @@ def check(work, env, sql):
         assert media_book["coverPath"] and [c["title"] for c in media_book["chapters"]] == expected
         other_edition = item(other)
         assert ids[primary] != ids[other] and other_edition["title"] == book["title"]
+        assert other_edition["authors"] == book["authors"]
         assert other_edition["narrators"][0]["name"] == "赵六" and not other_edition["description"]
         assert len(other_edition["timeline"]["tracks"]) == 1
         bare = item(untagged)
@@ -240,11 +246,25 @@ def check(work, env, sql):
         assert reverse["title"] == "逆序" and reverse["authors"][0]["name"] == "首轨作者"
         assert [c["title"] for c in reverse["timeline"]["chapters"]] == ["序章", "尾声"]
         repeated = item("原作/山海{演员}")
-        assert repeated["title"] == "山海" and repeated["authors"][0]["name"] == "演员"
+        assert repeated["title"] == "山海" and repeated["authors"][0]["name"] == "原作"
+        assert repeated["narrators"][0]["name"] == "演员"
+        assert repeated["metadata_sources"] == {"title": "audio_tag", "authors": "directory",
+                                                "narrators": "directory"}
+        assert_search("原作", "原作/山海{演员}")
+        credits = request("/abs/api/items/" + repeated["item_id"], token=abs_token)["media"]["metadata"]
+        assert [a["name"] for a in credits["authors"]] == ["原作"] and credits["narrators"] == ["演员"]
+        for kind, expected in [("authors", []), ("narrators", ["演员"])]:
+            query = urllib.parse.urlencode(dict(kind=kind, q="演员"))
+            matches = request("/api/v1/discovery/entities?" + query, token=token)
+            assert [e["name"] for e in matches["items"]] == expected
         assert [c["title"] for c in repeated["timeline"]["chapters"]] == ["0001 启程", "0002 重逢"]
         cd = item(discs)
         assert [c["title"] for c in cd["timeline"]["chapters"]] == ["CD01-2", "CD01-1", "Disk 2-2", "Disk 2-1"]
-        assert cd["series"][0]["volume"] == 2 and cd["bibliography"]["asin"] == "B0015T963C"
+        assert cd["series"][0]["volume"] == 2 and not cd["bibliography"]
+        # No source, including an audio stream with language=und, should contribute publication data.
+        assert not sql("""SELECT 1 FROM catalog_items WHERE metadata->'bibliography' ?|
+            ARRAY['language','publisher','isbn','asin','publishedYear','publishedDate','abridged']
+            OR metadata->'sources' ?| ARRAY['language','publisher','isbn','asin','published_year','published_date','abridged']""")
         assert item("附图")["authors"][0]["name"] == "艺人" and item("附图")["narrators"][0]["name"] == "作曲"
         assert item("附图")["tags"] == ["小说", "文学"]
         assert item("附图")["metadata_sources"]["tags"] == "audio_tag"
@@ -329,8 +349,24 @@ def check(work, env, sql):
         assert limited["tracks"] == [] and limited["audioFiles"] == plain["audioFiles"]
         sql(f"""UPDATE library_grants SET can_play=true WHERE library_id='{library}'
             AND user_id=(SELECT user_id FROM users WHERE username='reader')""")
+        # Legacy rows must stop exposing these values immediately, even before a new scan.
+        sql(f"""UPDATE catalog_items SET metadata=metadata || jsonb_build_object(
+            'bibliography',jsonb_build_object('language','und','publisher','书社','publishedYear','1994',
+                'publishedDate','1994-03-01','isbn','123','asin','B0015T963C','abridged',true),
+            'sources',metadata->'sources' || jsonb_build_object('language','audio_tag','published_year','directory'))
+            WHERE item_id='{ids[discs]}'""")
+        assert item(discs) == cd
+        managed = request("/api/v1/operations/items/" + ids[discs], token=token)
+        assert not {"language", "published_year"}.intersection(managed["base_sources"])
+        legacy = request("/abs/api/items/" + ids[discs], token=abs_token)["media"]["metadata"]
+        assert not {"publisher", "language", "isbn", "asin", "publishedYear", "publishedDate", "abridged"}.intersection(legacy)
         filters = request(path + "/filterdata", token=abs_token)
-        assert "小说" in filters["genres"] and "1990" in filters["publishedDecades"]
+        assert "小说" in filters["genres"]
+        assert not filters["languages"] and not filters["publishers"] and not filters["publishedDecades"]
+        for group, value in [("languages", "und"), ("publishers", "书社"), ("publishedDecades", "1990"),
+                             ("missing", "language")]:
+            encoded = urllib.parse.quote(base64.b64encode(value.encode()).decode(), safe="")
+            assert not request(path + "/items?filter=" + group + "." + encoded, token=abs_token)["total"]
         encoded = urllib.parse.quote(base64.b64encode("文学".encode()).decode(), safe="")
         listing = request(path + "/items?sort=media.metadata.publishedYear&filter=genres." + encoded, token=abs_token)
         assert listing["total"] == 3, listing
@@ -490,6 +526,58 @@ def check(work, env, sql):
         (root / untagged).rename(root / renamed)
         scan()
         assert ids[untagged] == locations()[renamed]
+        # Neither ordering of tagged and untagged tracks should discard
+        # embedded chapters or omit navigation for a whole episode.
+        for name, position in [("首轨有章", 1), ("尾轨有章", 3)]:
+            for number in range(1, 4):
+                if number == position:
+                    m4b(root / name / f"{number:02}.m4b", "上", "下")
+                else:
+                    mp3(root / name / f"{number:02}.mp3")
+        scan()
+        ids.update(locations())
+        for name, titles in [("首轨有章", ["上", "下", "02", "03"]),
+                             ("尾轨有章", ["01", "02", "上", "下"])]:
+            mixed_timeline = item(name)["timeline"]
+            assert [c["title"] for c in mixed_timeline["chapters"]] == titles
+            starts = {c["start_ms"] for c in mixed_timeline["chapters"]}
+            assert all(t["offset_ms"] in starts for t in mixed_timeline["tracks"])
+        # A directory identifies each role independently of how Artist is populated.
+        multi = "甲、乙/新书 {丙、丁}"
+        mp3(root / multi / "01.mp3", album="新书·完整版", artist="丁、丙等")
+        mp3(root / "独著/自述{独著}/01.mp3", artist="制作团队")
+        mp3(root / "书生/随笔/01.mp3", artist="制作团队", composer="念白")
+        mp3(root / "访谈{小林}/01.mp3", artist="小林等")
+        mp3(root / "混合/01.mp3", album_artist="笔名、Jo等人")
+        (root / "混合/reader.txt").write_text("JO")
+        scan()
+        ids.update(locations())
+
+        def credits_for(key):
+            data = item(key)
+            return [{person["name"] for person in data[role]} for role in ("authors", "narrators")]
+
+        assert credits_for(multi) == [{"甲", "乙"}, {"丙", "丁"}]
+        assert item(multi)["title"] == "新书·完整版"
+        assert credits_for("独著/自述{独著}") == [{"独著"}, {"独著"}]
+        assert credits_for("书生/随笔") == [{"书生"}, {"念白"}]
+        assert credits_for("访谈{小林}") == [set(), {"小林"}]
+        assert credits_for("混合") == [{"笔名"}, {"JO"}]
+        # Changes to the credits only require the original cached probe.
+        original = item(multi)
+        endpoint = "/api/v1/items/" + ids[multi] + "/metadata"
+        request(endpoint, {"expected_revision": original["revision"], "fields": {
+            "author_names": ["手动作者"], "narrator_names": ["手动演播"]}}, token, "PATCH")
+        (root / multi / "book.json").write_text('{"metadata":{"authors":["另署名"],"narrators":["另演播"]}}')
+        assert scan(ids[multi])["probes"] == 0
+        assert credits_for(multi) == [{"手动作者"}, {"手动演播"}]
+        request(endpoint, {"expected_revision": item(multi)["revision"], "fields": {},
+                           "clear_overrides": ["authors", "narrators"]}, token, "PATCH")
+        assert credits_for(multi) == [{"另署名"}, {"另演播"}]
+        (root / multi / "book.json").unlink()
+        assert scan(ids[multi])["probes"] == 0
+        assert credits_for(multi) == [{"甲", "乙"}, {"丙", "丁"}]
+        assert item(multi)["timeline"] == original["timeline"]
         assert scan()["writes"] == 0
         print("Scanner, metadata, native and ABS API checks passed", flush=True)
 

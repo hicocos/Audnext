@@ -1,4 +1,4 @@
-import { lazy, Suspense, useMemo, useState } from "react";
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router";
 import {
   ArrowRight,
@@ -30,6 +30,7 @@ import { BookPanels } from "@/components/book/BookPanels";
 import { BookArtwork } from "@/components/book/BookArtwork";
 import { BookMore, type BookSheet } from "@/components/book/BookMore";
 import { FavoriteButton } from "@/components/book/FavoriteButton";
+import { ReaderAppLinks } from "@/components/book/ReaderAppLinks";
 import { EmptyState, LoadError } from "@/components/ReaderState";
 import { ShelfRail } from "@/components/ShelfRail";
 import "@/styles/detail.css";
@@ -80,7 +81,7 @@ function BookView({ itemId }: { itemId: string }) {
   return (
     <>
       {book ? (
-        <div className="detail-page" data-theme="dark">
+        <div className="detail-page">
           {error && <LoadError message={error} retry={reload} />}
           <Detail
             book={book}
@@ -90,7 +91,7 @@ function BookView({ itemId }: { itemId: string }) {
           />
         </div>
       ) : valid && !unpublished && !error ? (
-        <div className="detail-page" data-theme="dark">
+        <div className="detail-page">
           <div className="detail-stage">
             <div className="detail-toolbar">
               <BackButton />
@@ -160,15 +161,36 @@ function Detail({
 }) {
   const { site, libraries, activeLibrary, setActiveLibrary } = useApp();
   const [sheet, setSheet] = useState<BookSheet>();
+  // A policy change can also restore a book permission masked on the last GET.
+  const channels = site && [site.web_playback, site.web_download !== false].join();
+  const lastChannels = useRef(channels);
+  useEffect(() => {
+    if (!channels) return;
+    if (lastChannels.current && lastChannels.current !== channels) {
+      setSheet((current) => (current === "download" ? undefined : current));
+      reload();
+    }
+    lastChannels.current = channels;
+  }, [channels, reload]);
   const layout = book.timeline;
   const hasAudio = !!layout?.tracks?.length;
   const chapters = useMemo(() => (layout && hasAudio ? sections(layout) : []), [layout, hasAudio]);
   const version = book.media_version_id || layout?.media_version_id;
   const downloadVersion =
-    hasAudio && book.permissions.download && site && !site.maintenance && book.availability === "available"
+    hasAudio &&
+    book.permissions.download &&
+    site &&
+    site.web_download !== false &&
+    !site.maintenance &&
+    book.availability === "available"
       ? version
       : undefined;
   const block = playbackBlock(book, site);
+  const notice =
+    site && !site.maintenance && !site.web_playback && book.availability === "available" && hasAudio
+      ? site.media_notice
+      : undefined;
+  const links = notice && (notice.download_url || notice.open_url || notice.ios_url || notice.android_url);
   const library = libraries.find((l) => l.library_id === book.library_id);
   const scopeLink = () => {
     if (activeLibrary !== "all" && activeLibrary !== book.library_id) setActiveLibrary(book.library_id);
@@ -178,7 +200,7 @@ function Detail({
     player.book?.item_id === book.item_id &&
     player.book.timeline.media_version_id === layout?.media_version_id;
   const saved = useAccountData<{ position: Position | null }>(
-    hasAudio && !active && !block ? "/items/" + book.item_id + "/progress" : null,
+    hasAudio && !active && (!block || notice) ? "/items/" + book.item_id + "/progress" : null,
   );
   useListeningRefresh(saved.reload, book.item_id);
   const position = saved.data?.position;
@@ -212,7 +234,13 @@ function Detail({
             {block && (
               <p className="detail-notice">
                 <Headphones size={16} aria-hidden="true" />
-                {block}
+                <span className="min-w-0 [overflow-wrap:anywhere]">{block}</span>
+                {notice && current > 0 && <span className="tabular-nums">已听 {formatClock(current)}</span>}
+              </p>
+            )}
+            {notice?.description && (
+              <p className="detail-help-text text-sm leading-relaxed text-[var(--ink-secondary)] [overflow-wrap:anywhere]">
+                {notice.description}
               </p>
             )}
             {saved.error && (
@@ -224,8 +252,10 @@ function Detail({
               </p>
             )}
             <div className="detail-actions" role="group" aria-label="书目操作">
-              <FavoriteButton book={book} compact={!block} onChange={onFavorite} />
-              {block ? (
+              <FavoriteButton book={book} compact={!block || !!links} onChange={onFavorite} />
+              {links ? (
+                <ReaderAppLinks notice={notice} itemId={book.item_id} />
+              ) : block ? (
                 <GlassButton onClick={() => setSheet("list")}>
                   <ListPlus size={19} aria-hidden="true" />
                   加入书单
@@ -293,10 +323,10 @@ function Credits({
   scopeLink: () => void;
 }) {
   const subtitle = book.bibliography?.subtitle;
-  const { ref, expanded, canExpand, toggle } = useClampedText<HTMLDivElement>(
-    book,
-    ".detail-title,.detail-subtitle,a",
-  );
+  const { ref, expanded, canExpand, toggle } = useClampedText<HTMLDivElement>(book, {
+    selector: ".detail-title,.detail-subtitle,a",
+    defaultExpanded: true,
+  });
   const lengthy = canExpand || book.authors.length > 1 || book.narrators.length > 1;
   function names(entries: Entity[], field: "author_id" | "narrator_id") {
     return entries.slice(0, expanded ? undefined : 1).map((entity) => (
@@ -416,7 +446,7 @@ function SharedMoment({ book, playable }: { book: BookDetail; playable: boolean 
           <span>分享位置 · {formatClock(start)}</span>
         )
       ) : (
-        <span>{start === "stale" ? "分享时的录音版本已不可用" : "分享的收听位置无效"}</span>
+        <span>{start === "stale" ? "分享时的音频版本已不可用" : "分享的收听位置无效"}</span>
       )}
       <button type="button" className="text-link" onClick={dismiss}>
         忽略此位置

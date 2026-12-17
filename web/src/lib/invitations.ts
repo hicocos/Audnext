@@ -45,6 +45,7 @@ export async function finishBatch(
 interface CodePage {
   items: Invite[];
   next_after: number | null;
+  total_pages?: number;
 }
 
 export function readCodes(
@@ -53,8 +54,10 @@ export function readCodes(
   after: number,
   status: InviteStatus | "",
   signal: AbortSignal,
+  includeTotal = false,
 ) {
   const params = new URLSearchParams();
+  if (includeTotal) params.set("include_total", "true");
   if (after) params.set("after", String(after));
   if (status) params.set("status", status);
   const url = batchPath(id) + "/codes" + (params.size ? "?" + params : "");

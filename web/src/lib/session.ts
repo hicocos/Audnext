@@ -1,6 +1,7 @@
 import { anySignal, timeoutSignal, checkAbort } from "./abort";
 import { authorized } from "./api";
-import { delay, supportsHls } from "./hls";
+import { supportsHls } from "./hls";
+import { delay, retryMediaRequest } from "./mediaRequest";
 import type { Identity, Position, Timeline } from "./types";
 
 export type BranchMode = "progress" | "history_only";
@@ -168,7 +169,10 @@ export class Sessions {
     const url = `/playback/sessions/${receipt.session.session_id}/playback?target_id=${receipt.target_id}`;
     while (current.state === "preparing") {
       await delay(current.retry_after_seconds * 1000, deadline);
-      current = await authorized(this.identity, url, "GET", undefined, undefined, deadline);
+      current = await retryMediaRequest(
+        () => authorized<PlaybackReceipt>(this.identity, url, "GET", undefined, undefined, deadline),
+        deadline,
+      );
     }
     checkAbort(deadline);
     if (current.target_id !== receipt.target_id) throw new Error("播放位置已经变更");

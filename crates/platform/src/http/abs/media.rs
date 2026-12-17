@@ -5,8 +5,9 @@ use axum::{
         rejection::{PathRejection, QueryRejection},
     },
     http::{HeaderMap, Method, StatusCode},
+    middleware::{self, Next},
     response::Response,
-    routing::{get, post},
+    routing::{get, patch, post},
 };
 use chrono::{DateTime, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
@@ -25,12 +26,16 @@ use crate::{
         books::path_id,
         input::{self, BodyBudget},
         listening::batches,
-        media::SourceTrack,
+        media::{
+            SourceTrack,
+            downloads::{abs_download, archive::download},
+        },
+        media_access::{self, Channel},
         playback::{self, INVALID_POSITION, MEDIA_UNAVAILABLE},
     },
     pg::{
         self,
-        identity::Principal,
+        identity::{self, Principal},
         playback::{self as store, Session, Timeline},
     },
 };
@@ -44,17 +49,72 @@ const DIRECT_UNSUPPORTED: Problem = Problem::Domain(
 pub(super) fn routes() -> Router<Api> {
     Router::new()
         .route("/api/items/{id}/play", post(play))
+        .route("/api/items/{id}/file/{ino}", get(abs_download))
+        .route("/api/items/{item}/download", get(download))
+        .route("/api/libraries/{library}/download", get(download))
+        .route("/api/items/{id}/file/{ino}/download", get(abs_download))
         .route("/api/session/{id}", get(session))
         .route("/api/session/{id}/sync", post(sync))
         .route("/api/session/{id}/close", post(close))
         .route("/api/session/{id}/track/{index}", get(track))
-        .route_layer(axum::middleware::from_fn(playback::require_app))
         .route("/api/me/progress", get(all_progress))
+        .route("/api/me/progress/batch/update", patch(batch_progress))
+        .route(
+            "/api/me/progress/{id}/remove-from-continue-listening",
+            get(hide_item),
+        )
+        .route(
+            "/api/me/series/{id}/remove-from-continue-listening",
+            get(hide_series),
+        )
+        .route(
+            "/api/me/series/{id}/readd-to-continue-listening",
+            get(show_series),
+        )
         .route(
             "/api/me/progress/{id}",
             get(progress).patch(update_progress).delete(delete_progress),
         )
         .route("/api/me/items-in-progress", get(items_in_progress))
+}
+
+// Current ABS players construct /public/session/<id>/track/<index> without
+// authorization headers. Give them a random per-playback capability in the
+// UUID format clients expect. Only its digest is used in the database, so
+// internal session IDs (including those in history) cannot authorize audio.
+pub(super) fn session_key(ticket: Uuid) -> Uuid {
+    let hash = identity::digest(&format!("abs-session-v1:{ticket}"));
+    Uuid::from_bytes(hash[..16].try_into().unwrap())
+}
+
+pub(super) fn player_routes(api: Api) -> Router<Api> {
+    Router::new()
+        .route("/public/session/{id}/track/{index}", get(track))
+        .route("/hls/{id}/{file}", get(super::hls::serve))
+        .route_layer(middleware::from_fn_with_state(api, player_access))
+}
+
+async fn player_access(
+    State(api): State<Api>,
+    Path((id, _)): Path<(String, String)>,
+    mut request: Request,
+    next: Next,
+) -> Result<Response, Problem> {
+    // Never use the ticket as a fallback for a bad or unrelated login.
+    if request
+        .headers()
+        .contains_key(axum::http::header::AUTHORIZATION)
+        || request.uri().query().is_some_and(|q| {
+            url::form_urlencoded::parse(q.as_bytes()).any(|(key, _)| key == "token")
+        })
+    {
+        return super::require_access(State(api), request, next).await;
+    }
+    let mut conn = api.runtime.pg().acquire().await?;
+    let principal = identity::abs_player(&mut conn, session_key(uuid(&id)?)).await?;
+    drop(conn);
+    request.extensions_mut().insert(principal);
+    Ok(next.run(request).await)
 }
 
 #[derive(Default, Deserialize)]
@@ -95,22 +155,48 @@ impl Flag {
 }
 
 impl Play {
-    fn check_direct(&self, layout: &Timeline) -> Result<(), Problem> {
+    fn direct(&self, layout: &Timeline) -> Result<bool, Problem> {
         let direct = self.force_direct_play.enabled()?;
         let transcode = self.force_transcode.enabled()?;
+        // Players may report the filename-based alias for an audio container.
+        // Normalize their list once, even for books with thousands of tracks.
+        let supported = self.supported_mime_types.as_ref().map(|types| {
+            types
+                .iter()
+                .map(|name| {
+                    let name = name.trim().to_ascii_lowercase();
+                    match name.as_str() {
+                        "audio/mp3" | "audio/x-mp3" => "audio/mpeg".to_owned(),
+                        "audio/m4a" | "audio/x-m4a" | "audio/m4b" | "audio/x-m4b" => {
+                            "audio/mp4".to_owned()
+                        }
+                        "audio/x-flac" => "audio/flac".to_owned(),
+                        "audio/x-wav" => "audio/wav".to_owned(),
+                        _ => name,
+                    }
+                })
+                .collect::<std::collections::HashSet<_>>()
+        });
         for track in &layout.tracks {
-            let mime = track.content_type.as_ref().ok_or(MEDIA_UNAVAILABLE)?;
+            let Some(mime) = track.content_type.as_ref() else {
+                return if direct {
+                    Err(DIRECT_UNSUPPORTED)
+                } else {
+                    Ok(false)
+                };
+            };
             if !direct
                 && (transcode
-                    || self
-                        .supported_mime_types
-                        .as_ref()
-                        .is_some_and(|supported| !supported.contains(mime)))
+                    || supported.as_ref().is_some_and(|types| {
+                        !types.contains(mime)
+                            && !types.contains("audio/*")
+                            && !types.contains("*/*")
+                    }))
             {
-                return Err(DIRECT_UNSUPPORTED);
+                return Ok(false);
             }
         }
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -147,17 +233,22 @@ async fn play(
     let options = optional_body::<Play>(request).await?.unwrap_or_default();
 
     let mut conn = api.runtime.pg().acquire().await?;
+    Channel::Audiobookshelf.playback(&mut conn).await?;
     let version = store::playable_book(&mut conn, principal.user_id, item, false)
         .await?
         .ok_or(MEDIA_UNAVAILABLE)?;
-    let layout = store::timeline(&mut conn, item, version).await?;
+    let layout = store::timeline(&mut conn, item, version)
+        .await?
+        .display_names();
     drop(conn);
     playback::available(&api, &layout, request_id).await?;
-    options.check_direct(&layout)?;
+    let direct = options.direct(&layout)?;
 
     let mut conn = api.runtime.pg().acquire().await?;
     let mut tx = conn.begin().await.map_err(pg::Error::from)?;
     api.lock_write(&mut tx, &headers, &principal).await?;
+    media_access::lock(&mut tx).await?;
+    Channel::Audiobookshelf.playback(&mut tx).await?;
     let current = store::playable_book(&mut tx, principal.user_id, item, true).await?;
     if current != Some(version) {
         return Err(Problem::Related(
@@ -176,6 +267,7 @@ async fn play(
     let start = if finished { None } else { progress.position };
     let position = playback::resume_position(&mut tx, item, &layout, start).await?;
     let book = book_for_user(&mut tx, principal.user_id, item, true, Some(&layout)).await?;
+    let ticket = Uuid::new_v4();
     let session = store::create_session(
         &mut tx,
         &principal,
@@ -183,23 +275,27 @@ async fn play(
         progress.revision,
         position,
         store::SessionOptions {
+            session_id: session_key(ticket),
+            channel: Channel::Audiobookshelf.name(),
             target: Uuid::new_v4(),
-            mode: "direct",
-            hls: false,
+            mode: if direct { "direct" } else { "transcode" },
+            hls: !direct,
             mp4: false,
         },
     )
     .await?;
+    if !direct {
+        super::hls::prepare(&api, &mut tx, &session, position.book_ms, false).await?;
+    }
     tx.commit().await.map_err(pg::Error::from)?;
     drop(conn);
     Ok(Json(session_json(
+        ticket,
         &session,
         &layout,
         book,
-        position.book_ms,
+        (position.book_ms, session_started_at(&session), 0),
         options.media_player.as_deref(),
-        session_started_at(&session),
-        0,
     )))
 }
 
@@ -210,9 +306,13 @@ async fn session(
     request_id: Option<Extension<RequestId>>,
 ) -> Result<Json<SessionReply>, Problem> {
     let mut conn = api.runtime.pg().acquire().await?;
-    let session = playback::load(&mut conn, &principal, path_id(path)?, false).await?;
+    Channel::Audiobookshelf.playback(&mut conn).await?;
+    let ticket = path_id(path)?;
+    let session = playback::load(&mut conn, &principal, session_key(ticket), false).await?;
     playback::active(&session)?;
-    let layout = store::timeline(&mut conn, session.item_id, session.version_id).await?;
+    let layout = store::timeline(&mut conn, session.item_id, session.version_id)
+        .await?
+        .display_names();
     let book = book_for_user(
         &mut conn,
         principal.user_id,
@@ -236,13 +336,12 @@ async fn session(
     drop(conn);
     playback::available(&api, &layout, request_id.map(|Extension(id)| id)).await?;
     Ok(Json(session_json(
+        ticket,
         &session,
         &layout,
         book,
-        book_ms,
+        (book_ms, updated_at, listened_seconds),
         None,
-        updated_at,
-        listened_seconds,
     )))
 }
 
@@ -278,36 +377,48 @@ struct AudioTrack {
 }
 
 fn session_json(
+    id: Uuid,
     session: &Session,
     layout: &Timeline,
     book: Detail,
-    book_ms: i64,
+    (book_ms, updated_at, listened_seconds): (i64, DateTime<Utc>, i64),
     media_player: Option<&str>,
-    updated_at: DateTime<Utc>,
-    listened_seconds: i64,
 ) -> SessionReply {
-    let id = session.session_id;
     let item = session.item_id;
-    let audio_tracks = layout
-        .tracks
-        .iter()
-        .map(|track| {
-            let index = track.ordinal;
-            AudioTrack {
-                index,
-                start_offset: seconds(track.offset_ms),
-                duration: seconds(track.duration_ms),
-                title: track
-                    .label
-                    .clone()
-                    .unwrap_or_else(|| format!("Track {index}")),
-                mime_type: track.content_type.clone(),
-                content_url: format!("/api/session/{id}/track/{index}"),
-                metadata: (),
-                is_local: false,
-            }
-        })
-        .collect();
+    let metadata = &book.media.fields["metadata"];
+    let audio_tracks = if session.playback_hls {
+        vec![AudioTrack {
+            index: 1,
+            start_offset: 0.,
+            duration: seconds(layout.duration_ms),
+            title: metadata["title"].as_str().unwrap_or_default().to_owned(),
+            mime_type: Some("application/vnd.apple.mpegurl".to_owned()),
+            content_url: format!("/hls/{id}/output.m3u8"),
+            metadata: (),
+            is_local: false,
+        }]
+    } else {
+        layout
+            .tracks
+            .iter()
+            .map(|track| {
+                let index = track.ordinal;
+                AudioTrack {
+                    index,
+                    start_offset: seconds(track.offset_ms),
+                    duration: seconds(track.duration_ms),
+                    title: track
+                        .label
+                        .clone()
+                        .unwrap_or_else(|| format!("Track {index}")),
+                    mime_type: track.content_type.clone(),
+                    content_url: format!("/api/session/{id}/track/{index}"),
+                    metadata: (),
+                    is_local: false,
+                }
+            })
+            .collect()
+    };
     // Library chapters are zero-based, session chapters are one-based.
     let chapters = layout
         .chapters
@@ -315,14 +426,13 @@ fn session_json(
         .enumerate()
         .map(|(index, chapter)| Chapter::from_tracklist(index + 1, chapter))
         .collect();
-    let metadata = &book.media.fields["metadata"];
     let fields = json!({
         "id": id, "userId": session.user_id, "libraryId": book.fields["libraryId"],
         "libraryItemId": item, "bookId": item, "mediaId": item, "episodeId": null,
         "mediaType": "book", "mediaMetadata": metadata,
         "displayTitle": metadata["title"], "displayAuthor": metadata["authorName"],
         "coverPath": book.media.fields["coverPath"], "duration": seconds(layout.duration_ms),
-        "playMethod": 0, "mediaPlayer": media_player,
+        "playMethod": if session.playback_hls {2} else {0}, "mediaPlayer": media_player,
         "deviceInfo": {"deviceId": session.device_id, "manufacturer": "", "model": "", "sdkVersion": 0, "clientVersion": ""},
         "timeListening": listened_seconds, "startTime": seconds(session.start_position.book_ms),
         "currentTime": seconds(book_ms), "startedAt": session_started_at(session).timestamp_millis(),
@@ -349,7 +459,8 @@ async fn track(
         return Err(Problem::Missing);
     }
     let mut conn = api.runtime.pg().acquire().await?;
-    let session = playback::load(&mut conn, &principal, uuid(&id)?, false).await?;
+    Channel::Audiobookshelf.playback(&mut conn).await?;
+    let session = playback::load(&mut conn, &principal, session_key(uuid(&id)?), false).await?;
     playback::active(&session)?;
     if session.playback_mode != "direct" {
         return Err(Problem::Missing);
@@ -381,7 +492,7 @@ struct Report {
     time_listened: Option<f64>,
 }
 
-fn book_ms(value: f64, duration_ms: i64) -> Result<i64, Problem> {
+pub(super) fn book_ms(value: f64, duration_ms: i64) -> Result<i64, Problem> {
     let value_ms = (value * 1000.0).round();
     if !value_ms.is_finite() || value < 0.0 || value_ms > duration_ms as f64 + 1000.0 {
         return Err(INVALID_POSITION);
@@ -406,7 +517,14 @@ async fn sync(
     path: Result<Path<String>, PathRejection>,
     request: Request,
 ) -> Result<StatusCode, Problem> {
-    report(&api, &principal, path_id(path)?, request, false).await
+    report(
+        &api,
+        &principal,
+        session_key(path_id(path)?),
+        request,
+        false,
+    )
+    .await
 }
 
 async fn close(
@@ -415,7 +533,7 @@ async fn close(
     path: Result<Path<String>, PathRejection>,
     request: Request,
 ) -> Result<StatusCode, Problem> {
-    report(&api, &principal, path_id(path)?, request, true).await
+    report(&api, &principal, session_key(path_id(path)?), request, true).await
 }
 
 async fn report(
@@ -437,6 +555,10 @@ async fn report(
     let mut conn = api.runtime.pg().acquire().await?;
     let mut tx = conn.begin().await.map_err(pg::Error::from)?;
     api.lock_write(&mut tx, &headers, principal).await?;
+    if !closing {
+        media_access::lock(&mut tx).await?;
+        Channel::Audiobookshelf.playback(&mut tx).await?;
+    }
     let session = playback::load(&mut tx, principal, id, true).await?;
     if session.state == "closed" && !closing {
         playback::active(&session)?;
@@ -522,7 +644,7 @@ async fn completed(conn: &mut PgConnection, user: Uuid, item: Uuid) -> Result<bo
     )
 }
 
-async fn set_completed(
+pub(super) async fn set_completed(
     conn: &mut PgConnection,
     user: Uuid,
     item: Uuid,
@@ -552,7 +674,10 @@ struct Progress {
     book_ms: i64,
     duration_ms: i64,
     finished: bool,
+    hidden: bool,
     updated_at: Option<DateTime<Utc>>,
+    started_at: Option<DateTime<Utc>>,
+    finished_at: Option<DateTime<Utc>>,
 }
 
 impl Progress {
@@ -570,9 +695,9 @@ impl Progress {
             "episodeId": null, "mediaItemId": self.item_id, "mediaItemType": "book",
             "duration": seconds(self.duration_ms), "progress": progress,
             "currentTime": seconds(self.book_ms), "isFinished": self.finished,
-            "hideFromContinueListening": false, "ebookLocation": null, "ebookProgress": null,
-            "lastUpdate": last_update, "startedAt": last_update,
-            "finishedAt": self.finished.then_some(last_update).filter(|time| *time > 0),
+            "hideFromContinueListening": self.hidden, "ebookLocation": null, "ebookProgress": null,
+            "lastUpdate": last_update, "startedAt": self.started_at.map_or(last_update,|t|t.timestamp_millis()),
+            "finishedAt": self.finished.then(||self.finished_at.map_or(last_update,|t|t.timestamp_millis())).filter(|time| *time > 0),
         })
     }
 }
@@ -587,15 +712,18 @@ async fn progress_rows(
     // entries, as well as positions which refer to an older edition.
     let rows = sqlx::query_as(
         "WITH activity AS (
-            SELECT item_id,p.position,p.last_confirmed_at,COALESCE(c.completed,false) AS completed
-            FROM (SELECT item_id,position,last_confirmed_at FROM user_progress
+            SELECT item_id,p.position,greatest(p.last_confirmed_at,c.finished_at) AS last_confirmed_at,
+                   p.started_at,c.finished_at,
+                   coalesce(p.hidden_revision=p.revision,c.hidden_revision=c.revision,false) AS hidden,
+                   COALESCE(c.completed,false) AS completed
+            FROM (SELECT item_id,position,last_confirmed_at,started_at,hidden_revision,revision FROM user_progress
                   WHERE user_id=$1 AND ($2::uuid IS NULL OR item_id=$2)) p
-            FULL JOIN (SELECT item_id,completed FROM user_completion
+            FULL JOIN (SELECT item_id,completed,hidden_revision,revision,finished_at FROM user_completion
                        WHERE user_id=$1 AND completed AND ($2::uuid IS NULL OR item_id=$2)) c USING(item_id)
             WHERE p.position IS NOT NULL OR c.completed
          ), recorded AS (
             SELECT i.item_id,COALESCE((a.position->>'book_ms')::bigint,0) AS book_ms,
-                   COALESCE(m.duration_ms,0) AS duration_ms,a.completed,
+                   COALESCE(m.duration_ms,0) AS duration_ms,a.completed,a.hidden,a.started_at,a.finished_at,
                    a.last_confirmed_at AS updated_at,COALESCE(g.can_play,true) AS can_play
             FROM activity a JOIN catalog_items i USING(item_id)
             JOIN library_grants g ON g.library_id=i.library_id AND g.user_id=$1 AND g.can_read
@@ -605,8 +733,10 @@ async fn progress_rows(
          ), projected AS (
             SELECT *,completed OR (duration_ms>0 AND book_ms>=duration_ms) AS finished FROM recorded
          )
-         SELECT item_id,book_ms,duration_ms,finished,updated_at FROM projected
-         WHERE ($3::bigint IS NULL OR (can_play AND NOT finished AND book_ms>0))
+         SELECT item_id,book_ms,duration_ms,finished,updated_at,hidden,started_at,finished_at FROM projected
+         WHERE ($3::bigint IS NULL OR (can_play AND NOT finished AND book_ms>0 AND NOT hidden
+           AND NOT EXISTS (SELECT FROM abs_hidden_series h JOIN item_entities a USING(entity_id)
+                          WHERE h.user_id=$1 AND a.item_id=projected.item_id)))
          ORDER BY updated_at DESC NULLS LAST,item_id LIMIT $3",
     )
     .bind(user)
@@ -708,6 +838,8 @@ async fn items_in_progress(
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Update {
+    hide_from_continue_listening: Option<bool>,
+    episode_id: Option<String>,
     current_time: Option<f64>,
     progress: Option<f64>,
     is_finished: Option<bool>,
@@ -724,40 +856,229 @@ async fn update_progress(
     let input = optional_body::<Update>(request)
         .await?
         .ok_or(Problem::InvalidFields)?;
-    if input.current_time.is_none() && input.progress.is_none() && input.is_finished.is_none() {
-        return Err(Problem::InvalidFields);
-    }
-    let user = principal.user_id;
     let mut conn = api.runtime.pg().acquire().await?;
     let mut tx = conn.begin().await.map_err(pg::Error::from)?;
     api.lock_write(&mut tx, &headers, &principal).await?;
-    let version = store::book(&mut tx, user, item, true)
-        .await?
-        .ok_or(MEDIA_UNAVAILABLE)?;
-    let layout = store::position_layout(&mut tx, item, version).await?;
-    if !layout.complete() {
-        return Err(MEDIA_UNAVAILABLE);
-    }
-    let prior = store::progress(&mut tx, user, item).await?;
-    let finished = completed(&mut tx, user, item).await?
-        || (prior.position.is_some() && prior.position == layout.at(layout.duration_ms));
-    let ms = match (input.is_finished, input.current_time, input.progress) {
-        (Some(true), _, _) => layout.duration_ms,
-        (_, Some(time), _) => book_ms(time, layout.duration_ms)?,
-        (_, None, Some(progress)) if (0.0..=1.0).contains(&progress) => {
-            (progress * layout.duration_ms as f64).round() as i64
-        }
-        (_, None, Some(_)) => return Err(Problem::InvalidFields),
-        (Some(false), None, None) if finished => 0,
-        _ => return Ok(StatusCode::OK),
-    };
-    let position = layout.at(ms).ok_or(INVALID_POSITION)?;
-    if prior.position != Some(position) {
-        store::set_progress(&mut tx, user, item, prior.revision + 1, Some(position)).await?;
-    }
-    set_completed(&mut tx, user, item, ms == layout.duration_ms).await?;
+    apply_progress(&mut tx, principal.user_id, item, input).await?;
     tx.commit().await.map_err(pg::Error::from)?;
     Ok(StatusCode::OK)
+}
+
+async fn apply_progress(
+    conn: &mut PgConnection,
+    user: Uuid,
+    item: Uuid,
+    input: Update,
+) -> Result<(), Problem> {
+    let has_position =
+        input.current_time.is_some() || input.progress.is_some() || input.is_finished.is_some();
+    if input.episode_id.is_some() || (!has_position && input.hide_from_continue_listening.is_none())
+    {
+        return Err(Problem::InvalidFields);
+    }
+    let version = store::book(conn, user, item, true)
+        .await?
+        .ok_or(MEDIA_UNAVAILABLE)?;
+    let prior = store::progress(conn, user, item).await?;
+    let duration = store::duration(conn, item, version).await?;
+    let ms = match (input.is_finished, input.current_time, input.progress) {
+        (Some(true), _, _) => Some(duration),
+        (_, Some(t), _) => Some(book_ms(t, duration)?),
+        (_, None, Some(p)) if (0.0..=1.0).contains(&p) => {
+            Some((p * duration as f64).round() as i64)
+        }
+        (_, None, Some(_)) => return Err(Problem::InvalidFields),
+        (Some(false), None, None)
+            if completed(conn, user, item).await?
+                || prior
+                    .position
+                    .is_some_and(|p| p.media_version_id == version && p.book_ms == duration) =>
+        {
+            Some(0)
+        }
+        _ => None,
+    };
+    if let Some(ms) = ms {
+        let position = store::position_at(conn, item, version, ms)
+            .await?
+            .ok_or(INVALID_POSITION)?;
+        if prior.position != Some(position) {
+            store::set_progress(conn, user, item, prior.revision + 1, Some(position)).await?;
+        }
+        set_completed(conn, user, item, ms == duration).await?;
+    }
+    if let Some(hidden) = input.hide_from_continue_listening {
+        set_hidden(conn, user, item, hidden).await?;
+    }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct BatchProgress {
+    #[serde(rename = "libraryItemId")]
+    item: Uuid,
+    #[serde(flatten)]
+    update: Update,
+}
+
+async fn batch_progress(
+    State(api): State<Api>,
+    Extension(principal): Extension<Principal>,
+    request: Request,
+) -> Result<StatusCode, Problem> {
+    let headers = request.headers().clone();
+    let rows: Vec<Value> = crate::http::input::typed_input(request).await?;
+    if rows.is_empty() {
+        return Err(Problem::Invalid);
+    }
+    let mut conn = api.runtime.pg().acquire().await?;
+    let mut tx = conn.begin().await.map_err(pg::Error::from)?;
+    api.lock_write(&mut tx, &headers, &principal).await?;
+    let limit: i32 = sqlx::query_scalar("SELECT sync_batch FROM account_limits($1)")
+        .bind(principal.user_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(pg::Error::from)?;
+    if rows.len() > limit as usize {
+        return Err(Problem::TooLarge);
+    }
+    for raw in rows {
+        let Ok(row) = serde_json::from_value::<BatchProgress>(raw) else {
+            continue;
+        };
+        // ABS ignores invalid/removed entries in a batch. Database or
+        // credential failures still roll the transaction back.
+        match apply_progress(&mut tx, principal.user_id, row.item, row.update).await {
+            Ok(())
+            | Err(
+                Problem::Missing
+                | Problem::InvalidFields
+                | Problem::Domain(_, "INVALID_POSITION" | "MEDIA_UNAVAILABLE", _),
+            ) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    tx.commit().await.map_err(pg::Error::from)?;
+    Ok(StatusCode::OK)
+}
+
+async fn set_hidden(
+    conn: &mut PgConnection,
+    user: Uuid,
+    item: Uuid,
+    hidden: bool,
+) -> Result<(), Problem> {
+    let changed = sqlx::query_scalar::<_, bool>(
+        "WITH p AS (UPDATE user_progress SET hidden_revision=CASE WHEN $3 THEN revision END
+              WHERE user_id=$1 AND item_id=$2 AND position IS NOT NULL RETURNING 1),
+           c AS (UPDATE user_completion SET hidden_revision=CASE WHEN $3 THEN revision END
+              WHERE user_id=$1 AND item_id=$2 AND completed RETURNING 1)
+         SELECT EXISTS(SELECT FROM p) OR EXISTS(SELECT FROM c)",
+    )
+    .bind(user)
+    .bind(item)
+    .bind(hidden)
+    .fetch_one(conn)
+    .await
+    .map_err(pg::Error::from)?;
+    if changed {
+        Ok(())
+    } else {
+        Err(Problem::Missing)
+    }
+}
+
+async fn hide_item(
+    State(api): State<Api>,
+    Extension(p): Extension<Principal>,
+    Path(id): Path<String>,
+    method: Method,
+    headers: HeaderMap,
+) -> Result<Json<Value>, Problem> {
+    let item = super::catalog::resource_id(&id)?;
+    let mut conn = api.runtime.pg().acquire().await?;
+    let mut tx = conn.begin().await.map_err(pg::Error::from)?;
+    api.lock_write(&mut tx, &headers, &p).await?;
+    store::book(&mut tx, p.user_id, item, true).await?;
+    if method != Method::HEAD {
+        set_hidden(&mut tx, p.user_id, item, true).await?;
+    }
+    let user = super::user_payload(&mut tx, p.user_id).await?;
+    tx.commit().await.map_err(pg::Error::from)?;
+    Ok(Json(user))
+}
+
+async fn hide_series(
+    State(api): State<Api>,
+    Extension(p): Extension<Principal>,
+    Path(id): Path<String>,
+    method: Method,
+    headers: HeaderMap,
+) -> Result<Json<Value>, Problem> {
+    series_preference(api, p, id, method, headers, true).await
+}
+async fn show_series(
+    State(api): State<Api>,
+    Extension(p): Extension<Principal>,
+    Path(id): Path<String>,
+    method: Method,
+    headers: HeaderMap,
+) -> Result<Json<Value>, Problem> {
+    series_preference(api, p, id, method, headers, false).await
+}
+
+const SERIES_VISIBLE: &str = "SELECT FROM item_entities a JOIN named_entities e USING(entity_id)
+    JOIN catalog_items i USING(item_id) JOIN library_grants g USING(library_id)
+    WHERE g.user_id=$1 AND g.can_read AND NOT i.hidden AND e.kind='series'";
+
+pub(super) async fn hidden_series(
+    conn: &mut PgConnection,
+    user: Uuid,
+) -> Result<Vec<Uuid>, Problem> {
+    Ok(sqlx::query_scalar(&format!("SELECT entity_id FROM abs_hidden_series h
+        WHERE h.user_id=$1 AND EXISTS({SERIES_VISIBLE} AND a.entity_id=h.entity_id) ORDER BY entity_id"))
+        .bind(user).fetch_all(conn).await.map_err(pg::Error::from)?)
+}
+
+async fn series_preference(
+    api: Api,
+    p: Principal,
+    id: String,
+    method: Method,
+    headers: HeaderMap,
+    hide: bool,
+) -> Result<Json<Value>, Problem> {
+    let id = super::catalog::resource_id(&id)?;
+    let mut conn = api.runtime.pg().acquire().await?;
+    let mut tx = conn.begin().await.map_err(pg::Error::from)?;
+    api.lock_write(&mut tx, &headers, &p).await?;
+    let visible: bool = sqlx::query_scalar(&format!(
+        "SELECT EXISTS({SERIES_VISIBLE} AND a.entity_id=$2)"
+    ))
+    .bind(p.user_id)
+    .bind(id)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(pg::Error::from)?;
+    if !visible {
+        return Err(Problem::Missing);
+    }
+    if method != Method::HEAD {
+        let query = if hide {
+            "INSERT INTO abs_hidden_series(user_id,entity_id) VALUES($1,$2) ON CONFLICT DO NOTHING"
+        } else {
+            "DELETE FROM abs_hidden_series WHERE user_id=$1 AND entity_id=$2"
+        };
+        sqlx::query(query)
+            .bind(p.user_id)
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .map_err(pg::Error::from)?;
+    }
+    let user = super::user_payload(&mut tx, p.user_id).await?;
+    tx.commit().await.map_err(pg::Error::from)?;
+    Ok(Json(user))
 }
 
 async fn delete_progress(

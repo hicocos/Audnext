@@ -48,8 +48,13 @@ function Catalog({ explorer: Explorer, scope }: CatalogProps & { scope: string }
   const [filterOpen, setFilterOpen] = useState(false);
   const [history, setHistory] = useState(() => readQueries(scope));
   const [preference, setPreference] = useState(readLayout);
+  const query = params.toString();
+  // Reuse the loaded grid/list when switching to the wall. Appended wall
+  // pages always use the plain query and never need to recount the library.
+  const [wallSeed, setWallSeed] = useState<string>();
   const layout = params.has("cursor") && preference === "wall" ? "grid" : preference;
   const setLayout = (next: Layout) => {
+    if (next !== layout) setWallSeed(next === "wall" ? query : undefined);
     setPreference(next);
     if (next === "wall" && params.has("cursor")) change(new URLSearchParams(search), true);
     try {
@@ -59,6 +64,7 @@ function Catalog({ explorer: Explorer, scope }: CatalogProps & { scope: string }
     }
   };
   const searching = !searchMode || !!q || filters.length > 0;
+  if (layout !== "wall" || wallSeed === query) params.set("include_total", "true");
   const { data, error, loading, reload, restart, update } = useAccountData<Page<Book>>(
     allowed && searching ? "/items?" + params : null,
   );
@@ -201,9 +207,9 @@ function Catalog({ explorer: Explorer, scope }: CatalogProps & { scope: string }
                 data.items.length > 0 &&
                 (layout === "wall" ? (
                   <BookWall
-                    key={JSON.stringify([params.toString(), data.next_cursor])}
+                    key={JSON.stringify([query, data.next_cursor])}
                     first={data}
-                    query={params.toString()}
+                    query={query}
                     reload={restart}
                     onFavorite={favoriteChanged}
                   />
@@ -225,7 +231,7 @@ function Catalog({ explorer: Explorer, scope }: CatalogProps & { scope: string }
                     </div>
                   </>
                 ))}
-              {layout !== "wall" && <CursorPager next={data?.next_cursor} busy={loading} />}
+              {layout !== "wall" && <CursorPager data={data} busy={loading} />}
             </>
           )}
           {filterOpen && (
@@ -296,7 +302,7 @@ function Discover({
       ) : fresh.length ? (
         <section>
           <div className="shelf-heading">
-            <h2>{data?.recently_added.length ? "最近入藏" : "书库选读"}</h2>
+            <h2>{data?.recently_added.length ? "最近入库" : "书库选读"}</h2>
             <Link to="/reader/catalog" className="text-link">
               全部书目
               <ArrowRight size={15} />

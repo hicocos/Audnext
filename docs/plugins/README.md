@@ -1,10 +1,12 @@
-# 第三方插件包 v1
+# 第三方书目插件包 v1
+
+新手可从[安装和编写书目插件](../develop/plugins.md)开始。本文描述 `catalog.read` 权限的书目包。使用 `media.restrict` 的 [v2 媒体策略](../develop/plugins.md#媒体策略与书目插件的区别)不提供书目端点。
 
 第三方插件可把读者有权查看的已发布书目整理成 JSON，例如为个人书库工具提供不同的字段名、固定标签匹配或时长排序。管理员上传并检查包信息后即可安装。首次安装和每次更新都会停用包，管理员明确开启后才会提供读取端点。
 
 [下载书库 JSON 导出示例](./catalog-export.abplugin.json)。示例提供 `books` 和 `science-fiction` 两个端点，分别按标题列出书目和按时长列出匹配「科幻」的书目。
 
-内置插件的连接方式见 [Audiobookshelf 兼容说明](./audiobookshelf.md)。
+内置插件请参阅[人物头像搜索](./avatar-search.md)和[Audiobookshelf 兼容说明](./audiobookshelf.md)。内置插件各自启停，不占用第三方包名额。
 
 ## 包格式
 
@@ -91,10 +93,11 @@ curl --fail --silent --show-error \
 
 | 请求 | 请求体或请求头 | 成功结果 |
 | --- | --- | --- |
-| `GET /api/v1/admin/plugin-packages` | | `{ "items": [已安装包] }`，最多 64 个 |
+| `GET /api/v1/admin/plugin-packages` | | `{ "items": [已安装包], "app_listener": true 或 false }`，最多 64 个 |
 | `POST /api/v1/admin/plugin-packages/inspect` | `{ "package": "文件的原始 JSON 文本" }` | `{ "package": 包信息, "installed": 已安装包或 null, "action": 操作 }` |
+| `POST /api/v1/admin/plugin-packages/inspect/link` | `{"url":"公网 HTTPS 直链"}` | 检查结果另含原始文本 `raw` 与 `verified_digest`，详见[直链检查与确认](../develop/plugins.md#用管理-api-安装或更新) |
 | `POST /api/v1/admin/plugin-packages` | `{ "package": "原始 JSON 文本", "digest": "检查所得摘要", "expected_revision": null 或 "已安装修订" }` | 已安装包，`enabled` 为 `false` |
 | `PUT /api/v1/admin/plugin-packages/{id}` | `{ "enabled": true 或 false, "expected_revision": "已安装修订" }` | 已安装包 |
 | `DELETE /api/v1/admin/plugin-packages/{id}` | `If-Match: "已安装修订"`，须含双引号 | `204` |
 
-包信息包含包中声明的字段及 `digest`。摘要是请求中 `package` 字符串 UTF-8 字节的 SHA-256 小写十六进制值，包含原有空白。已安装包还包含 `enabled`、`revision`、`installed_at` 和 `updated_at`。检查返回的 `action` 为 `install`、`update`、`unchanged`（摘要相同）或 `version_conflict`（版本优先级相同或更低）。安装前用检查返回的修订值，首次安装使用 `null`。摘要、修订或版本冲突返回 `409`，需要重新检查当前状态。安装、更新、启用、停用和卸载成功变更均写入现有管理员审计记录。
+包信息包含包中声明的字段及 `digest`。摘要是请求中 `package` 字符串 UTF-8 字节的 SHA-256 小写十六进制值，包含原有空白。已安装包还包含 `enabled`、`revision`、`installed_at` 和 `updated_at`。检查返回的 `action` 为 `install`、`update`、`unchanged`（摘要相同）或 `version_conflict`（版本优先级相同或更低）。与已安装包的权限类型不同时返回 `permission_conflict`。安装前用检查返回的修订值，首次安装使用 `null`。摘要、修订或版本冲突返回 `409`，需要重新检查当前状态。安装、更新、启用、停用和卸载成功变更均写入现有管理员审计记录。

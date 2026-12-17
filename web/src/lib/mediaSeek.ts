@@ -49,7 +49,7 @@ export async function seekAudio(audio: HTMLMediaElement, offset: number, signal:
   if (!(audio.duration > 0) || audio.duration + 0.5 < offset) {
     await waitForMedia(audio, ["durationchange", "loadeddata"], deadline, 400);
     if (!(audio.duration > 0) || audio.duration + 0.5 < offset) {
-      throw new Error("录音时长暂时无法确认，请重试播放");
+      throw new Error("音频时长暂时无法确认，请重试播放");
     }
   }
 

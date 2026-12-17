@@ -23,7 +23,7 @@ export function BookCard({ book, layout = "grid", metaLines = [], className, onF
     book.availability === "processing"
       ? "处理中"
       : book.media_version_id === null || card?.has_audio === false
-        ? "暂无录音"
+        ? "暂无音频"
         : book.availability !== "available"
           ? "暂不可用"
           : "";

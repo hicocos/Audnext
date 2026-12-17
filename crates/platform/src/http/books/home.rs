@@ -1,12 +1,15 @@
 use super::*;
 use crate::pg::catalog::{ITEM_STATUS, PAGE_VIEW, RECENT_PAGE};
 
-const SHELF_LIMIT: i64 = 10;
+const DEFAULT_SHELF_LIMIT: i64 = 10;
+// The web home grid needs twelve entries after excluding its featured book.
+const MAX_RECENT_LIMIT: i64 = 13;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct HomeQuery {
     library_id: Option<String>,
+    recent_limit: Option<i64>,
 }
 
 #[derive(Serialize)]
@@ -73,6 +76,10 @@ pub(super) async fn get_home(
 ) -> Result<Json<LibraryHome>, Problem> {
     let Query(query) = query.map_err(|_| Problem::Invalid)?;
     let library_id = optional_id(query.library_id.as_deref())?;
+    let recent_limit = query.recent_limit.unwrap_or(DEFAULT_SHELF_LIMIT);
+    if !(1..=MAX_RECENT_LIMIT).contains(&recent_limit) {
+        return Err(Problem::Invalid);
+    }
     let (mut conn, principal, _) = api.authenticate(&headers, false, false).await?;
     let statement = format!(
         "{HOME_QUERY_PREFIX} {ITEM_STATUS} WHERE i.snapshot_only OR l.item_id IS NOT NULL),
@@ -81,7 +88,8 @@ pub(super) async fn get_home(
     let home: HomeData = sqlx::query_as(&statement)
         .bind(principal.user_id)
         .bind(library_id)
-        .bind(SHELF_LIMIT)
+        .bind(recent_limit)
+        .bind(DEFAULT_SHELF_LIMIT)
         .fetch_optional(&mut *conn)
         .await
         .map_err(pg::Error::from)?
@@ -175,7 +183,7 @@ const HOME_QUERY_SUFFIX: &str = "
         ORDER BY f.library_id,f.entity_id,a.volume,v.item_id
     ), continue_series AS MATERIALIZED (
         SELECT n.*,e.name AS series_name FROM next_volumes n JOIN named_entities e ON e.entity_id=n.series_id
-        ORDER BY n.last_confirmed_at DESC NULLS LAST,n.library_id,n.series_id LIMIT $3
+        ORDER BY n.last_confirmed_at DESC NULLS LAST,n.library_id,n.series_id LIMIT $4
     ), chosen AS (
         SELECT item_id FROM recently_added UNION SELECT item_id FROM continue_series
     ), authors AS (

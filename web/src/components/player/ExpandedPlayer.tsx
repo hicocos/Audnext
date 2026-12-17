@@ -1,7 +1,8 @@
+import { TrailPager } from "@/components/Pager";
 import { RibbonMark } from "@/components/glass/SaveMark";
 import { useActionResult } from "@/hooks/useActionResult";
 import { CopyButton } from "@/components/glass";
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { Link } from "react-router";
 import {
   Clock3,
@@ -26,6 +27,7 @@ import { useToast } from "@/contexts/ToastContext";
 import { describeError } from "@/lib/api";
 import { formatClock } from "@/lib/format";
 import { bookLink } from "@/lib/position";
+import { sleepLabel, type SleepPlan } from "@/lib/sleep";
 import { useAccountData } from "@/hooks/useAccountData";
 import { Waveform } from "@/components/Waveform";
 import { LoadError } from "@/components/ReaderState";
@@ -34,13 +36,15 @@ import { BookCover, Dialog, GlassButton, GlassInput } from "@/components/glass";
 import { ProgressChoiceForm } from "@/components/book/ProgressChoiceForm";
 import { ChapterList } from "@/components/book/ChapterList";
 import { chapterTarget } from "./useMediaControls";
+import { SleepControls, SleepStatus } from "./SleepControls";
+import { RateControls } from "./RateControls";
 import { usePlayerPull } from "./usePlayerPull";
+import "@/styles/player-sheet.css";
 
-const rates = [0.5, 0.75, 1, 1.1, 1.25, 1.5, 1.75, 2, 2.5, 3];
 const modes = { direct: "原音频", remux: "转封装", transcode: "转码音频" };
 type Panel = "chapters" | "rate" | "sleep" | "bookmark" | "more";
 const panelNames: Record<Panel, string> = {
-  chapters: "章节",
+  chapters: "章节目录",
   sleep: "睡眠定时",
   rate: "播放速度",
   bookmark: "书签",
@@ -49,53 +53,80 @@ const panelNames: Record<Panel, string> = {
 export default function ExpandedPlayer({ player, chapter }: { player: Player; chapter?: string }) {
   const book = player.book!;
   const [panel, setPanel] = useState<Panel>();
-  const scroll = useRef<HTMLDivElement>(null);
+  const trigger = useRef<HTMLButtonElement | null>(null);
+  const { notify } = useToast();
+  const sleepNotice = useRef<(() => void) | undefined>(undefined);
+  const hide = () => player.setExpanded(false);
+  const { surface } = usePlayerPull(hide, "player");
+  const { surface: sheet, dismiss: closeSheet } = usePlayerPull(
+    () => setPanel(undefined),
+    panel ? "sheet" : null,
+  );
   useLayoutEffect(() => {
-    const viewport = scroll.current;
-    if (!viewport) return;
-    // Full-screen players replace the cover with the selected tool. Only
-    // the desktop dialog appends a panel below the playback controls.
-    if (getComputedStyle(viewport).display !== "block") {
-      viewport.scrollTop = 0;
+    if (!panel) {
+      trigger.current?.focus({ preventScroll: true });
+      trigger.current = null;
       return;
     }
-    const tools = viewport.querySelector(".player-tools");
-    const top = tools
-      ? tools.getBoundingClientRect().top - viewport.getBoundingClientRect().top + viewport.scrollTop
-      : 0;
-    viewport.scrollTop = panel ? Math.min(top, viewport.scrollHeight - viewport.clientHeight) : 0;
-  }, [panel]);
+    const body = sheet.current?.querySelector<HTMLElement>(".player-subpanel");
+    if (!body) return;
+    if (!body.contains(document.activeElement)) {
+      // Don't open the software keyboard until the reader taps a field.
+      sheet.current?.focus({ preventScroll: true });
+    }
+    // On phones the keyboard can resize the sheet after the browser has
+    // already scrolled to the field. Keep its submit button with it if it fits.
+    const resize = new ResizeObserver(() => {
+      const input = document.activeElement;
+      if (!(input instanceof HTMLInputElement) || !body.contains(input) || input.type === "range") return;
+      const form = input.form;
+      const room = body.clientHeight - parseFloat(getComputedStyle(body).scrollPaddingTop) - 8;
+      const target = form && form.offsetHeight <= room ? form : input;
+      target.scrollIntoView({ block: "nearest" });
+    });
+    resize.observe(body);
+    return () => resize.disconnect();
+  }, [panel, sheet]);
+  const startSleep = (plan: SleepPlan) => {
+    const timer = player.startSleep(plan);
+    if (!timer) return;
+    sleepNotice.current = notify(sleepLabel(timer), "success");
+    closeSheet();
+  };
   const [savedMark, markSaved] = useActionResult();
   const [marked, setMarked] = useState<Position>();
   const [markTitle, setMarkTitle] = useState("");
-  const hide = () => player.setExpanded(false);
-  const surface = usePlayerPull(hide);
   const next = chapterTarget(player, 1);
   const current = player.position?.book_ms || 0;
   const { seekTo } = player;
-  const jump = useCallback(
+  const playChapter = useCallback(
     (ms: number) => {
-      seekTo(ms);
-      setPanel(undefined);
+      seekTo(ms, "play");
+      closeSheet();
     },
-    [seekTo],
+    [seekTo, closeSheet],
   );
   const button = (mode: Panel, icon: ReactNode, label: string) => (
     <button
       type="button"
       key={mode}
       aria-label={mode === "bookmark" && savedMark ? "已存书签" : undefined}
+      aria-haspopup="dialog"
       disabled={mode === "bookmark" && !player.position}
       aria-expanded={panel === mode}
       aria-controls={panel === mode ? "listening-options" : undefined}
-      className={mode === "sleep" && player.sleepArmed ? "armed" : undefined}
-      onClick={() => {
+      className={mode === "sleep" && player.sleep ? "armed" : undefined}
+      onClick={(event) => {
+        trigger.current = event.currentTarget;
+        // Reopening a tool should not leave the previous confirmation over it.
+        sleepNotice.current?.();
+        sleepNotice.current = undefined;
         if (mode === "bookmark" && player.position) {
           markSaved();
           setMarked(player.position);
           setMarkTitle(chapter || book.title);
         }
-        setPanel(panel === mode ? undefined : mode);
+        setPanel(mode);
       }}
     >
       {icon}
@@ -103,9 +134,9 @@ export default function ExpandedPlayer({ player, chapter }: { player: Player; ch
     </button>
   );
   return (
-    <Dialog open title="播放器" onClose={hide} className="player-dialog">
+    <Dialog open title="播放器" onClose={panel ? closeSheet : hide} className="player-dialog">
       <div className="player-shade" aria-hidden="true" />
-      <div ref={surface} className={"dialog-panel player-panel" + (panel ? " has-panel" : "")}>
+      <div ref={surface} className="dialog-panel player-panel" inert={!!panel}>
         <div className="player-light" aria-hidden="true">
           {book.coverUrl && <BookCover url={book.coverUrl} title={book.title} size="lg" />}
           <Waveform />
@@ -118,9 +149,9 @@ export default function ExpandedPlayer({ player, chapter }: { player: Player; ch
             <div className="truncate text-sm font-medium">
               {player.state === "failed" ? "播放异常" : player.statusMessage}
             </div>
-            {player.sleepArmed && (
+            {player.sleep && (
               <p className="text-xs text-[var(--accent)]">
-                <Timer player={player} />
+                <SleepStatus timer={player.sleep} />
               </p>
             )}
           </div>
@@ -135,7 +166,7 @@ export default function ExpandedPlayer({ player, chapter }: { player: Player; ch
             <span className="stop-label">结束</span>
           </GlassButton>
         </header>
-        <div ref={scroll} className="player-scroll glass-scroll">
+        <div className="player-scroll glass-scroll">
           <div className="playing">
             <div className="player-art">
               <BookCover url={book.coverUrl} title={book.title} size="lg" priority />
@@ -206,47 +237,51 @@ export default function ExpandedPlayer({ player, chapter }: { player: Player; ch
             {button("bookmark", <RibbonMark saved={!!savedMark} size={19} />, savedMark ? "已存" : "书签")}
             {button("more", <Ellipsis size={19} />, "更多")}
           </div>
-          {panel && (
-            <div
-              key={panel}
-              className="player-subpanel"
-              id="listening-options"
-              role="region"
-              aria-label={panelNames[panel]}
-            >
-              {panel !== "chapters" && (
+        </div>
+      </div>
+      {panel && (
+        <div className="player-sheet-layer">
+          <div className="player-sheet-shade" aria-hidden="true" onClick={closeSheet} />
+          <div
+            ref={sheet}
+            id="listening-options"
+            className="player-sheet"
+            tabIndex={-1}
+            role="dialog"
+            aria-modal="true"
+            aria-label={panelNames[panel]}
+            onKeyDown={(event) => {
+              if (event.key !== "Escape" || event.defaultPrevented || event.nativeEvent.isComposing) return;
+              event.preventDefault();
+              closeSheet();
+            }}
+          >
+            <div className="player-sheet-grip" aria-hidden="true" />
+            <div className={"player-subpanel glass-scroll player-" + panel}>
+              {(panel === "bookmark" || panel === "more") && (
                 <div className="player-option-title">
                   <h2>{panelNames[panel]}</h2>
                   <GlassButton
                     variant="ghost"
                     size="icon"
-                    aria-label="返回封面"
-                    onClick={() => setPanel(undefined)}
+                    aria-label={panel === "bookmark" ? "关闭书签面板" : "关闭更多选项"}
+                    onClick={closeSheet}
                   >
-                    <X size={17} />
+                    <X size={19} />
                   </GlassButton>
                 </div>
               )}
               {panel === "chapters" && (
-                <ChapterList chapters={player.chapters} current={current} onSelect={jump} />
+                <ChapterList
+                  chapters={player.chapters}
+                  current={current}
+                  onSelect={playChapter}
+                  onClose={closeSheet}
+                />
               )}
-              {panel === "sleep" && <SleepControls player={player} close={() => setPanel(undefined)} />}
+              {panel === "sleep" && <SleepControls player={player} start={startSleep} close={closeSheet} />}
               {panel === "rate" && (
-                <div className="player-rates">
-                  {rates.map((r) => (
-                    <button
-                      key={r}
-                      type="button"
-                      aria-pressed={player.rate === r}
-                      onClick={() => {
-                        player.setRate(r);
-                        setPanel(undefined);
-                      }}
-                    >
-                      {r}×
-                    </button>
-                  ))}
-                </div>
+                <RateControls rate={player.rate} setRate={player.setRate} close={closeSheet} />
               )}
               {panel === "bookmark" && marked && (
                 <>
@@ -256,98 +291,18 @@ export default function ExpandedPlayer({ player, chapter }: { player: Player; ch
                     itemId={book.item_id}
                     close={() => {
                       markSaved("success");
-                      setPanel(undefined);
+                      closeSheet();
                     }}
                   />
-                  <ListeningBookmarks player={player} jump={jump} />
+                  <ListeningBookmarks player={player} close={closeSheet} />
                 </>
               )}
-              {panel === "more" && <More player={player} close={() => setPanel(undefined)} />}
+              {panel === "more" && <More player={player} close={closeSheet} />}
             </div>
-          )}
+          </div>
         </div>
-      </div>
+      )}
     </Dialog>
-  );
-}
-
-function Timer({ player }: { player: Player }) {
-  const [now, setNow] = useState(Date.now);
-  useEffect(() => {
-    if (!player.sleepDeadline) return;
-    setNow(Date.now());
-    const interval = setInterval(() => setNow(Date.now()), 1000);
-    return () => clearInterval(interval);
-  }, [player.sleepDeadline]);
-  return player.sleepDeadline
-    ? formatClock(Math.max(0, player.sleepDeadline - now + 999)) + " 后暂停"
-    : player.sleepLabel;
-}
-
-function SleepControls({ player, close }: { player: Player; close: () => void }) {
-  const [value, setValue] = useState("30");
-  return (
-    <div className="space-y-3">
-      <div className="timer-presets flex flex-wrap gap-2">
-        {[15, 30, 45, 60].map((minutes) => (
-          <GlassButton
-            size="sm"
-            key={minutes}
-            onClick={() => {
-              player.startSleep(minutes);
-              close();
-            }}
-          >
-            {minutes} 分钟
-          </GlassButton>
-        ))}
-        <GlassButton
-          size="sm"
-          onClick={() => {
-            player.sleepAtChapter();
-            close();
-          }}
-          disabled={player.state === "ended"}
-        >
-          本章结束
-        </GlassButton>
-      </div>
-      <form
-        className="flex flex-wrap items-end gap-2"
-        onSubmit={(e) => {
-          e.preventDefault();
-          player.startSleep(Number(value));
-          close();
-        }}
-      >
-        <div className="w-24 flex-1">
-          <GlassInput
-            label="自定义分钟数"
-            type="number"
-            inputMode="numeric"
-            min={1}
-            max={360}
-            required
-            value={value}
-            onChange={(e) => setValue(e.target.value)}
-          />
-        </div>
-        <GlassButton type="submit" variant="tinted">
-          设置定时
-        </GlassButton>
-        {player.sleepArmed && (
-          <GlassButton
-            variant="danger"
-            onClick={() => {
-              player.cancelSleep();
-              close();
-            }}
-          >
-            取消定时
-          </GlassButton>
-        )}
-      </form>
-    </div>
   );
 }
 
@@ -364,6 +319,7 @@ function AddBookmark({
 }) {
   const { accountRequest } = useApp();
   const { notify } = useToast();
+  const form = useRef<HTMLFormElement>(null);
   const [note, setNote] = useState(title.slice(0, 1024));
   const [pending, setPending] = useState(false);
   const [key, setKey] = useState(() => crypto.randomUUID());
@@ -379,7 +335,8 @@ function AddBookmark({
       );
       window.dispatchEvent(new CustomEvent("audnext:bookmark", { detail: bookmark }));
       notify("书签已保存至 " + formatClock(position.book_ms), "success");
-      close();
+      // A late response must not dismiss another tool opened in the meantime.
+      if (form.current) close();
     } catch (e) {
       notify(describeError(e), "error");
     } finally {
@@ -388,6 +345,7 @@ function AddBookmark({
   };
   return (
     <form
+      ref={form}
       className="flex flex-wrap items-end gap-2"
       onSubmit={(e) => {
         e.preventDefault();
@@ -471,7 +429,7 @@ function More({ player, close }: { player: Player; close: () => void }) {
       <div className="player-more-actions">
         <GlassButton size="sm" onClick={() => player.seekTo(0)}>
           <SkipBack size={14} />
-          回到开头
+          回到书首
         </GlassButton>
         <CopyButton
           size="sm"
@@ -522,11 +480,11 @@ function More({ player, close }: { player: Player; close: () => void }) {
   );
 }
 
-function ListeningBookmarks({ player, jump }: { player: Player; jump: (ms: number) => void }) {
+function ListeningBookmarks({ player, close }: { player: Player; close: () => void }) {
   const [trail, setTrail] = useState<string[]>([]);
   const after = trail.at(-1);
   const { data, loading, error, reload } = useAccountData<Page<Bookmark>>(
-    "/items/" + player.book!.item_id + "/bookmarks" + (after ? "?cursor=" + encodeURIComponent(after) : ""),
+    "/items/" + player.book!.item_id + "/bookmarks?include_total=true" + (after ? "&cursor=" + encodeURIComponent(after) : ""),
   );
   return (
     <section className="mt-4 border-t border-[var(--glass-border-subtle)] pt-3">
@@ -550,7 +508,10 @@ function ListeningBookmarks({ player, jump }: { player: Player; jump: (ms: numbe
               <button
                 type="button"
                 className="flex min-h-11 w-full items-center gap-3 text-left text-sm"
-                onClick={() => jump(mark.position.book_ms)}
+                onClick={() => {
+                  player.seekTo(mark.position.book_ms);
+                  close();
+                }}
                 disabled={!current}
               >
                 <span className="min-w-0 flex-1 truncate" title={mark.note}>
@@ -569,20 +530,15 @@ function ListeningBookmarks({ player, jump }: { player: Player; jump: (ms: numbe
           );
         })}
       </ul>
-      {(trail.length > 0 || data?.next_cursor) && (
-        <div className="mt-2 flex gap-2">
-          {trail.length > 0 && (
-            <GlassButton size="sm" onClick={() => setTrail(trail.slice(0, -1))}>
-              上一页
-            </GlassButton>
-          )}
-          {data?.next_cursor && (
-            <GlassButton size="sm" onClick={() => setTrail([...trail, data.next_cursor!])}>
-              下一页
-            </GlassButton>
-          )}
-        </div>
-      )}
+      <TrailPager
+        label="书签翻页"
+        trail={trail}
+        setTrail={setTrail}
+        busy={loading}
+        next={data?.next_cursor}
+        current={data?.current_page}
+        total={data?.total_pages}
+      />
     </section>
   );
 }
@@ -619,7 +575,7 @@ function TimeJump({ player, close }: { player: Player; close: () => void }) {
         className="flex min-h-11 cursor-pointer items-center gap-2 font-medium text-[var(--accent)]"
       >
         <Clock3 size={16} />
-        按时间跳转
+        按全书时间跳转
         <ChevronDown className="ml-auto" size={16} />
       </summary>
       <form

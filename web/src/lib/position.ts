@@ -28,6 +28,26 @@ export function chapterIndexAt(chapters: readonly Chapter[], ms: number) {
   return index < chapters.length && chapters[index].start_ms <= ms ? index : -1;
 }
 
+/** The transport shows chapter time. Playback, bookmarks and sync use book time. */
+export function chapterProgressAt(chapters: readonly Chapter[], bookMs: number, durationMs: number) {
+  // Chapter intervals are half-open. At the book's end keep the last chapter at 100%.
+  const index = chapterIndexAt(chapters, Math.min(bookMs, durationMs - 1));
+  const chapter = index < 0 ? undefined : chapters[index];
+  // Unmarked introductions and gaps still need a seekable timeline.
+  const start = chapter?.start_ms ?? 0;
+  const end = Math.min(chapter?.end_ms ?? durationMs, durationMs);
+  return {
+    chapter,
+    elapsedMs: bookMs - start,
+    durationMs: end - start,
+    toBookMs(elapsedMs: number) {
+      // Dragging to the right edge while paused must not select the next chapter.
+      const last = end < durationMs ? end - 1 : end;
+      return Math.max(start, Math.min(start + elapsedMs, last));
+    },
+  };
+}
+
 export function chapterTargetAt(chapters: readonly Chapter[], ms: number, direction: -1 | 1) {
   if (direction === 1) {
     const next = lowerBound(chapters, (ch) => ch.start_ms > ms + 100);

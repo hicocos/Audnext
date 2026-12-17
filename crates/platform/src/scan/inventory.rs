@@ -5,7 +5,8 @@ use sqlx::{Connection, PgConnection, Postgres, Transaction, types::Json};
 use tokio::sync::watch;
 
 use super::{
-    MoveEvidence, StagedGroup,
+    MoveEvidence, ScanInput, StagedGroup,
+    automation::{self, ActivePaths},
     execution::{Execution, guard},
     files::{self, DirectoryReader, Entry, Inventory, Root},
     previous_names_released, sources_match,
@@ -29,7 +30,7 @@ struct Directory {
     depth: i16,
     stamp: Option<String>,
     cursor: i64,
-    entries: i32,
+    entries: i64,
     epoch: i32,
     done: bool,
 }
@@ -93,16 +94,17 @@ impl Checkpoint<'_> {
             .fetch_all(&mut *conn).await?)
     }
 
-    async fn pending(self) -> Result<Option<Directory>, Error> {
+    async fn pending(self, after: i64) -> Result<Option<Directory>, Error> {
         let mut conn = self.pg.acquire_for_scan().await?;
         // Parents have smaller IDs. An invalidated directory is visited
         // before any descendants that might be removed by its new enumeration.
         Ok(sqlx::query_as(
             "SELECT dir_id,path,depth,stamp,cursor,entries,epoch,done FROM scan_inventory_dirs
-             WHERE job_id=$1 AND root_id=$2 AND NOT done ORDER BY dir_id LIMIT 1",
+             WHERE job_id=$1 AND root_id=$2 AND NOT done AND dir_id>$3 ORDER BY dir_id LIMIT 1",
         )
         .bind(self.job.job_id)
         .bind(self.root.root_id)
+        .bind(after)
         .fetch_optional(&mut *conn)
         .await?)
     }
@@ -116,7 +118,7 @@ impl Checkpoint<'_> {
             .execute(&mut *tx)
             .await?;
         sqlx::query(
-            "UPDATE scan_inventory_dirs SET stamp=NULL,cursor=0,entries=0,done=false,epoch=epoch+1
+            "UPDATE scan_inventory_dirs SET stamp=NULL,cursor=0,entries=0,track_count=0,done=false,epoch=epoch+1
                      WHERE dir_id=$1",
         )
         .bind(directory.dir_id)
@@ -139,7 +141,7 @@ impl Checkpoint<'_> {
         tx: &mut Transaction<'_, Postgres>,
         peak: i32,
         initial: bool,
-    ) -> Result<i32, Error> {
+    ) -> Result<i64, Error> {
         Ok(sqlx::query_scalar(
             "UPDATE scan_runs r SET walked_entries=w.entries,inventory_slices=w.slices,
               enumeration_buffer_peak=greatest(r.enumeration_buffer_peak,$4),
@@ -156,7 +158,7 @@ impl Checkpoint<'_> {
         .await?)
     }
 
-    async fn initial_progress(self) -> Result<i32, Error> {
+    async fn initial_progress(self) -> Result<i64, Error> {
         let mut conn = self.pg.acquire_for_scan().await?;
         let mut tx = conn.begin().await?;
         self.guard(&mut tx).await?;
@@ -166,7 +168,7 @@ impl Checkpoint<'_> {
         Ok(entries)
     }
 
-    async fn save(self, directory: &Directory, segment: Segment) -> Result<i32, Error> {
+    async fn save(self, directory: &Directory, segment: Segment) -> Result<i64, Error> {
         let mut conn = self.pg.acquire_for_scan().await?;
         let mut tx = conn.begin().await?;
         self.guard(&mut tx).await?;
@@ -181,7 +183,8 @@ impl Checkpoint<'_> {
                 .bind(&directory.path).bind(directory.depth+1).bind(directory.epoch).bind(segment.children)
                 .execute(&mut *tx).await?;
         }
-        if !segment.tracks.is_empty() {
+        let track_count = segment.tracks.len() as i32;
+        if track_count > 0 {
             sqlx::query("INSERT INTO scan_inventory_tracks(dir_id,name) SELECT $1,name FROM unnest($2::text[]) name")
                 .bind(directory.dir_id).bind(segment.tracks).execute(&mut *tx).await?;
         }
@@ -190,7 +193,7 @@ impl Checkpoint<'_> {
                 "WITH RECURSIVE removed AS (
                    SELECT dir_id,entries FROM scan_inventory_dirs WHERE parent_id=$1 AND seen_epoch<>$2
                    UNION ALL SELECT d.dir_id,d.entries FROM scan_inventory_dirs d JOIN removed p ON d.parent_id=p.dir_id
-                 ) SELECT coalesce(sum(entries),0) FROM removed")
+                 ) SELECT coalesce(sum(entries),0)::bigint FROM removed")
                 .bind(directory.dir_id).bind(directory.epoch).fetch_one(&mut *tx).await?;
             sqlx::query("DELETE FROM scan_inventory_dirs WHERE parent_id=$1 AND seen_epoch<>$2")
                 .bind(directory.dir_id)
@@ -201,17 +204,17 @@ impl Checkpoint<'_> {
         } else {
             0
         };
-        sqlx::query("UPDATE scan_inventory_dirs SET stamp=$2,cursor=$3,entries=entries+$4,done=$5 WHERE dir_id=$1")
+        sqlx::query("UPDATE scan_inventory_dirs SET stamp=$2,cursor=$3,entries=entries+$4::int,done=$5,track_count=track_count+$6::int WHERE dir_id=$1")
             .bind(directory.dir_id).bind(segment.stamp).bind(segment.cursor).bind(segment.entries)
-            .bind(segment.done).execute(&mut *tx).await?;
+            .bind(segment.done).bind(track_count).execute(&mut *tx).await?;
         sqlx::query(
-            "UPDATE scan_inventory_work SET entries=entries+$3-$4,slices=slices+($3>0)::int
+            "UPDATE scan_inventory_work SET entries=entries+$3::int-$4::bigint,slices=slices+($3::int>0)::int
                      WHERE job_id=$1 AND root_id=$2",
         )
         .bind(self.job.job_id)
         .bind(self.root.root_id)
         .bind(segment.entries)
-        .bind(removed as i32)
+        .bind(removed)
         .execute(&mut *tx)
         .await?;
         let entries = self.record(&mut tx, segment.entries, false).await?;
@@ -222,12 +225,18 @@ impl Checkpoint<'_> {
 
     pub async fn walk(
         self,
-        pin: &File,
-        cap: usize,
-        slice: usize,
+        input: ScanInput<'_>,
+        skipped: &mut ActivePaths,
         stop: &watch::Receiver<bool>,
     ) -> Result<bool, Error> {
+        let pin = input.directory;
+        let cap = input.settings.scan_entries;
+        let slice = input.settings.enumeration_slice;
         self.init().await?;
+        let hot = automation::active(self.pg, input).await?;
+        if hot.covers_directory("") {
+            return Err(Error::Scan(automation::CHANGED));
+        }
         let mut after = 0;
         while !*stop.borrow() {
             let records = self.directories(after).await?;
@@ -258,14 +267,35 @@ impl Checkpoint<'_> {
 
         let mut entries = self.initial_progress().await? as usize;
         if entries > cap {
-            return Ok(false);
+            return Err(Error::Scan("SCAN_ENTRY_LIMIT"));
         }
+        // Leave a skipped directory unfinished in the durable checkpoint.
+        // A replacement worker will reconsider it. Only this attempt's
+        // cursor advances, allowing independent siblings to be enumerated.
+        let mut after = 0;
         while !*stop.borrow() {
-            let Some(directory) = self.pending().await? else {
+            let Some(directory) = self.pending(after).await? else {
                 return Ok(true);
             };
-            let Ok(mut reader) = DirectoryReader::open(pin, Path::new(&directory.path)) else {
-                return Ok(false);
+            after = directory.dir_id;
+            if hot.covers_directory(&directory.path) || skipped.covers_directory(&directory.path) {
+                skipped.postpone(&directory.path);
+                continue;
+            }
+            let can_skip = input.automatic && directory.depth > 0;
+            let mut reader = match DirectoryReader::open(pin, Path::new(&directory.path)) {
+                Ok(reader) => reader,
+                Err(error)
+                    if can_skip
+                        && matches!(
+                            error.kind(),
+                            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                        ) =>
+                {
+                    skipped.postpone(&directory.path);
+                    continue;
+                }
+                Err(_) => return Err(Error::Scan("SCAN_DIRECTORY_UNREADABLE")),
             };
             if let Some(stamp) = &directory.stamp
                 && (&reader.stamp != stamp || reader.resume(directory.cursor).is_err())
@@ -287,10 +317,18 @@ impl Checkpoint<'_> {
                     return Ok(false);
                 };
                 reader = next;
-                if records.len() > remaining
-                    || !files::directory_matches(pin, &directory.path, &reader.stamp)
-                {
-                    return Ok(false);
+                if records.len() > remaining {
+                    return Err(Error::Scan("SCAN_ENTRY_LIMIT"));
+                }
+                if !files::directory_matches(pin, &directory.path, &reader.stamp) {
+                    if files::directory_changed(pin, &directory.path, &reader.stamp) {
+                        if can_skip {
+                            skipped.postpone(&directory.path);
+                            break;
+                        }
+                        return Err(Error::Scan(automation::CHANGED));
+                    }
+                    return Err(Error::Scan("SCAN_DIRECTORY_UNREADABLE"));
                 }
                 let mut segment = Segment {
                     entries: records.len() as i32,
@@ -302,10 +340,7 @@ impl Checkpoint<'_> {
                 };
                 for record in records {
                     match record {
-                        Entry::Directory(name) if directory.depth < 48 => {
-                            segment.children.push(name)
-                        }
-                        Entry::Directory(_) => return Ok(false),
+                        Entry::Directory(name) => segment.children.push(name),
                         Entry::Track(name) => segment.tracks.push(name),
                         Entry::Other => {}
                     }
@@ -314,6 +349,22 @@ impl Checkpoint<'_> {
                 if done {
                     break;
                 }
+            }
+        }
+        Ok(false)
+    }
+
+    pub(super) async fn changed_on(
+        self,
+        conn: &mut PgConnection,
+        pin: &File,
+    ) -> Result<bool, Error> {
+        let mut dirs=sqlx::query_as::<_,(String,String)>(
+            "SELECT path,stamp FROM scan_inventory_dirs WHERE job_id=$1 AND root_id=$2 AND stamp IS NOT NULL")
+            .bind(self.job.job_id).bind(self.root.root_id).fetch(conn);
+        while let Some((path, stamp)) = dirs.try_next().await? {
+            if files::directory_changed(pin, &path, &stamp) {
+                return Ok(true);
             }
         }
         Ok(false)
@@ -366,26 +417,26 @@ impl Checkpoint<'_> {
                                THEN d.parent_id ELSE d.dir_id END AS dir_id
                 FROM scan_inventory_dirs d
                 WHERE d.job_id=$1 AND d.root_id=$2 AND d.parent_id IS NOT NULL
-                  AND EXISTS (SELECT FROM scan_inventory_tracks t WHERE t.dir_id=d.dir_id)
+                  AND d.done AND d.track_count>0
              ), walk(dir_id) AS (
                 SELECT dir_id FROM scan_inventory_dirs WHERE job_id=$1 AND root_id=$2 AND parent_id IS NULL
                 UNION ALL
                 SELECT d.dir_id FROM walk w JOIN scan_inventory_dirs d ON d.parent_id=w.dir_id
-                WHERE NOT EXISTS (SELECT FROM candidates c WHERE c.dir_id=w.dir_id)
+                WHERE d.done AND NOT EXISTS (SELECT FROM candidates c WHERE c.dir_id=w.dir_id)
              )
              INSERT INTO scan_inventory_groups(job_id,root_id,dir_id,group_path,leaf_name,path_hash)
              SELECT $1,$2,dir_id,path,leaf,sha256(convert_to(path,'UTF8')) FROM (
                 SELECT d.dir_id,t.name AS path,t.name AS leaf FROM scan_inventory_dirs d
                   JOIN scan_inventory_tracks t USING(dir_id)
-                  WHERE d.job_id=$1 AND d.root_id=$2 AND d.parent_id IS NULL
+                  WHERE d.job_id=$1 AND d.root_id=$2 AND d.parent_id IS NULL AND d.track_count>0
                 UNION ALL
                 SELECT d.dir_id,d.path,NULL FROM walk JOIN candidates USING(dir_id)
                   JOIN scan_inventory_dirs d USING(dir_id)
              ) observed ORDER BY path COLLATE \"C\"")
             .bind(self.job.job_id).bind(self.root.root_id).execute(&mut *tx).await?;
         let tracks = sqlx::query_scalar(
-            "SELECT count(*) FROM scan_inventory_tracks t JOIN scan_inventory_dirs d USING(dir_id)
-             WHERE d.job_id=$1 AND d.root_id=$2",
+            "SELECT coalesce(sum(track_count),0)::bigint FROM scan_inventory_dirs
+             WHERE job_id=$1 AND root_id=$2 AND done",
         )
         .bind(self.job.job_id)
         .bind(self.root.root_id)
@@ -440,7 +491,7 @@ impl Checkpoint<'_> {
              WHERE t.dir_id=ANY($1) ORDER BY d.path COLLATE \"C\",t.name LIMIT $2",
         )
         .bind(&ids)
-        .bind(limit as i64 + 1)
+        .bind(i64::try_from(limit).ok().and_then(|n| n.checked_add(1)))
         .fetch_all(&mut *conn)
         .await?;
         let total = if paths.len() <= limit {
@@ -690,32 +741,88 @@ impl MoveRow {
     }
 }
 
-pub(super) async fn reap(pg: &Pg) -> Result<(), Error> {
+pub(super) async fn cleanup(
+    runtime: &crate::http::Runtime,
+    mut stop: watch::Receiver<bool>,
+) -> anyhow::Result<()> {
+    use std::time::{Duration, Instant};
+
+    let mut batch = 4096_i64;
+    while !*stop.borrow() {
+        let mut delay = Duration::from_secs(2);
+        if runtime.worker_database_ready() {
+            let started = Instant::now();
+            match reap(runtime.pg(), batch).await {
+                Ok(true) => {
+                    // Drain sustained backlogs faster, but yield the pool
+                    // between short transactions, especially on slow disks.
+                    if started.elapsed() > Duration::from_millis(100) {
+                        batch = (batch / 2).max(512);
+                        delay = Duration::from_millis(150);
+                    } else {
+                        batch = (batch * 2).min(16384);
+                        delay = Duration::from_millis(40);
+                    }
+                }
+                Ok(false) => batch = 4096,
+                Err(error) => {
+                    batch = (batch / 2).max(512);
+                    tracing::warn!(
+                        event = "scan_inventory_cleanup_failed",
+                        cause = error.category()
+                    );
+                }
+            }
+        }
+        tokio::select! {
+            _ = stop.wait_for(|s| *s) => break,
+            _ = tokio::time::sleep(delay) => {}
+        }
+    }
+    Ok(())
+}
+
+async fn reap(pg: &Pg, batch: i64) -> Result<bool, Error> {
     let mut conn = pg.acquire_for_scan().await?;
     let mut tx = conn.begin().await?;
     let work: Option<(uuid::Uuid, uuid::Uuid)> = sqlx::query_as(
         "SELECT w.job_id,w.root_id FROM scan_inventory_work w JOIN scan_jobs j USING(job_id)
-         WHERE j.state IN ('succeeded','failed','cancelled') ORDER BY j.ended_at,w.root_id
+         WHERE j.state IN ('succeeded','failed','cancelled','deferred') ORDER BY j.ended_at,w.root_id
          LIMIT 1 FOR UPDATE OF w SKIP LOCKED",
     )
     .fetch_optional(&mut *tx)
     .await?;
     if let Some((job, root)) = work {
-        sqlx::query("DELETE FROM scan_inventory_groups WHERE group_id IN (
+        // Bound cleanup by physical rows in this statement. A self-join on
+        // (dir_id,name) with stale planner stats can repeatedly scan a new
+        // library. The parent work row is locked and the job is terminal.
+        let groups = sqlx::query("DELETE FROM scan_inventory_groups WHERE group_id IN (
             SELECT group_id FROM scan_inventory_groups WHERE job_id=$1 AND root_id=$2 ORDER BY group_id LIMIT 4096)")
             .bind(job).bind(root).execute(&mut *tx).await?;
-        sqlx::query("DELETE FROM scan_inventory_tracks WHERE (dir_id,name) IN (
-            SELECT t.dir_id,t.name FROM scan_inventory_dirs d JOIN scan_inventory_tracks t USING(dir_id)
-            WHERE d.job_id=$1 AND d.root_id=$2 ORDER BY t.dir_id,t.name LIMIT 4096)")
-            .bind(job).bind(root).execute(&mut *tx).await?;
+        // Match the (dir_id, name) primary key. Without this ordering a
+        // freshly restored database can choose a sequential scan for the
+        // LIMIT, walking millions of unrelated rows to find the next page.
+        let tracks = sqlx::query(
+            "DELETE FROM scan_inventory_tracks WHERE ctid=ANY(ARRAY(
+            SELECT t.ctid FROM scan_inventory_tracks t WHERE t.dir_id=ANY(ARRAY(
+                SELECT dir_id FROM scan_inventory_dirs WHERE job_id=$1 AND root_id=$2))
+            ORDER BY t.dir_id,t.name LIMIT $3))",
+        )
+        .bind(job)
+        .bind(root)
+        .bind(batch)
+        .execute(&mut *tx)
+        .await?;
+        if groups.rows_affected() == 4096 || tracks.rows_affected() == batch as u64 {
+            tx.commit().await?;
+            return Ok(true);
+        }
         // All remaining children have greater IDs. Never cascade past rows
         // deliberately selected for this bounded cleanup page.
         sqlx::query(
             "DELETE FROM scan_inventory_dirs WHERE dir_id IN (
             SELECT d.dir_id FROM scan_inventory_dirs d WHERE d.job_id=$1 AND d.root_id=$2
               AND NOT EXISTS (SELECT FROM scan_inventory_dirs child WHERE child.parent_id=d.dir_id)
-              AND NOT EXISTS (SELECT FROM scan_inventory_tracks t WHERE t.dir_id=d.dir_id)
-              AND NOT EXISTS (SELECT FROM scan_inventory_groups g WHERE g.dir_id=d.dir_id)
             ORDER BY d.dir_id DESC LIMIT 4096)",
         )
         .bind(job)
@@ -726,5 +833,6 @@ pub(super) async fn reap(pg: &Pg) -> Result<(), Error> {
               AND NOT EXISTS (SELECT FROM scan_inventory_dirs d WHERE d.job_id=w.job_id AND d.root_id=w.root_id)")
             .bind(job).bind(root).execute(&mut *tx).await?;
     }
-    Ok(tx.commit().await?)
+    tx.commit().await?;
+    Ok(work.is_some())
 }

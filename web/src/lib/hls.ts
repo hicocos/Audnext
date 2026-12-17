@@ -1,27 +1,13 @@
 import { anySignal, timeoutSignal, checkAbort } from "./abort";
 import { ApiError, refreshIdentity, sameIdentity } from "./api";
 import type { Identity } from "./types";
+import { delay, isTransientMediaError, retryMediaRequest } from "./mediaRequest";
 
 export const aacMp4 = 'audio/mp4; codecs="mp4a.40.2"';
 const mime = "application/vnd.apple.mpegurl";
 
 export function supportsHls(audio: HTMLAudioElement): boolean {
   return audio.canPlayType(mime) !== "" || globalThis.MediaSource?.isTypeSupported(aacMp4) === true;
-}
-
-export function delay(ms: number, signal: AbortSignal): Promise<void> {
-  checkAbort(signal);
-  return new Promise((resolve, reject) => {
-    const abort = () => {
-      clearTimeout(timer);
-      reject(signal.reason);
-    };
-    const timer = setTimeout(() => {
-      signal.removeEventListener("abort", abort);
-      resolve();
-    }, ms);
-    signal.addEventListener("abort", abort, { once: true });
-  });
 }
 
 function waitEvent(target: EventTarget, name: string, signal: AbortSignal, start: () => void): Promise<void> {
@@ -85,6 +71,12 @@ export interface HlsWindow {
   window_end_ms?: number;
 }
 
+interface HlsCallbacks {
+  nextWindow: (endMs: number) => Promise<HlsWindow | null>;
+  onAdvance: (endMs: number) => void;
+  onError: (error: unknown) => void;
+}
+
 export function streamHls(
   audio: HTMLAudioElement,
   first: HlsWindow,
@@ -92,8 +84,7 @@ export function streamHls(
   endMs: number,
   identity: Identity,
   signal: AbortSignal,
-  nextWindow: (endMs: number) => Promise<HlsWindow>,
-  onError: (error: unknown) => void,
+  { nextWindow, onAdvance, onError }: HlsCallbacks,
 ): void {
   if (!globalThis.MediaSource?.isTypeSupported(aacMp4)) {
     audio.src = first.url;
@@ -114,11 +105,19 @@ export function streamHls(
       if (sameIdentity(current, identity)) response = await req();
     }
     if (!response.ok && response.status !== 304) {
-      throw new ApiError(response.status, response.headers.get("X-Error-Code") ?? "", "播放分片暂不可读", 0);
+      throw new ApiError(
+        response.status,
+        response.headers.get("X-Error-Code") ?? "",
+        "播放分片暂不可读",
+        Number(response.headers.get("Retry-After")) || 0,
+      );
     }
     return response;
   };
   void (async () => {
+    // Until we append audio from the next window, the previous one can
+    // still finish cleanly at its known boundary if the network drops.
+    let betweenWindows = false;
     try {
       await waitEvent(source, "sourceopen", anySignal([signal, timeoutSignal(10_000)]), () => {
         audio.src = blob;
@@ -136,8 +135,9 @@ export function streamHls(
         buffer.timestampOffset = (win.time_origin_ms - anchor) / 1000;
       };
       limits();
-      const append = async (response: Response) => {
-        const bytes = await response.arrayBuffer();
+      const append = async (path: string) => {
+        // Only retry the read. An already appended segment must never be replayed.
+        const bytes = await retryMediaRequest(async () => (await fetchObject(path)).arrayBuffer(), signal);
         await waitEvent(buffer, "updateend", anySignal([signal, timeoutSignal(10_000)]), () =>
           buffer.appendBuffer(bytes),
         );
@@ -156,11 +156,22 @@ export function streamHls(
               source.endOfStream();
               return;
             }
-            win = await nextWindow(boundary);
+            betweenWindows = true;
+            const following = await nextWindow(boundary);
             checkAbort(signal);
-            if (win.time_origin_ms !== boundary || (win.window_end_ms ?? endMs) <= boundary) {
+            if (!following) {
+              source.endOfStream();
+              return;
+            }
+            if (
+              following.time_origin_ms !== boundary ||
+              !following.window_end_ms ||
+              following.window_end_ms <= boundary ||
+              following.window_end_ms > endMs
+            ) {
               throw new Error("续播窗口与整书时间轴不一致");
             }
+            win = following;
             limits();
             list = undefined;
             etag = null;
@@ -169,14 +180,18 @@ export function streamHls(
             lastAppend = performance.now();
           }
           if (performance.now() - lastAppend > 120_000) throw new Error("等待后续播放分片超时");
-          const response = await fetchObject(win.url, { headers: etag ? { "If-None-Match": etag } : {} });
-          if (response.status === 304) {
+          const manifest = await retryMediaRequest(async () => {
+            const response = await fetchObject(win.url, { headers: etag ? { "If-None-Match": etag } : {} });
+            if (response.status === 304) return null;
+            return { text: await response.text(), etag: response.headers.get("ETag") };
+          }, signal);
+          if (!manifest) {
             await delay(350, signal);
             continue;
           }
-          const updated = playlist(await response.text(), win.url);
+          const updated = playlist(manifest.text, win.url);
           if (!list) {
-            await append(await fetchObject(updated.init));
+            await append(updated.init);
           } else if (
             updated.init !== list.init ||
             updated.segments.length < list.segments.length ||
@@ -185,15 +200,22 @@ export function streamHls(
             throw new Error("播放清单中的已发布分片发生变化");
           }
           list = updated;
-          etag = response.headers.get("ETag");
+          etag = manifest.etag;
           if (next === list.segments.length) continue;
         }
-        if (until > Math.max(offset, audio.currentTime) + 18) {
+        // Keep at least twelve seconds of wall time for the next selection
+        // at high speed, without growing the buffer with the length of a book.
+        const ahead = Math.max(18, 12 * audio.playbackRate);
+        if (until > Math.max(offset, audio.currentTime) + ahead) {
           await delay(200, signal);
           continue;
         }
         const seg = list.segments[next++];
-        await append(await fetchObject(seg.url));
+        await append(seg.url);
+        if (betweenWindows) {
+          betweenWindows = false;
+          onAdvance(win.window_end_ms!);
+        }
         until += seg.duration;
         lastAppend = performance.now();
         if (buffer.buffered.length && audio.currentTime - buffer.buffered.start(0) > 30) {
@@ -203,7 +225,18 @@ export function streamHls(
         }
       }
     } catch (error) {
-      if (!signal.aborted) onError(error);
+      if (signal.aborted) return;
+      if (betweenWindows && isTransientMediaError(error) && source.readyState === "open") {
+        // Drain buffered audio. The player's ended handler will request the
+        // exact boundary again, even if this was a failed first segment.
+        try {
+          source.endOfStream();
+          return;
+        } catch {
+          // A closing or updating MediaSource still needs normal recovery.
+        }
+      }
+      onError(error);
     } finally {
       URL.revokeObjectURL(blob);
     }

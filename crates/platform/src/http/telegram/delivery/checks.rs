@@ -1,0 +1,253 @@
+//! Process authoritative membership transitions in the same transaction as
+//! the update offset. Reconcile missed events with a bounded queue of probes.
+use super::*;
+use community::{Check, Effect, Observation};
+
+pub(super) struct Event {
+    chat: i64,
+    bit: i16,
+    date: i64,
+    joined: bool,
+}
+
+impl Event {
+    pub(super) fn parse(update: &Value, settings: &Settings) -> Option<Self> {
+        let changed = update.get("chat_member")?;
+        let date = changed["date"].as_i64()?;
+        if date < settings.enabled_at?.timestamp() || date > Utc::now().timestamp() + 60 {
+            return None;
+        }
+        let room = changed["chat"]["id"].as_i64()?;
+        let [channel, group] = settings.community().ids();
+        let bit = match changed["chat"]["type"].as_str()? {
+            "channel" if channel == Some(room) => community::CHANNEL,
+            "group" | "supergroup" if group == Some(room) => community::GROUP,
+            _ => return None,
+        };
+        // 'from' may be an administrator. Only the subject of the update counts.
+        let before = &changed["old_chat_member"];
+        let after = &changed["new_chat_member"];
+        let chat = after["user"]["id"].as_i64()?;
+        if !(1..=MAX_TELEGRAM_ID).contains(&chat)
+            || before["user"]["id"].as_i64() != Some(chat)
+            || before["user"]["is_bot"] != false
+            || after["user"]["is_bot"] != false
+        {
+            return None;
+        }
+        let joined = community::joined(after)?;
+        (joined != community::joined(before)?).then_some(Self {
+            chat,
+            bit,
+            date,
+            joined,
+        })
+    }
+}
+
+// A recheck can resume registration/binding, never replay a purchase, daily
+// reward or any other account action. Old keyboards keep their normal expiry.
+pub(super) fn retry<'a>(buttons: &Buttons<'_>, input: Input<'a>) -> Input<'a> {
+    let Input::Callback(raw) = input else {
+        return input;
+    };
+    match buttons.decode(raw) {
+        Some("join:home") => Input::Start,
+        Some("join:register" | "register") => Input::Register,
+        Some("join:bind" | "bind") => Input::Bind,
+        _ => input,
+    }
+}
+
+impl Poll<'_> {
+    pub(super) async fn check_member(&self, state: &mut State, chat: i64) -> Check {
+        let policy = self.settings.community();
+        if !policy.active() {
+            return Check::default();
+        }
+        if let Some(at) = state.probe_after
+            && at > Instant::now()
+        {
+            return Check {
+                unknown: policy.mask(),
+                retry_after: Some(
+                    at.saturating_duration_since(Instant::now()).as_secs() as u32 + 1,
+                ),
+                ..Check::default()
+            };
+        }
+        let result = policy
+            .verify(self.client(), &self.token, self.binding.bot, chat)
+            .await;
+        if let Some(seconds) = result.retry_after {
+            state.probe_after = Some(Instant::now() + Duration::from_secs(seconds.into()));
+        }
+        result
+    }
+
+    pub(super) async fn blocked(
+        &self,
+        conn: &mut PgConnection,
+        buttons: &Buttons<'_>,
+        input: Input<'_>,
+        checked: Check,
+        effect: &Effect,
+    ) -> Result<Value, pg::Error> {
+        // Opting out of reminders is safe even when access is suspended.
+        if let (Some(user), Some(flow)) = (effect.user, effect.flow) {
+            let scoped = Buttons {
+                scope: Some(flow),
+                ..*buttons
+            };
+            if matches!(input, Input::Text("退订" | "退订提醒"))
+                || matches!(input,Input::Callback(raw) if scoped.decode(raw)==Some("unsubscribe"))
+            {
+                pg::telegram::subscription(conn, user, flow, false).await?;
+                return Ok(cards::card("已退订到期提醒。", vec![]));
+            }
+        }
+        Ok(self.settings.community().card(
+            buttons,
+            checked,
+            input,
+            effect.missing != 0,
+            effect.deadline,
+        ))
+    }
+
+    pub(super) async fn event(
+        &self,
+        state: &mut State,
+        event: Event,
+        next: i64,
+    ) -> Result<(), Error> {
+        let mut conn = self.runtime.pg().acquire().await?;
+        let mut tx = conn.begin().await.map_err(pg::Error::from)?;
+        self.advance(&mut tx, next, false).await?;
+        let effect = if event.joined {
+            // A return ends the old absence even if a second departure is
+            // queued in this very batch. Do not restore access until every
+            // required membership has been checked against the live API.
+            sqlx::query(
+                "UPDATE telegram_registrations SET community_next_at=now(),
+                 community_delete_at=CASE WHEN community_missing<>$3 THEN community_delete_at END,
+                 community_missing=CASE WHEN community_missing=3 THEN (3-$3)::smallint ELSE community_missing END
+                 WHERE bot_id=$1 AND chat_id=$2 AND user_id IS NOT NULL
+                   AND date_trunc('second',coalesce(community_checked_at,registered_at))<=to_timestamp($4)",
+            )
+            .bind(self.binding.bot)
+            .bind(event.chat)
+            .bind(event.bit)
+            .bind(event.date as f64)
+            .execute(&mut *tx)
+            .await
+            .map_err(pg::Error::from)?;
+            Effect::default()
+        } else {
+            community::apply(
+                &mut tx,
+                &self.settings,
+                event.chat,
+                Observation::Departed {
+                    bit: event.bit,
+                    date: event.date,
+                },
+            )
+            .await?
+        };
+        tx.commit().await.map_err(pg::Error::from)?;
+        drop(conn);
+        let check = Check {
+            missing: effect.missing,
+            ..Check::default()
+        };
+        self.notice(state, event.chat, &effect, check).await
+    }
+
+    async fn notice(
+        &self,
+        state: &mut State,
+        chat: i64,
+        effect: &Effect,
+        check: Check,
+    ) -> Result<(), Error> {
+        let policy = self.settings.community();
+        if policy.notify
+            && effect.suspended
+            && effect.verified
+            && let Some(flow) = effect.flow
+        {
+            let mut buttons = self.bound_buttons(flow, chat)?;
+            buttons.scope = None;
+            let card = policy.card(&buttons, check, Input::Start, true, effect.deadline);
+            state.pace(chat).await;
+            self.send(state, chat, None, card, Some(flow), Kind::Suspension)
+                .await?;
+        }
+        Ok(())
+    }
+
+    pub(super) async fn check_delivery(
+        &self,
+        state: &mut State,
+        chat: i64,
+        flow: Uuid,
+    ) -> Result<bool, Error> {
+        if !self.settings.community().active() {
+            return Ok(true);
+        }
+        self.probe(state, chat, flow, false).await
+    }
+
+    async fn probe(
+        &self,
+        state: &mut State,
+        chat: i64,
+        flow: Uuid,
+        due: bool,
+    ) -> Result<bool, Error> {
+        let result = self.check_member(state, chat).await;
+        let mut conn = self.runtime.pg().acquire().await?;
+        let mut tx = conn.begin().await.map_err(pg::Error::from)?;
+        let locked=sqlx::query("UPDATE telegram_settings SET lease_until=clock_timestamp()+interval '45 seconds'
+            WHERE singleton AND enabled AND poller=$1 AND revision=$2 AND lease_until>clock_timestamp()")
+            .bind(self.id).bind(self.settings.revision).execute(&mut *tx).await.map_err(pg::Error::from)?;
+        if locked.rows_affected() != 1 {
+            return Err(pg::Error::Conflict.into());
+        }
+        let effect = community::apply(
+            &mut tx,
+            &self.settings,
+            chat,
+            Observation::Review { flow, result, due },
+        )
+        .await?;
+        tx.commit().await.map_err(pg::Error::from)?;
+        drop(conn);
+        self.notice(state, chat, &effect, result).await?;
+        Ok(effect.flow == Some(flow) && result.passed())
+    }
+
+    pub(super) async fn review(&self, state: &mut State) -> Result<bool, Error> {
+        if state.probe_after.is_some_and(|at| at > Instant::now()) {
+            return Ok(false);
+        }
+        let mut conn = self.runtime.pg().acquire().await?;
+        let rows:Vec<(Uuid,i64,bool)>=sqlx::query_as(
+            "SELECT b.flow_id,b.chat_id,coalesce(b.community_delete_at<=statement_timestamp(),false)
+             FROM telegram_registrations b JOIN users u USING(user_id)
+             WHERE b.bot_id=$1 AND b.community_next_at<=statement_timestamp() AND u.disabled_at IS NULL
+               AND u.erased_at IS NULL AND NOT u.is_operator
+             ORDER BY b.community_next_at,b.flow_id LIMIT 5")
+             .bind(self.binding.bot).fetch_all(&mut *conn).await.map_err(pg::Error::from)?;
+        drop(conn);
+        let more = rows.len() > 4;
+        for (flow, chat, due) in rows.into_iter().take(4) {
+            self.probe(state, chat, flow, due).await?;
+            if state.probe_after.is_some_and(|at| at > Instant::now()) {
+                return Ok(false);
+            }
+        }
+        Ok(more)
+    }
+}

@@ -8,7 +8,8 @@ import { useAccountData } from "@/hooks/useAccountData";
 import { useArrayPages } from "@/hooks/useArrayPages";
 import { useAdminLibraries } from "@/hooks/useOperationLibraries";
 import { closurePending, freshMember, rightsFor } from "@/lib/grants";
-import { formatTermLabel, UUID_RE } from "@/lib/format";
+import { missingRooms } from "@/lib/telegramCommunity";
+import { formatTermLabel, formatFullDateTime, UUID_RE } from "@/lib/format";
 import type { AccessGroup, Member } from "@/lib/types";
 import {
   GlassBadge,
@@ -27,6 +28,11 @@ import { MemberWallet } from "@/components/admin/MemberWallet";
 const filters: Record<string, { label: string; matches: (member: Member) => boolean }> = {
   all: { label: "全部账号", matches: () => true },
   disabled: { label: "已停用", matches: (member) => !!member.disabled_at },
+  telegramBlocked: {
+    label: "待绑定 Telegram",
+    matches: (m) => !!m.telegram_frozen && !m.telegram_binding && !m.disabled_at,
+  },
+  telegramCommunity: { label: "未加入频道或群组", matches: (m) => !!m.telegram_missing && !m.disabled_at },
   closure: { label: "待注销审核", matches: closurePending },
   limited: { label: "限时账号", matches: (member) => !!member.membership_expires_at },
   admin: { label: "管理员", matches: (member) => member.administrator },
@@ -65,11 +71,27 @@ function AccountRow({
             <h2 className="font-semibold">{member.username}</h2>
             {member.administrator && <GlassBadge tone="accent">管理员</GlassBadge>}
             {operator && <GlassBadge tone="accent">书库运营员</GlassBadge>}
+            {member.telegram_binding && !member.telegram_missing && (
+              <GlassBadge tone="success">已绑定 Telegram</GlassBadge>
+            )}
+            {member.telegram_frozen && !member.disabled_at && (
+              <GlassBadge tone="warning">
+                已冻结 ·{" "}
+                {member.telegram_missing
+                  ? "待加入" + missingRooms(member.telegram_missing)
+                  : "待绑定 Telegram"}
+              </GlassBadge>
+            )}
             {member.disabled_at && <GlassBadge tone="danger">已停用</GlassBadge>}
             {closurePending(member) && <GlassBadge tone="warning">待注销审核</GlassBadge>}
             {member.membership_status === "grace" && <GlassBadge tone="warning">宽限期</GlassBadge>}
             {member.membership_status === "expired" && <GlassBadge tone="danger">已过期</GlassBadge>}
           </div>
+          {member.telegram_delete_at && !member.disabled_at && (
+            <p className="text-xs leading-relaxed text-[var(--danger)]">
+              自动删除复查 · {formatFullDateTime(member.telegram_delete_at)}
+            </p>
+          )}
           {!!member.groups?.length && (
             <div className="flex flex-wrap gap-1">
               {member.groups.map((g) => (
@@ -134,7 +156,7 @@ function AccountRow({
 }
 
 export function AdminUsersPage() {
-  const { accountRequest } = useApp();
+  const { accountRequest, site } = useApp();
   const { notify } = useToast();
   const [search, setSearch] = useSearchParams();
   const q = (search.get("q") || "").trim().slice(0, 128);
@@ -223,11 +245,13 @@ export function AdminUsersPage() {
             data-filtered={filter !== "all" || undefined}
             onChange={(event) => apply("status", event.target.value === "all" ? "" : event.target.value)}
           >
-            {Object.entries(filters).map(([key, f]) => (
-              <option value={key} key={key}>
-                {f.label}
-              </option>
-            ))}
+            {Object.entries(filters)
+              .filter(([key]) => !key.startsWith("telegram") || site?.telegram_bot || filter === key)
+              .map(([key, f]) => (
+                <option value={key} key={key}>
+                  {f.label}
+                </option>
+              ))}
           </GlassSelect>
           {(group || !!groups.data?.length) && (
             <GlassSelect

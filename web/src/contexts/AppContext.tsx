@@ -1,3 +1,4 @@
+import type { TelegramProof } from "@/lib/telegram";
 import { CaptchaError, guardedAction, guardedRequest } from "@/lib/geetest";
 import { deviceLabel, rememberDevice, savedDevice, withSavedDevice } from "@/lib/device";
 import { readLibraries } from "@/lib/libraries";
@@ -75,10 +76,16 @@ interface AppContextValue {
   graceSession: GraceSession | null;
   clearGraceSession: () => void;
   accountRequest: AccountRequestFn;
-  login: (params: { username: string; password: string; newlyRegistered?: boolean }) => Promise<void>;
+  login: (params: {
+    username: string;
+    password: string;
+    telegram?: { code: string };
+    newlyRegistered?: boolean;
+  }) => Promise<void>;
   register: (params: {
     username: string;
     password: string;
+    telegram?: TelegramProof;
     invite?: string;
     email?: string;
     email_code?: string;
@@ -263,11 +270,17 @@ export function AppProvider({ children }: { children: ReactNode }) {
           const sameStored = localStorage.getItem(identityKey) === identityScope(subject);
           clearSignedInState(sameStored);
           notify("会话已失效，请重新登录", "error");
+        } else if (
+          !signal?.aborted &&
+          error instanceof ApiError &&
+          error.code === "MEDIA_CHANNEL_RESTRICTED"
+        ) {
+          void refreshSite();
         }
         throw error;
       }
     },
-    [clearSignedInState, notify],
+    [clearSignedInState, notify, refreshSite],
   );
 
   const preferenceWrite = useRef(Promise.resolve());
@@ -541,7 +554,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
   );
 
   const login: AppContextValue["login"] = useCallback(
-    async ({ username, password, newlyRegistered }) => {
+    async ({ username, password, telegram, newlyRegistered }) => {
       return navigator.locks.request(AUTH_LOCK, async () => {
         const storedDevice = newlyRegistered ? null : savedDevice(username);
         const credentials = { username, password };
@@ -550,6 +563,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
           const next = await withSavedDevice(storedDevice, (device_id) =>
             guardedRequest<Identity>(site, "login", "/auth/login", {
               ...credentials,
+              telegram,
               device_name,
               transport: "web",
               device_id,
@@ -577,6 +591,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
             } catch {
               throw new Error("账号已到期，暂时无法打开续期页。请重新登录或联系书库管理员。");
             }
+          }
+          if (error instanceof ApiError && error.code.startsWith("TELEGRAM_")) {
+            void refreshSite();
+            throw error;
           }
           if (error instanceof CaptchaError) throw error;
           if (error instanceof ApiError && error.code.startsWith("GEETEST_")) void refreshSite();

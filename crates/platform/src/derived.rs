@@ -45,7 +45,7 @@ pub(crate) struct Settings {
     timeout: Duration,
     stage_bytes: i64,
     cache_bytes: i64,
-    cache_files: i32,
+    cache_files: i64,
     retention: i64,
     policy: Policy,
 }
@@ -90,14 +90,12 @@ impl Settings {
             batch_queue: i64::from(number("AB_TRANSCODE_BATCH_QUEUE", 16, 1, 1000)?),
             window_ms: i64::from(number("AB_TRANSCODE_WINDOW_SECONDS", 30, 2, 600)?) * 1000,
             segment_seconds: number("AB_TRANSCODE_SEGMENT_SECONDS", 2, 1, 10)?,
-            timeout: millis("AB_TRANSCODE_TIMEOUT_MS", 120_000, 100, 120_000)?,
-            stage_bytes: i64::from(number("AB_TRANSCODE_ATTEMPT_MIB", 512, 1, 16384)?)
+            timeout: millis("AB_TRANSCODE_TIMEOUT_MS", 0, 0, u32::MAX)?,
+            stage_bytes: i64::from(number("AB_TRANSCODE_ATTEMPT_MIB", 0, 0, u32::MAX)?)
                 * 1024
                 * 1024,
-            cache_bytes: i64::from(number("AB_TRANSCODE_CACHE_MIB", 4096, 1, 1048576)?)
-                * 1024
-                * 1024,
-            cache_files: number("AB_TRANSCODE_CACHE_FILES", 32768, 32, 1000000)? as i32,
+            cache_bytes: i64::from(number("AB_TRANSCODE_CACHE_MIB", 0, 0, u32::MAX)?) * 1024 * 1024,
+            cache_files: i64::from(number("AB_TRANSCODE_CACHE_FILES", 0, 0, u32::MAX)?),
             retention: i64::from(number(
                 "AB_TRANSCODE_RETENTION_SECONDS",
                 604800,
@@ -109,6 +107,16 @@ impl Settings {
                 retry_base: millis("AB_TRANSCODE_RETRY_MS", 500, 100, 30000)?,
             },
         })
+    }
+
+    fn tool_timeout(&self, duration_ms: i64) -> Duration {
+        if self.timeout.is_zero() {
+            // Full-length files need time proportional to their duration.
+            // Lease loss, cancellation and the supervisor still stop a stalled tool.
+            Duration::from_secs(120) + Duration::from_millis(duration_ms.max(0) as u64 / 4)
+        } else {
+            self.timeout.max(Duration::from_millis(100))
+        }
     }
 
     fn objects(&self) -> PathBuf {

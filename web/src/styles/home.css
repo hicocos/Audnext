@@ -3,6 +3,25 @@
   grid-template-columns: minmax(0, 1fr);
   gap: clamp(1.25rem, 3vw, 2rem);
 }
+/* Use full rows for the twelve home cards and their loading placeholders. */
+.reader-home .shelf-grid {
+  --n: 3;
+}
+@container reader (width < 18rem) {
+  .reader-home .shelf-grid {
+    --n: 2;
+  }
+}
+@container reader (41rem <= width < 60rem) {
+  .reader-home .shelf-grid {
+    --n: 4;
+  }
+}
+@container reader (width >= 60rem) {
+  .reader-home .shelf-grid {
+    --n: 6;
+  }
+}
 .home-heading,
 .library-counts {
   display: flex;

@@ -162,7 +162,7 @@ async fn admin_events(
           AND ($3::uuid IS NULL OR subject=$3 OR actor=$3 OR $3::uuid::text IN (
               details->>'item_id',details->>'job_id',details->>'feedback_id',details->>'library_id',
               details->>'notification_id',details->>'request_id',details->>'device_id',details->>'invite_id',details->>'batch_id',
-              details->>'group_id',details->>'root_id')
+              details->>'group_id',details->>'root_id',details->>'entity_id')
               OR (details->'invite_ids') ? ($3::uuid::text)
               OR (details->'added') ? ($3::uuid::text)
               OR (details->'removed') ? ($3::uuid::text))

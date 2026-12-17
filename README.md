@@ -7,9 +7,11 @@ Audnext 是面向个人、家庭和共享书库的自托管有声书服务器。
 - 支持中文书名、作者、演播者和系列检索，可调整元数据来源和卷序。
 - 支持续播、章节跳转、倍速、睡眠定时和书签。下载按书库单独授权。
 - 支持邀请注册、角色组、使用限额、会员积分及邮件通知。
-- 提供原生 API、可选的 Audiobookshelf 兼容接口和声明式目录插件。
+- 提供原生 API、可选的 [Telegram 注册与读者自助](docs/telegram.md)、[人物头像搜索](docs/plugins/avatar-search.md)、Audiobookshelf 兼容接口和声明式目录插件。
 
 ## 用 Docker 快速启动
+
+单块 HDD 或 SSD 即可部署。系统默认在媒体卷中[预生成并缓存封面缩略图](deploy/docker/README.md#封面缩略图缓存)，每个 API 进程按需使用最多 128 MiB 缩略图内存，磁盘缓存默认上限为 8 GiB，按需占用空间。
 
 在 Linux 主机上安装 Docker Engine、Compose 插件、Git、Bash、curl 和 Python 3，然后运行以下命令。
 
@@ -35,6 +37,16 @@ bash web/build.sh "$PWD/web/dist"
 ```
 
 生成的 API 和 worker 位于 `target/release/`，网页位于 `web/dist/`。运行服务还需 PostgreSQL 17、Nginx、FFmpeg 和 FFprobe。数据库角色、迁移、媒体存储与更新步骤见[单机部署指南](deploy/README.md)。
+
+## 开发与接入
+
+开发 App 时先用 [Python 联调示例](api/examples/app.py)登录并列出书目，再通过设备证书入口检查播放。只需标准库，密码在终端输入。详情见[原生 API 入门](docs/develop/api.md)。
+
+```bash
+python3 api/examples/app.py https://books.example.org reader
+```
+
+[播放会话与进度同步](docs/develop/playback.md) · [连接 Audiobookshelf 客户端](docs/develop/audiobookshelf.md) · [安装和编写书目插件](docs/develop/plugins.md) · [接口速查](docs/develop/reference.md) · [生成离线文档](docs/develop/README.md)
 
 ## 文档与工具
 

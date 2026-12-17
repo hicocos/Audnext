@@ -44,7 +44,7 @@ export function ProgressChoiceForm({
     } catch (e) {
       setIssue(
         e instanceof ApiError && e.status === 409
-          ? "此书的进度或录音已更新，请刷新后重新选择。"
+          ? "此书的进度或音频已更新，请刷新后重新选择。"
           : describeError(e),
       );
     } finally {
@@ -52,7 +52,7 @@ export function ProgressChoiceForm({
     }
   };
   if (!record.current_media_version_id)
-    return <p className="text-sm">此书暂无可用录音版本，暂时无法选择进度。</p>;
+    return <p className="text-sm">此书暂无可用的音频版本，无法选择进度。</p>;
   const option = (id: ProgressChoice["choice"], label: string, value?: string) => (
     <label className="flex min-h-11 cursor-pointer flex-wrap items-center gap-x-2 gap-y-1 rounded-xl border border-[var(--glass-border-subtle)] px-3 py-2 has-checked:border-[var(--accent-border)] has-checked:bg-[var(--accent-soft)]">
       <input
@@ -71,7 +71,7 @@ export function ProgressChoiceForm({
     <div className="space-y-3 text-sm text-[var(--ink-secondary)]">
       <fieldset className="min-w-0 space-y-2" disabled={busy}>
         <legend className="mb-2 leading-relaxed">
-          {unmapped ? "录音版本已变化，旧位置无法直接沿用。" : "有两份进度，请选择下次从哪里继续。"}
+          {unmapped ? "音频版本已变化，旧位置无法直接沿用。" : "有两份进度，请选择下次从哪里继续。"}
         </legend>
         {option("current", "保留当前进度", current ? formatClock(current.book_ms) : "尚无")}
         {unmapped ? (

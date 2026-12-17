@@ -204,6 +204,8 @@ def prepare():
         for name in ("tracks", "covers", "derived/objects", "derived/staging"):
             mode = 0o700 if name == "derived/staging" else 0o755
             directory(MEDIA / name, WORKER_UID, GROUP, mode)
+        if os.environ.get("AB_THUMBNAIL_PREBUILD", "1") == "1":
+            directory(MEDIA / "thumbnails", WORKER_UID, GROUP, 0o755)
         directory(EDGE_LOGS, EDGE_UID, GROUP, 0o2750)
     print("Persistent files and directories are ready.")
 

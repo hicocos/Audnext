@@ -1,6 +1,8 @@
 export interface Page<T> {
   items: T[];
   next_cursor: string | null;
+  total_pages?: number;
+  current_page?: number;
 }
 
 export interface Identity {
@@ -9,6 +11,8 @@ export interface Identity {
 }
 
 export interface SiteInfo {
+  telegram_bot?: string;
+  telegram_registration?: boolean;
   geetest?: import("./geetest").PublicCaptcha;
   registration_email_required: boolean;
   version: number;
@@ -19,6 +23,8 @@ export interface SiteInfo {
   registration: "open" | "invite" | "closed";
   maintenance: boolean;
   web_playback: boolean;
+  web_download?: boolean;
+  media_notice?: MediaNotice;
 }
 
 export type RegistrationMode = SiteInfo["registration"] | "maintenance" | "unavailable";
@@ -113,18 +119,7 @@ export interface Entity {
 }
 
 export interface BookDetail extends Book {
-  bibliography?: {
-    subtitle?: string;
-    publishedYear?: string;
-    publishedDate?: string;
-    publisher?: string;
-    language?: string;
-    isbn?: string;
-    asin?: string;
-    genres?: string[];
-    abridged?: boolean;
-    explicit?: boolean;
-  };
+  bibliography?: { subtitle?: string };
   revision: number;
   work_id: string;
   description: string | null;
@@ -164,8 +159,14 @@ export interface LibraryHome {
   continue_series: ContinueSeriesBook[];
 }
 
+export interface EntityAvatar {
+  avatar_id: string;
+  url: string | null;
+}
+
 export interface EntityRow {
   entity_id: string;
+  avatar?: EntityAvatar;
   name: string;
   item_count: number;
 }
@@ -187,6 +188,8 @@ export interface Collection {
   revision: number;
   name: string | null;
   items: CollectionEntry[];
+  item_count?: number;
+  contains_item?: boolean;
 }
 
 export interface Completion {
@@ -389,6 +392,12 @@ export interface Grant {
 }
 
 export interface Member extends Partial<MembershipTerm> {
+  telegram_binding?: string | null;
+  telegram_frozen?: boolean;
+  telegram_frozen_at?: string;
+  telegram_missing?: number;
+  telegram_delete_at?: string | null;
+  telegram_check_failed?: boolean;
   user_id: string;
   username: string;
   administrator: boolean;
@@ -481,7 +490,25 @@ export interface AuditEvent {
   details: Record<string, unknown>;
 }
 
+export interface ScanAutomation {
+  revision: number;
+  enabled: boolean;
+  debounce_seconds: number;
+  reconcile_seconds: number | null;
+  worker_interval_seconds: number | null;
+  local_scans: boolean;
+  paused: boolean;
+  cleanup: { pending_runs: number; pending_entries: number; oldest_ended_at: string | null };
+}
+
 export interface ScanRoot {
+  pending?: {
+    pending_paths: number;
+    last_change_at: string;
+    pending_since: string;
+    next_check_at: string;
+    deferrals: number;
+  } | null;
   root_id: string;
   path: string;
   availability: string;
@@ -492,6 +519,7 @@ export interface ScanRoot {
 }
 
 export interface ScanBindings {
+  automatic?: boolean;
   library_id: string;
   items: ScanRoot[];
   active_job: string | null;
@@ -507,6 +535,8 @@ export interface ScanDirectory {
   items: { name: string; overlap: string | null }[];
   audio_files: number;
   truncated: boolean;
+  total_pages?: number;
+  next_cursor?: string | null;
 }
 
 export type MetadataSource =
@@ -559,6 +589,8 @@ export interface OpItem {
 export interface Job {
   automatic?: boolean;
   unchanged?: boolean;
+  local_count?: number;
+  reconciled_by?: string;
   root_id?: string;
   target_id?: string | null;
   job_id: string;
@@ -567,6 +599,7 @@ export interface Job {
   attempt_count: number;
   max_attempts: number;
   retry_of_job_id: string | null;
+  retry?: { job_id: string; state: string };
   type: string;
   state: string;
   newest_error_code: string | null;
@@ -574,7 +607,14 @@ export interface Job {
   progress: { processed: number; total: number | null; unit: string };
   started_at: string | null;
   ended_at: string | null;
-  scan_counts: { enumerated: number; probe_calls: number; cache_hits: number; catalog_writes: number };
+  scan_counts: {
+    enumerated: number;
+    probe_calls: number;
+    cache_hits: number;
+    catalog_writes: number;
+    walked_entries?: number;
+    books?: { available: number; pending: number; invalid: number };
+  };
 }
 
 export interface JobAttempt {
@@ -596,6 +636,8 @@ export interface ScanDiagnostics {
   enumeration_buffer_peak: number;
   files: { path: string; code: string | null; state: string }[];
   next_file_after: number | null;
+  file_pages?: number;
+  root_pages?: number;
   more_roots: boolean;
 }
 
@@ -639,7 +681,8 @@ export interface AdminOverview {
   };
   accounts: Record<string, number>;
   feedback_pending: number;
-  scan_roots: { offline: number; interrupted: number; total?: number; unbound?: number };
+  scan_automation?: ScanAutomation;
+  scan_roots: { waiting?: number; offline: number; interrupted: number; total?: number; unbound?: number };
   paused: boolean;
   worker_claiming: boolean;
   schema: number;
@@ -676,7 +719,43 @@ export interface AdminOverview {
   };
 }
 
+export type MediaChannel = "web" | "public_api" | "app" | "bound_app" | "audiobookshelf";
+
+export interface MediaNotice {
+  message: string;
+  open_url: string;
+  download_url: string;
+  description?: string;
+  open_label?: string;
+  download_label?: string;
+  android_url?: string;
+  ios_url?: string;
+  qr_mode?: "download" | "book" | "none";
+  home_action?: "details" | "app";
+}
+
+export interface PluginReadiness {
+  revision: string;
+  app_listener: boolean;
+  web_playback: boolean;
+  web_download: boolean;
+  recent_playback: boolean;
+  sessions_to_close: number;
+  leases_to_release: number;
+  active_transfers: number;
+  needs_confirmation: boolean;
+  conflict: string | null;
+}
+
+export interface PluginMedia {
+  playback: MediaChannel[];
+  download: MediaChannel[];
+  active_session: boolean;
+  message: string;
+}
+
 export interface PluginPackage {
+  media?: PluginMedia;
   id: string;
   name: string;
   description: string;
@@ -688,14 +767,23 @@ export interface PluginPackage {
 }
 
 export interface InstalledPlugin extends PluginPackage {
+  settings?: MediaNotice & { downloads_disabled?: boolean };
   revision: string;
   enabled: boolean;
+  installed_at?: string;
+  updated_at?: string;
 }
 
 export interface PluginInspection {
   package: PluginPackage;
   installed: InstalledPlugin | null;
-  action: "install" | "update" | "unchanged" | "version_conflict";
+  action: "install" | "update" | "unchanged" | "version_conflict" | "permission_conflict";
+  needs_confirmation?: boolean;
+  expansion?: { playback: MediaChannel[]; download: MediaChannel[]; removes_session_check: boolean };
+  file_digest?: string;
+  verified_digest?: boolean;
+  file_bytes?: number;
+  manifest_path?: string;
 }
 
 export interface FeedbackContextPayload {

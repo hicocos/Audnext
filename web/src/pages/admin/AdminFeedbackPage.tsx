@@ -1,3 +1,4 @@
+import { TrailPager } from "@/components/Pager";
 import { RemoveRecords } from "@/components/RemoveRecords";
 import { AdminSearch } from "@/components/admin/AdminSearch";
 import { Diagnostic } from "@/components/admin/Diagnostic";
@@ -47,6 +48,7 @@ function DeliveryLog({ id }: { id: string }) {
   const { data, loading, error, reload } = useAccountData<{
     items: NotificationDelivery[];
     next_before: number | null;
+    total_pages?: number;
   }>("/admin/feedback/" + id + "/deliveries" + (trail.length ? "?before=" + trail.at(-1) : ""));
   async function retry(notification: string) {
     if (retrying) return;
@@ -100,18 +102,14 @@ function DeliveryLog({ id }: { id: string }) {
           )}
         </div>
       ))}
-      <div className="flex gap-2">
-        {trail.length > 0 && (
-          <GlassButton size="sm" onClick={() => setTrail(trail.slice(0, -1))}>
-            上一页
-          </GlassButton>
-        )}
-        {data?.next_before && (
-          <GlassButton size="sm" onClick={() => setTrail([...trail, data.next_before!])}>
-            下一页
-          </GlassButton>
-        )}
-      </div>
+      <TrailPager
+        label="外发记录翻页"
+        trail={trail}
+        setTrail={setTrail}
+        busy={loading}
+        next={data?.next_before}
+        total={data?.total_pages}
+      />
     </section>
   );
 }

@@ -80,11 +80,15 @@ def check(work, env, sql):
         batch_key = str(uuid.uuid4())
         a, b = issue(10, key=batch_key), issue(3)
         assert call(invites, token=operator)["statistics"]["active"] == 13
+        assert call(invites + "?status=active", token=operator)["total_pages"] == 1
+        assert call(invites + "?status=used", token=operator)["total_pages"] == 0
         items = codes(a)
         call(batch_url(a), token=operator, method="DELETE", status=409)
         call("/auth/invite", {"invite": items[0]["code"]}, status=204)
         call("/auth/join", dict(username="reader1", password=password, invite=items[0]["code"]), status=201)
         reader = login("reader1")
+        log = call(invites + "/" + items[0]["invite_id"] + "/redemptions", token=operator)
+        assert log["total_pages"] == 1 and log["items"][0]["username"] == "reader1"
         call(batch_url(a) + "?revoke=true", token=reader, method="DELETE", status=403)
         target = invites + "/" + items[1]["invite_id"]
         call(target + "?revoke=true", token=operator, method="DELETE", status=204)
@@ -112,6 +116,9 @@ def check(work, env, sql):
         assert preview["count"] == 2
         call(invites + "/cleanup", dict(scope, snapshot=preview["snapshot"]), operator)
         assert [x["status"] for x in codes(b)] == ["revoked"]
+        for status, pages in [("revoked", 1), ("active", 0)]:
+            result = call(batch_url(b) + "/codes?include_total=true&status=" + status, token=operator, method="POST")
+            assert result["total_pages"] == pages
         call(batch_url(b), token=operator, method="DELETE", status=204)
         assert not call(invites, token=operator)["items"]
         print("invites: active single, mixed batch, unfinished cancellation, registration, snapshots, replay passed")

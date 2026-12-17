@@ -1,10 +1,11 @@
+import { TrailPager } from "@/components/Pager";
 import { useState } from "react";
-import { Check, ChevronLeft, ChevronRight, Search } from "lucide-react";
+import { Check, Search } from "lucide-react";
 import { useAccountData } from "@/hooks/useAccountData";
 import { useApp } from "@/contexts/AppContext";
 import { useToast } from "@/contexts/ToastContext";
 import { describeError } from "@/lib/api";
-import { appendBooks, bookLimit } from "@/lib/collections";
+import { appendBooks } from "@/lib/collections";
 import { catalogQuery } from "@/lib/catalog";
 import type { Book, Collection, Page } from "@/lib/types";
 import { BookCover, GlassButton, GlassInput, GlassModal } from "@/components/glass";
@@ -37,9 +38,9 @@ export function AddBooks({
   }
   const { params } = catalogQuery(filter, new URLSearchParams());
   params.set("limit", "12");
+  params.set("include_total", "true");
   const results = useAccountData<Page<Book>>("/items?" + params);
-  const available = bookLimit - existing.size;
-  const full = basket.length >= available;
+  const selectedIndex = new Map(basket.map((book, i) => [book.item_id, i]));
   const changeQuery = (q: string) => {
     setQuery(q.trim());
     setReview(false);
@@ -68,7 +69,7 @@ export function AddBooks({
     if (selected) {
       if (basket.length === 1) setReview(false);
       setBasket(basket.filter((b) => b.item_id !== book.item_id));
-    } else if (!full) setBasket([...basket, book]);
+    } else setBasket([...basket, book]);
   };
   const next = results.data?.next_cursor;
   return (
@@ -131,12 +132,12 @@ export function AddBooks({
           {review
             ? "将按选中顺序添加"
             : queue
-              ? "仅显示有录音且可用的书"
+              ? "仅显示有音频且可用的书"
               : query
                 ? "“" + query + "” 的结果"
                 : "从所有书库选择"}
         </span>
-        <span>{full ? "数量已达上限" : "还可选 " + (available - basket.length) + " 本"}</span>
+        <span>已选 {basket.length} 本</span>
       </div>
       {error && (
         <p role="alert" className="text-sm text-[var(--danger)]">
@@ -155,12 +156,12 @@ export function AddBooks({
             {query
               ? "没有找到相关书目，试试其他关键词。"
               : queue
-                ? "还没有可用的录音。"
+                ? "还没有可用的音频。"
                 : "暂无可添加的书目。"}
           </p>
         )}
         {(review ? basket : results.data?.items || []).map((book) => {
-          const i = basket.findIndex((b) => b.item_id === book.item_id);
+          const i = selectedIndex.get(book.item_id) ?? -1;
           const saved = existing.has(book.item_id);
           const byline = [
             ...(book.card?.authors || []),
@@ -172,7 +173,7 @@ export function AddBooks({
               className="picker-book"
               aria-pressed={i >= 0 || saved}
               key={book.item_id}
-              disabled={saved || saving || (full && i < 0)}
+              disabled={saved || saving}
               onClick={() => toggle(book)}
             >
               <BookCover title={book.title} url={book.cover?.url} size="xs" />
@@ -191,28 +192,16 @@ export function AddBooks({
           );
         })}
       </div>
-      {!review && (next || pages.length > 0) && (
-        <nav className="flex items-center justify-center gap-4 pt-2" aria-label="书目翻页">
-          <GlassButton
-            variant="subtle"
-            size="icon"
-            aria-label="上一页"
-            disabled={!pages.length || results.loading}
-            onClick={() => setPages(pages.slice(0, -1))}
-          >
-            <ChevronLeft size={17} />
-          </GlassButton>
-          <span className="text-sm">第 {pages.length + 1} 页</span>
-          <GlassButton
-            variant="subtle"
-            size="icon"
-            aria-label="下一页"
-            disabled={!next || results.loading}
-            onClick={() => next && setPages([...pages, next])}
-          >
-            <ChevronRight size={17} />
-          </GlassButton>
-        </nav>
+      {!review && (
+        <TrailPager
+          label="书目翻页"
+          trail={pages}
+          setTrail={setPages}
+          busy={results.loading || saving}
+          next={next}
+          current={results.data?.current_page}
+          total={results.data?.total_pages}
+        />
       )}
     </GlassModal>
   );

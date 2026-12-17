@@ -64,12 +64,65 @@ pub(crate) async fn report_unavailable(pg: &Pg, observed: &Observation) -> Resul
     Ok(())
 }
 
-async fn usage(conn: &mut PgConnection) -> Result<(i64, i64), Error> {
+fn exceeds(value: i64, limit: i64) -> bool {
+    limit > 0 && value > limit
+}
+
+#[derive(sqlx::FromRow)]
+struct Usage {
+    bytes: i64,
+    entries: i64,
+    staged_bytes: i64,
+    staged_files: i64,
+}
+
+async fn usage(conn: &mut PgConnection) -> Result<Usage, Error> {
+    // Publication uses hard links. Files already published by an in-flight
+    // attempt occupy the same blocks and inodes as their staging links.
     Ok(sqlx::query_as(
-        "SELECT published_bytes+staged_bytes,published_files+staged_files FROM derived_usage",
+        "SELECT published_bytes + staged_bytes - overlap.bytes AS bytes,
+                published_files + staged_files - overlap.files AS entries,
+                staged_bytes - overlap.bytes AS staged_bytes,
+                staged_files - overlap.files AS staged_files
+         FROM derived_usage CROSS JOIN (
+            SELECT coalesce(sum(size_bytes),0)::bigint AS bytes, count(*) AS files
+            FROM derived_staging JOIN derived_files USING(job_id,generation)
+         ) AS overlap",
     )
     .fetch_one(conn)
     .await?)
+}
+
+fn fits(total: u64, available: u64, pending: u64) -> bool {
+    // Leave headroom for database writes, small files and filesystem metadata
+    // even when this service has no configured quota.
+    let margin = (total / 100).min(1024 * 1024 * 1024);
+    pending <= available.saturating_sub(margin)
+}
+
+pub(crate) fn storage_fits(space: &libc::statvfs, bytes: u64, files: u64) -> bool {
+    fits(
+        space.f_blocks.saturating_mul(space.f_frsize),
+        space.f_bavail.saturating_mul(space.f_frsize),
+        bytes,
+    ) && (space.f_files == 0 || space.f_favail >= files)
+}
+
+async fn storage_available(settings: &Settings, bytes: i64, files: i64) -> Result<bool, Error> {
+    let media = settings.media.clone();
+    let space = tokio::task::spawn_blocking(move || {
+        crate::pg::operations::filesystem_usage(&media.join("derived")).or_else(|e| {
+            if e.kind() == io::ErrorKind::NotFound {
+                crate::pg::operations::filesystem_usage(&media)
+            } else {
+                Err(e)
+            }
+        })
+    })
+    .await
+    .map_err(|_| Error::MediaStore)?
+    .map_err(storage_error)?;
+    Ok(storage_fits(&space, bytes as u64, files as u64))
 }
 
 pub(super) async fn reserve(
@@ -83,14 +136,27 @@ pub(super) async fn reserve(
     let mut tx = conn.begin().await?;
     lock(&mut tx).await?;
     execution::guard(&mut tx, job).await?;
-    let (used, entries) = usage(&mut tx).await?;
-    if bytes > settings.stage_bytes || bytes > settings.cache_bytes || files > settings.cache_files
+    let usage = usage(&mut tx).await?;
+    let (used, entries) = (usage.bytes, usage.entries);
+    if bytes <= 0
+        || files <= 0
+        || exceeds(bytes, settings.stage_bytes)
+        || exceeds(bytes, settings.cache_bytes)
+        || exceeds(i64::from(files), settings.cache_files)
     {
         return Err(Error::Scan("DERIVED_LIMIT"));
     }
-    // Reserve room both for processing in staging and for published entries.
-    if used + bytes * 2 > settings.cache_bytes
-        || entries + i64::from(files) * 2 > i64::from(settings.cache_files)
+    if exceeds(used.saturating_add(bytes), settings.cache_bytes)
+        || exceeds(
+            entries.saturating_add(i64::from(files)),
+            settings.cache_files,
+        )
+        || !storage_available(
+            settings,
+            usage.staged_bytes.saturating_add(bytes),
+            usage.staged_files.saturating_add(i64::from(files)),
+        )
+        .await?
     {
         retire(&mut tx, settings.retention, true).await?;
         tx.commit().await?;
@@ -130,14 +196,24 @@ fn storage_error(error: io::Error) -> Error {
 
 pub(super) async fn confirm_publication(
     conn: &mut PgConnection,
-    settings: &Settings,
+    job: Execution,
     sizes: &[i64],
 ) -> Result<(), Error> {
-    let (bytes, entries) = usage(conn).await?;
-    if bytes + sizes.iter().sum::<i64>() > settings.cache_bytes
-        || entries + sizes.len() as i64 > i64::from(settings.cache_files)
-    {
-        return Err(Error::Scan("DERIVED_SPACE"));
+    // A rolling HLS window may have published earlier segments. Enforce
+    // the total reservation across every publication of this generation.
+    let (bytes, files): (i64, i64) = sqlx::query_as(
+        "SELECT s.reserved_bytes - coalesce(sum(f.size_bytes),0)::bigint,
+                s.reserved_files - count(f.file_id)
+         FROM derived_staging s LEFT JOIN derived_files f USING(job_id,generation)
+         WHERE s.job_id=$1 AND s.generation=$2
+         GROUP BY s.reserved_bytes,s.reserved_files",
+    )
+    .bind(job.job_id)
+    .bind(job.generation)
+    .fetch_one(conn)
+    .await?;
+    if sizes.iter().copied().fold(0i64, i64::saturating_add) > bytes || sizes.len() as i64 > files {
+        return Err(Error::Scan("DERIVED_LIMIT"));
     }
     Ok(())
 }
@@ -266,7 +342,7 @@ pub(super) async fn maintain(pg: &Pg, settings: &Settings, evict: bool) -> Resul
             .execute(&mut *tx)
             .await?;
     }
-    let (bytes, entries) = usage(&mut tx).await?;
+    let Usage { bytes, entries, .. } = usage(&mut tx).await?;
     tx.commit().await?;
     if reclaimed > 0 || !old.is_empty() {
         tracing::info!(
@@ -340,5 +416,21 @@ async fn remove(path: &std::path::Path) -> Result<(), Error> {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(_) => Err(Error::MediaStore),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quotas_are_optional_but_volume_headroom_is_real() {
+        assert!(!exceeds(100 * 1024 * 1024 * 1024, 0));
+        assert!(!exceeds(512, 512));
+        assert!(exceeds(513, 512));
+        assert!(fits(100_000, 20_000, 19_000));
+        assert!(!fits(100_000, 20_000, 19_001));
+        assert!(!fits(100_000, 900, 1));
+        assert!(!fits(100_000, 0, u64::MAX));
     }
 }

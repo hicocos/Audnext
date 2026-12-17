@@ -26,11 +26,13 @@ use crate::pg::{
 
 mod audit;
 mod avatar;
+pub(super) use avatar::jpeg_response;
 mod directories;
 mod email;
+mod entity_avatars;
 mod feedback;
 mod groups;
-mod invites;
+pub(super) mod invites;
 mod mail_templates;
 mod membership;
 mod operations;
@@ -45,6 +47,7 @@ pub(super) fn routes() -> Router<Api> {
         .route("/api/v1/site", get(site))
         .merge(invites::routes())
         .merge(avatar::routes())
+        .merge(entity_avatars::routes())
         .route("/api/v1/auth/recover", post(recover))
         .route("/api/v1/me", get(me))
         .route("/api/v1/me/password", post(password))
@@ -121,7 +124,7 @@ fn id(path: Result<Path<String>, PathRejection>) -> Result<Uuid, Problem> {
     uuid(&path.map_err(|_| Problem::Invalid)?.0)
 }
 
-fn reject_han(value: &str) -> Result<(), Problem> {
+pub(super) fn reject_han(value: &str) -> Result<(), Problem> {
     use icu_properties::{CodePointMapData, props::Script};
     let scripts = CodePointMapData::<Script>::new();
     if value.chars().any(|c| scripts.get(c) == Script::Han) {
@@ -148,22 +151,35 @@ async fn site(State(api): State<Api>) -> Result<Json<Value>, Problem> {
         #[sqlx(flatten)]
         rules: store::Rules,
         registration_email_required: bool,
+        telegram_bot: Option<String>,
+        telegram_registration: bool,
         #[sqlx(flatten)]
         geetest: super::geetest::Settings,
     }
 
     // One snapshot for the public registration and challenge policy.
     // Avoid loading even the sealed profiles when the provider is disabled.
+    let mut conn = api.runtime.pg().acquire().await?;
     let settings: Site = sqlx::query_as(
         "SELECT r.version,r.name,r.announcement,r.help,r.contact,r.registration,r.maintenance,
                 r.scanner_parse_subtitle,r.default_group_id,s.registration_email_required,
+                CASE WHEN t.enabled THEN t.username END AS telegram_bot,
+                r.registration<>'closed' AND NOT r.maintenance AND NOT EXISTS (
+                    SELECT FROM jsonb_array_elements(t.menu->'buttons') b
+                    WHERE b->>'id'='register' AND b->>'enabled'='false'
+                ) AS telegram_registration,
                 g.revision,g.enabled,g.policy,CASE WHEN g.enabled THEN g.profiles ELSE '{}'::jsonb END AS profiles
-         FROM site_rules r JOIN smtp_settings s USING(singleton) JOIN geetest_settings g USING(singleton)",
+         FROM site_rules r JOIN smtp_settings s USING(singleton) JOIN geetest_settings g USING(singleton) JOIN telegram_settings t USING(singleton)",
     )
-    .fetch_one(&mut *api.runtime.pg().acquire().await?)
+    .fetch_one(&mut *conn)
     .await
     .map_err(pg::Error::from)?;
     let mut site = settings.rules.public();
+    if let Some(bot) = settings.telegram_bot {
+        site["telegram_bot"] = json!(bot);
+        site["telegram_registration"] = json!(settings.telegram_registration);
+    }
+    super::media_access::site(&mut conn, &mut site).await?;
     site["registration_email_required"] = json!(settings.registration_email_required);
     if let Some(policy) = settings.geetest.public()? {
         site["geetest"] = policy;
@@ -271,22 +287,41 @@ struct Password {
 async fn password(State(api): State<Api>, request: Request) -> Result<StatusCode, Problem> {
     let headers = request.headers().clone();
     let input = typed_input::<Password>(request).await?;
-    let (mut conn, principal, _) = api.authenticate(&headers, true, false).await?;
+    change_password(
+        &api,
+        &headers,
+        input.current_password,
+        input.new_password,
+        None,
+    )
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub(super) async fn change_password(
+    api: &Api,
+    headers: &HeaderMap,
+    current_password: String,
+    new_password: String,
+    abs_refresh: Option<&pg::identity::Credential>,
+) -> Result<Option<pg::identity::Issued>, Problem> {
+    use pg::identity::{self, SignIn, SignInChannel};
+    let (mut conn, principal, _) = api.authenticate(headers, true, false).await?;
     let username: String = sqlx::query_scalar("SELECT username FROM users WHERE user_id=$1")
         .bind(principal.user_id)
         .fetch_one(&mut *conn)
         .await
         .map_err(pg::Error::from)?;
-    reject_han(&input.new_password)?;
-    if !length(&input.current_password, 1024)
-        || !password_fields(&username, &input.new_password, MIN_NEW_PASSWORD_CHARS)
+    reject_han(&new_password)?;
+    if !length(&current_password, 1024)
+        || !password_fields(&username, &new_password, MIN_NEW_PASSWORD_CHARS)
     {
         return Err(Problem::InvalidFields);
     }
     store::auth_budget(&mut conn, "recover", &username).await?;
     drop(conn);
-    let verified = match api.verify(&username, input.current_password).await {
-        Ok(account) => Ok((account, api.hash(input.new_password).await?)),
+    let verified = match api.verify(&username, current_password).await {
+        Ok(account) => Ok((account, api.hash(new_password).await?)),
         Err(Problem::Unauthorized) => Err(Problem::Domain(
             StatusCode::UNPROCESSABLE_ENTITY,
             "CURRENT_PASSWORD_INCORRECT",
@@ -296,8 +331,14 @@ async fn password(State(api): State<Api>, request: Request) -> Result<StatusCode
     };
     let mut conn = api.runtime.pg().acquire().await?;
     let mut tx = conn.begin().await.map_err(pg::Error::from)?;
-    api.lock_write(&mut tx, &headers, &principal).await?;
+    api.lock_write(&mut tx, headers, &principal).await?;
     let (account, hash) = verified?;
+    if let Some(credential) = abs_refresh
+        && identity::abs_refresh_device(&mut tx, credential).await?
+            != (principal.user_id, principal.device_id)
+    {
+        return Err(Problem::Unauthorized);
+    }
     store::change_password(
         &mut tx,
         principal.user_id,
@@ -306,8 +347,47 @@ async fn password(State(api): State<Api>, request: Request) -> Result<StatusCode
         &hash,
     )
     .await?;
+    if api.is_audiobookshelf() {
+        // ABS has no native device-id login. Invalidated ABS devices cannot
+        // sign back in, and must not consume the remaining device slots.
+        let keep = abs_refresh.map(|_| principal.device_id);
+        sqlx::query(
+            "UPDATE devices SET revoked_at=clock_timestamp()
+                    WHERE user_id=$1 AND plugin_id='audiobookshelf' AND revoked_at IS NULL
+                      AND device_id IS DISTINCT FROM $2",
+        )
+        .bind(principal.user_id)
+        .bind(keep)
+        .execute(&mut *tx)
+        .await
+        .map_err(pg::Error::from)?;
+    }
+    let issued = if abs_refresh.is_some() {
+        let account = identity::Account {
+            password_hash: hash,
+            ..account
+        };
+        let config = api.runtime.config();
+        Some(
+            identity::login(
+                &mut tx,
+                SignIn {
+                    account: &account,
+                    device_id: Some(principal.device_id),
+                    device_name: "Audiobookshelf",
+                    channel: SignInChannel::Audiobookshelf,
+                    telegram: None,
+                    access_ttl: config.access_ttl,
+                    family_ttl: config.refresh_ttl,
+                },
+            )
+            .await?,
+        )
+    } else {
+        None
+    };
     tx.commit().await.map_err(pg::Error::from)?;
-    Ok(StatusCode::NO_CONTENT)
+    Ok(issued)
 }
 
 async fn logout_others(State(api): State<Api>, headers: HeaderMap) -> Result<StatusCode, Problem> {
@@ -476,7 +556,16 @@ async fn users(
     if search.is_some_and(|q| !length(q, 128))
         || !matches!(
             page.status.as_deref(),
-            None | Some("disabled" | "closure" | "limited" | "admin" | "operator" | "noRead")
+            None | Some(
+                "disabled"
+                    | "closure"
+                    | "limited"
+                    | "admin"
+                    | "operator"
+                    | "noRead"
+                    | "telegramBlocked"
+                    | "telegramCommunity"
+            )
         )
     {
         return Err(Problem::Invalid);
@@ -493,6 +582,18 @@ async fn users(
               'can_download',g.can_read AND d.user_id IS NOT NULL AND u.disabled_at IS NULL
           ) ORDER BY g.library_id),'[]') FROM library_grants g LEFT JOIN library_downloaders d USING(user_id,library_id)
           WHERE g.user_id=u.user_id)) ||
+         CASE WHEN NOT u.is_operator AND EXISTS (SELECT FROM telegram_settings WHERE bot_id IS NOT NULL)
+         THEN jsonb_build_object(
+            'telegram_binding',(SELECT b.flow_id FROM telegram_registrations b WHERE b.user_id=u.user_id),
+            'telegram_frozen',NOT telegram_access_allowed(u.user_id)
+         ) || COALESCE((SELECT jsonb_build_object(
+              'telegram_missing',b.community_missing,
+              'telegram_frozen_at',b.community_frozen_at,
+              'telegram_delete_at',b.community_delete_at,
+              'telegram_check_failed',b.community_failed_at IS NOT NULL)
+            FROM telegram_registrations b WHERE b.user_id=u.user_id AND b.community_frozen_at IS NOT NULL),
+            '{}'::jsonb)
+         ELSE '{}'::jsonb END ||
          CASE WHEN $4 THEN jsonb_build_object(
             'groups',(SELECT COALESCE(jsonb_agg(jsonb_build_object('group_id',a.group_id,'name',a.name)
                 ORDER BY a.name,a.group_id),'[]') FROM access_groups a JOIN access_group_members m USING(group_id)
@@ -524,6 +625,10 @@ async fn users(
              WHEN 'admin' THEN u.is_operator
              WHEN 'operator' THEN NOT u.is_operator AND EXISTS (
                SELECT FROM library_grants g WHERE g.user_id=u.user_id AND (g.can_manage OR g.can_edit OR g.can_publish))
+             WHEN 'telegramBlocked' THEN NOT u.is_operator AND u.disabled_at IS NULL AND NOT telegram_access_allowed(u.user_id)
+               AND NOT EXISTS (SELECT FROM telegram_registrations b WHERE b.user_id=u.user_id)
+             WHEN 'telegramCommunity' THEN NOT u.is_operator AND u.disabled_at IS NULL
+               AND EXISTS (SELECT FROM telegram_registrations b WHERE b.user_id=u.user_id AND b.community_frozen_at IS NOT NULL)
              WHEN 'noRead' THEN NOT EXISTS (SELECT FROM library_grants g WHERE g.user_id=u.user_id AND g.can_read)
              ELSE true END
          ORDER BY user_id LIMIT 50",
@@ -557,6 +662,17 @@ async fn user_state(
         sqlx::query(
             "UPDATE users SET disabled_at=CASE WHEN $2 THEN clock_timestamp() ELSE NULL END WHERE user_id=$1",
         ).bind(user).bind(input.disabled).execute(&mut *tx).await.map_err(pg::Error::from)?;
+        // Manual suspension cancels an automatic erasure. On restoration
+        // check again before making this binding eligible for a new timer.
+        sqlx::query(
+            "UPDATE telegram_registrations SET community_next_at=clock_timestamp(),
+             community_verified_at=NULL,community_delete_at=NULL,community_failed_at=NULL
+             WHERE user_id=$1 AND community_next_at IS NOT NULL",
+        )
+        .bind(user)
+        .execute(&mut *tx)
+        .await
+        .map_err(pg::Error::from)?;
         if input.disabled {
             store::invalidate(&mut tx, user, None).await?;
             sqlx::query("DELETE FROM account_tokens WHERE user_id=$1")

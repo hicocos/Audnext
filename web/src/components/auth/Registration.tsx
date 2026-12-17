@@ -1,3 +1,5 @@
+import { TelegramCode, TelegramRecheck } from "./TelegramCode";
+import { bindingCode, botLink, type TelegramDraft, type TelegramTicket } from "@/lib/telegram";
 import { CaptchaError, guardedRequest, prepareRegistration } from "@/lib/geetest";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Check, Ticket } from "lucide-react";
@@ -10,12 +12,86 @@ import { credentialsError } from "@/lib/registration";
 
 interface Props {
   link?: string;
+  ticket?: TelegramTicket;
   busy: boolean;
   setBusy: (busy: boolean) => void;
   onLoginNeeded: (name: string) => void;
 }
 
-export function Registration({ link, busy, setBusy, onLoginNeeded }: Props) {
+export function Registration(props: Props) {
+  const { site } = useApp();
+  const ticket = props.ticket;
+  const [attempt, retry] = useState(0);
+  const [checked, setChecked] = useState<{
+    ticket: TelegramTicket;
+    draft?: TelegramDraft;
+    error?: string;
+    community?: boolean;
+  }>();
+  useEffect(() => {
+    if (!ticket) return;
+    const controller = new AbortController();
+    request<TelegramDraft>("/auth/telegram", "POST", ticket, undefined, controller.signal)
+      .then((draft) => {
+        if (!controller.signal.aborted) setChecked({ ticket, draft });
+      })
+      .catch((error) => {
+        if (!controller.signal.aborted)
+          setChecked({
+            ticket,
+            error: describeError(error),
+            community: error instanceof ApiError && error.code.startsWith("TELEGRAM_COMMUNITY_"),
+          });
+      });
+    return () => controller.abort();
+  }, [ticket, attempt]);
+  if (!ticket) return <Form {...props} />;
+  if (checked?.ticket !== ticket) return <p role="status">正在读取 Telegram 注册信息…</p>;
+  if (!checked.draft || !site?.telegram_bot)
+    return (
+      <>
+        <h1>无法继续注册</h1>
+        <p className="auth-subtitle" role="alert">
+          {checked.error ?? "Telegram 绑定已关闭，请返回登录页。"}
+        </p>
+        {checked.community && site?.telegram_bot ? (
+          <>
+            <TelegramRecheck bot={site.telegram_bot} />
+            <GlassButton
+              onClick={() => {
+                setChecked(undefined);
+                retry((n) => n + 1);
+              }}
+            >
+              重新检查并继续
+            </GlassButton>
+          </>
+        ) : (
+          site?.telegram_bot &&
+          site.telegram_registration !== false && (
+            <a
+              className="auth-link"
+              href={botLink(site.telegram_bot, "register")}
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              重新获取注册链接
+            </a>
+          )
+        )}
+      </>
+    );
+  return <Form {...props} registration={checked.draft} />;
+}
+
+function Form({
+  link,
+  ticket,
+  registration,
+  busy,
+  setBusy,
+  onLoginNeeded,
+}: Props & { registration?: TelegramDraft }) {
   const { site, registrationMode, refreshSite, register } = useApp();
   const required = registrationMode === "invite";
   const verifyEmail = Boolean(site?.registration_email_required);
@@ -28,7 +104,18 @@ export function Registration({ link, busy, setBusy, onLoginNeeded }: Props) {
   const [inviteError, setInviteError] = useState(
     link !== undefined && !draft ? "邀请链接有误，请重新输入邀请码" : "",
   );
-  const [username, setUsername] = useState("");
+  const [username, setUsername] = useState(registration?.username ?? "");
+  const [communityError, setCommunityError] = useState("");
+  const [binding, setBinding] = useState("");
+  const code = bindingCode(binding);
+  const needsCode = !!site?.telegram_bot && !ticket;
+  const telegram = ticket ?? (needsCode ? { code } : undefined);
+  function checkBinding() {
+    if (!needsCode || code) return true;
+    setError("请填写机器人提供的 12 位绑定码。");
+    document.getElementById("auth-telegram")?.focus();
+    return false;
+  }
   const [password, setPassword] = useState("");
   const [email, setEmail] = useState("");
   const [emailCode, setEmailCode] = useState("");
@@ -39,7 +126,7 @@ export function Registration({ link, busy, setBusy, onLoginNeeded }: Props) {
   const emailField = useRef<HTMLInputElement>(null);
   const codeField = useRef<HTMLInputElement>(null);
   const nameField = useRef<HTMLInputElement>(null);
-  const showInvite = required || useInvite;
+  const showInvite = !registration?.invited && (required || useInvite);
   const invitation = showInvite ? normalizeInvite(draft, window.location.origin) : "";
   const inviteField = useRef<HTMLInputElement>(null);
   const waiting = resend?.address === email.trim().toLowerCase() ? seconds : 0;
@@ -56,7 +143,8 @@ export function Registration({ link, busy, setBusy, onLoginNeeded }: Props) {
   // The check is advisory only. Sending mail and joining each validate the
   // credential again, and the public endpoint never returns account rights.
   useEffect(() => {
-    if (protectedInvite || !INVITE_CODE_RE.test(invitation)) return;
+    // A late probe could report "used" after our own join just redeemed it.
+    if (busy || protectedInvite || valid === invitation || !INVITE_CODE_RE.test(invitation)) return;
     const controller = new AbortController();
     const timer = window.setTimeout(() => {
       request<void>("/auth/invite", "POST", { invite: invitation }, undefined, controller.signal)
@@ -73,7 +161,7 @@ export function Registration({ link, busy, setBusy, onLoginNeeded }: Props) {
       window.clearTimeout(timer);
       controller.abort();
     };
-  }, [invitation, refreshSite, protectedInvite]);
+  }, [busy, invitation, refreshSite, protectedInvite, valid]);
 
   async function checkProtectedInvite() {
     if (locked || !checkInvite()) return;
@@ -118,7 +206,19 @@ export function Registration({ link, busy, setBusy, onLoginNeeded }: Props) {
 
   function handleError(reason: unknown, joining = false) {
     if (reason instanceof ApiError) {
-      if (reason.code.startsWith("GEETEST_")) void refreshSite();
+      if (reason.code.startsWith("GEETEST_") || reason.code.startsWith("TELEGRAM_")) void refreshSite();
+      if (reason.code.startsWith("TELEGRAM_COMMUNITY_")) setCommunityError(describeError(reason));
+      if (reason.code === "TELEGRAM_PROOF_INVALID" && !ticket) {
+        setBinding("");
+        document.getElementById("auth-telegram")?.focus();
+      }
+      if (
+        registration &&
+        (reason.code === "USERNAME_TAKEN" || (registration.invited && reason.code.startsWith("INVITE_")))
+      ) {
+        setError(describeError(reason) + "，请回到机器人重新注册。");
+        return;
+      }
       if (reason.code.startsWith("INVITE_")) {
         setValid("");
         setInviteError(describeError(reason));
@@ -161,7 +261,8 @@ export function Registration({ link, busy, setBusy, onLoginNeeded }: Props) {
   }
 
   async function sendCode() {
-    if (locked || waiting || !checkInvite() || !emailField.current?.reportValidity()) return;
+    if (locked || waiting || !checkInvite() || !checkBinding() || !emailField.current?.reportValidity())
+      return;
     const address = email.trim();
     setError("");
     setSending(true);
@@ -169,6 +270,7 @@ export function Registration({ link, busy, setBusy, onLoginNeeded }: Props) {
       await guardedRequest(site, "registration_code", "/auth/registration-code", {
         email: address,
         invite: invitation || undefined,
+        telegram,
       });
       setResend({ address: address.toLowerCase(), sent: true, at: Date.now() + 60_000 });
       setEmailCode("");
@@ -187,7 +289,7 @@ export function Registration({ link, busy, setBusy, onLoginNeeded }: Props) {
     const name = username.trim();
     const problem = credentialsError(name, password);
     if (problem) return setError(problem);
-    if (!checkInvite()) return;
+    if (!checkInvite() || !checkBinding()) return;
     if (verifyEmail && (!email.trim() || !/^\d{6}$/.test(emailCode)))
       return setError("请输入邮箱和 6 位邮箱验证码");
     if (!["invite", "open"].includes(registrationMode)) return setError("暂时无法注册，请刷新后重试");
@@ -197,6 +299,7 @@ export function Registration({ link, busy, setBusy, onLoginNeeded }: Props) {
         username: name,
         password,
         invite: invitation || undefined,
+        telegram,
         ...(verifyEmail ? { email: email.trim(), email_code: emailCode } : {}),
       });
       setPassword("");
@@ -216,8 +319,14 @@ export function Registration({ link, busy, setBusy, onLoginNeeded }: Props) {
   );
   return (
     <>
-      <h1>{required ? "邀请注册" : "创建账号"}</h1>
-      <p className="auth-subtitle">用户名和密码至少 6 个字符，不能包含中文</p>
+      <h1>{registration ? "完成注册" : required ? "邀请注册" : "创建账号"}</h1>
+      <p className="auth-subtitle">
+        {registration
+          ? registration.invited
+            ? "邀请码已验证，注册后自动绑定 Telegram。"
+            : "注册后自动绑定当前 Telegram 账号。"
+          : "用户名和密码至少 6 个字符，不能包含中文"}
+      </p>
       <form className="auth-form" onSubmit={submit}>
         <div className="auth-field">
           <label htmlFor="auth-name">用户名</label>
@@ -236,7 +345,7 @@ export function Registration({ link, busy, setBusy, onLoginNeeded }: Props) {
             maxLength={256}
             placeholder="不区分大小写"
             value={username}
-            readOnly={busy}
+            readOnly={busy || !!registration}
             onChange={(event) => {
               setUsername(event.target.value);
               setError("");
@@ -252,7 +361,7 @@ export function Registration({ link, busy, setBusy, onLoginNeeded }: Props) {
           autoComplete="new-password"
           minLength={6}
           maxLength={2048}
-          placeholder="至少 6 个字符"
+          placeholder={registration ? "至少 6 个字符，不能含中文" : "至少 6 个字符"}
           readOnly={busy}
           value={password}
           onChange={(event) => {
@@ -260,7 +369,7 @@ export function Registration({ link, busy, setBusy, onLoginNeeded }: Props) {
             setError("");
           }}
         />
-        {showInvite ? (
+        {registration?.invited ? null : showInvite ? (
           <div className="auth-field">
             <div className="flex items-center justify-between gap-2">
               <label htmlFor="signup-invite">邀请码</label>
@@ -341,6 +450,17 @@ export function Registration({ link, busy, setBusy, onLoginNeeded }: Props) {
             我有邀请码
           </button>
         )}
+        {needsCode && site?.telegram_bot && (
+          <TelegramCode
+            bot={site.telegram_bot}
+            value={binding}
+            disabled={locked}
+            onChange={(value) => {
+              setBinding(value);
+              setError("");
+            }}
+          />
+        )}
         {verifyEmail && (
           <>
             <div className="auth-field">
@@ -400,6 +520,23 @@ export function Registration({ link, busy, setBusy, onLoginNeeded }: Props) {
           </>
         )}
         {alert}
+        {error && error === communityError && site?.telegram_bot ? (
+          <TelegramRecheck bot={site.telegram_bot} />
+        ) : (
+          error &&
+          registration &&
+          site?.telegram_bot &&
+          site.telegram_registration !== false && (
+            <a
+              className="auth-link"
+              target="_blank"
+              rel="noopener noreferrer"
+              href={botLink(site.telegram_bot, "register")}
+            >
+              返回 Telegram 重新注册
+            </a>
+          )
+        )}
         <GlassButton
           className="auth-submit"
           type="submit"
@@ -409,7 +546,7 @@ export function Registration({ link, busy, setBusy, onLoginNeeded }: Props) {
           loading={busy}
           pendingLabel="正在创建"
         >
-          注册并登录
+          {site?.telegram_bot ? "注册并绑定" : "注册并登录"}
         </GlassButton>
       </form>
     </>

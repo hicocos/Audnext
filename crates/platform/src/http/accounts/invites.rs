@@ -106,7 +106,7 @@ impl From<JoinError> for Problem {
     }
 }
 
-fn digest(raw: &str) -> Result<[u8; 32], JoinError> {
+pub(in crate::http) fn digest(raw: &str) -> Result<[u8; 32], JoinError> {
     let code = raw.trim();
     if code.len() == 43 {
         credential_digest(code).map_err(|_| JoinError::Invalid)
@@ -141,6 +141,7 @@ async fn validate(State(api): State<Api>, request: Request) -> Result<StatusCode
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SendCode {
+    telegram: Option<crate::http::telegram::Proof>,
     geetest: Option<crate::http::geetest::Proof>,
     email: String,
     invite: Option<String>,
@@ -158,14 +159,16 @@ async fn send_code(State(api): State<Api>, request: Request) -> Result<StatusCod
         input.geetest,
     )
     .await?;
+    let proof = crate::http::telegram::verify(&api.runtime, input.telegram).await?;
     let mut conn = api.runtime.pg().acquire().await?;
-    let (id, mail) = store::verification::prepare(
-        &mut conn,
-        &address,
-        invite.as_ref().map(|d| d.as_slice()),
-        &api.invite_key,
-    )
-    .await?;
+    let draft = pg::telegram::registration(&mut conn, proof, None, false).await?;
+    let invite = invite.as_ref().map(|d| d.as_slice());
+    let invite = match &draft {
+        Some(row) => row.invitation(invite)?,
+        None => invite,
+    };
+    let (id, mail) =
+        store::verification::prepare(&mut conn, &address, invite, &api.invite_key).await?;
     drop(conn);
     if crate::smtp::send(&api.runtime, &address, mail, id, None)
         .await
@@ -185,6 +188,7 @@ async fn send_code(State(api): State<Api>, request: Request) -> Result<StatusCod
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Join {
+    telegram: Option<crate::http::telegram::Proof>,
     geetest: Option<crate::http::geetest::Proof>,
     web_device_name: Option<String>,
     username: String,
@@ -227,6 +231,12 @@ async fn join(State(api): State<Api>, request: Request) -> Result<Response, Prob
             input.geetest,
         )
         .await?;
+    let proof = crate::http::telegram::verify(&api.runtime, input.telegram).await?;
+    // Do not spend a password-hashing slot on missing/expired Telegram proof.
+    {
+        let mut conn = api.runtime.pg().acquire().await?;
+        pg::telegram::registration(&mut conn, proof, Some(&input.username), false).await?;
+    }
     let hash = api.hash(input.password).await?;
     let mut conn = api.runtime.pg().acquire().await?;
     let user = store::join(
@@ -239,6 +249,7 @@ async fn join(State(api): State<Api>, request: Request) -> Result<Response, Prob
             code: input.email_code.as_deref(),
             key: &api.invite_key,
         },
+        proof,
     )
     .await?;
     drop(conn);
@@ -253,7 +264,7 @@ async fn join(State(api): State<Api>, request: Request) -> Result<Response, Prob
             active: true,
             is_operator: false,
         };
-        match issue_session(&api, &account, None, &name, identity::Transport::Web).await {
+        match issue_session(&api, &account, None, &name, identity::Transport::Web, None).await {
             Ok(response) => return Ok((StatusCode::CREATED, response).into_response()),
             // The account and invitation have already committed. Never report
             // a failed registration or ask the caller to repeat the write.
@@ -298,14 +309,17 @@ async fn list(
              FROM invite_batches b JOIN totals t USING(batch_id)
              LEFT JOIN access_groups g USING(group_id) LEFT JOIN libraries l USING(library_id)
              WHERE ($3::text IS NULL OR strpos(lower(concat_ws(' ',b.note,g.name,l.name)),lower($3))>0)
+         ), matched AS (
+             SELECT * FROM batches b
+             WHERE CASE $2::text WHEN 'active' THEN b.active>0 WHEN 'used' THEN b.used>0
+                   WHEN 'revoked' THEN b.revoked>0 WHEN 'pending' THEN b.pending ELSE true END
          ), filtered AS (
-             SELECT b.* FROM batches b LEFT JOIN invite_batches prev ON prev.batch_id=$1
+             SELECT b.* FROM matched b LEFT JOIN invite_batches prev ON prev.batch_id=$1
              WHERE ($1::uuid IS NULL OR b.created_at<prev.created_at OR
                     (b.created_at=prev.created_at AND b.batch_id>$1))
-               AND CASE $2::text WHEN 'active' THEN b.active>0 WHEN 'used' THEN b.used>0
-                   WHEN 'revoked' THEN b.revoked>0 WHEN 'pending' THEN b.pending ELSE true END
              ORDER BY b.created_at DESC,b.batch_id LIMIT 31
          ) SELECT jsonb_build_object(
+           'total_pages',(SELECT (count(*)+29)/30 FROM matched),
            'items',(SELECT COALESCE(jsonb_agg(to_jsonb(f) ORDER BY created_at DESC,batch_id),'[]') FROM filtered f),
            'statistics',jsonb_build_object('active',COALESCE(sum(active),0),'joined',COALESCE(sum(joined),0),
                'revoked',COALESCE(sum(revoked),0),'pending',count(*) FILTER (WHERE pending))) FROM batches"
@@ -383,6 +397,8 @@ async fn generate(
 struct CodeQuery {
     after: Option<i64>,
     status: Option<String>,
+    #[serde(default)]
+    include_total: bool,
 }
 
 #[derive(sqlx::FromRow, serde::Serialize)]
@@ -417,6 +433,7 @@ async fn codes(
     }
     // Require an explicit, same-origin admin action before revealing credentials.
     let (mut conn, _) = admin(&api, &headers, true).await?;
+    let mut tx = pg::catalog::read_snapshot(&mut conn).await?;
     let mut entries:Vec<Entry> = sqlx::query_as(
         "SELECT i.invite_id,i.position,i.status,i.token_hash,i.uses,i.max_uses,r.username,r.redeemed_at
          FROM invite_state i LEFT JOIN LATERAL (
@@ -427,14 +444,14 @@ async fn codes(
            ORDER BY e.event_id DESC LIMIT 1
          ) r ON true WHERE i.batch_id=$1 AND i.position>$2 AND ($3::text IS NULL OR i.status=$3)
          ORDER BY i.position LIMIT $4"
-    ).bind(batch).bind(page.after.unwrap_or_default()).bind(page.status).bind(store::PAGE+1)
-        .fetch_all(&mut *conn).await.map_err(pg::Error::from)?;
+    ).bind(batch).bind(page.after.unwrap_or_default()).bind(&page.status).bind(store::PAGE+1)
+        .fetch_all(&mut *tx).await.map_err(pg::Error::from)?;
     if entries.is_empty()
         && !sqlx::query_scalar::<_, bool>(
             "SELECT EXISTS(SELECT FROM invitations WHERE batch_id=$1)",
         )
         .bind(batch)
-        .fetch_one(&mut *conn)
+        .fetch_one(&mut *tx)
         .await
         .map_err(pg::Error::from)?
     {
@@ -446,6 +463,20 @@ async fn codes(
     } else {
         None
     };
+    // A bulk copy can traverse many pages. Only the interactive picker needs a count.
+    let total = if page.include_total && (page.after.is_some() || next_after.is_some()) {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM invite_state WHERE batch_id=$1 AND ($2::text IS NULL OR status=$2)",
+        )
+        .bind(batch)
+        .bind(&page.status)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(pg::Error::from)? as u64
+    } else {
+        entries.len() as u64
+    };
+    tx.commit().await.map_err(pg::Error::from)?;
     for entry in &mut entries {
         if entry.status == "active" {
             let code = identity::invitation_code(&api.invite_key, entry.invite_id);
@@ -454,7 +485,11 @@ async fn codes(
             }
         }
     }
-    Ok(Json(json!({"items":entries,"next_after":next_after})))
+    let mut result = json!({"items":entries,"next_after":next_after});
+    if page.include_total {
+        result["total_pages"] = json!(total.div_ceil(store::PAGE as u64));
+    }
+    Ok(Json(result))
 }
 
 async fn revoke(
@@ -575,6 +610,7 @@ struct InviteRedemption {
 struct InviteRedemptions {
     items: Vec<InviteRedemption>,
     next_after: Option<String>,
+    total_pages: i64,
 }
 
 async fn invite_redemptions(
@@ -591,15 +627,17 @@ async fn invite_redemptions(
     }
     // The audit action/event_id index supports descending pagination. The time bound
     // also applies when the worker has yet to delete events beyond the retention period.
-    let sqlx::types::Json(mut items): sqlx::types::Json<Vec<InviteRedemption>> = sqlx::query_scalar(
-        "SELECT (SELECT COALESCE(jsonb_agg(to_jsonb(p) ORDER BY p.event_id DESC),'[]') FROM (
+    let (total_pages, sqlx::types::Json(mut items)): (i64, sqlx::types::Json<Vec<InviteRedemption>>) = sqlx::query_as(
+        "WITH visible AS NOT MATERIALIZED (
            SELECT e.event_id,u.user_id,CASE WHEN u.erased_at IS NULL THEN u.username END AS username,
                   e.occurred_at AS redeemed_at
            FROM account_events e JOIN users u ON u.user_id=e.subject
            WHERE e.action='account_joined' AND e.details->>'invite_id'=$1::uuid::text
              AND e.occurred_at>=statement_timestamp()-interval '180 days'
-             AND ($2::bigint IS NULL OR e.event_id<$2)
-           ORDER BY e.event_id DESC LIMIT 51
+         ) SELECT (SELECT (count(*)+49)/50 FROM visible),
+           (SELECT COALESCE(jsonb_agg(to_jsonb(p) ORDER BY p.event_id DESC),'[]') FROM (
+           SELECT * FROM visible WHERE $2::bigint IS NULL OR event_id<$2
+           ORDER BY event_id DESC LIMIT 51
          ) p) FROM invitations i WHERE i.invite_id=$1",
     )
     .bind(invite)
@@ -614,7 +652,11 @@ async fn invite_redemptions(
     } else {
         None
     };
-    Ok(Json(InviteRedemptions { items, next_after }))
+    Ok(Json(InviteRedemptions {
+        items,
+        next_after,
+        total_pages,
+    }))
 }
 
 // Existing DELETE clients may only remove history. Revoking a live credential

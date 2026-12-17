@@ -4,13 +4,14 @@ import copy
 import json
 import os
 from pathlib import Path
+import runpy
 import secrets
 import subprocess
 import tempfile
 import time
 import uuid
 
-from backend_support import BIN, FFMPEG, FFPROBE, cluster, process, run, wait_for
+from backend_support import BIN, FFMPEG, FFPROBE, REPO, cluster, process, run, wait_for
 
 
 def ident():
@@ -58,7 +59,22 @@ def fixture(work, env, sql):
     return bundle, mapping
 
 
+def export_pages():
+    paged = runpy.run_path(str(REPO / "deploy/ops/abs-export.py"))["paged"]
+    def get(route):
+        page = int(route.split("page=")[1])
+        return dict(total=12003, results=[dict(id=i) for i in range(page*100, min(12003, page*100+100))])
+    assert [row["id"] for row in paged(get, "/books", "results")] == list(range(12003))
+    for rows in ([], [{"id": "repeated"}]):
+        try:
+            list(paged(lambda _: dict(total=2, results=rows), "/books", "results"))
+        except ValueError:
+            continue
+        raise AssertionError("accepted an incomplete or duplicated page")
+
+
 def check(work, env, sql):
+    export_pages()
     bundle, mapping = fixture(work, env, sql)
     user = bundle["users"][0]
     other = dict(user, id=ident(), mediaProgress=[], listeningSessions=[])
@@ -69,7 +85,7 @@ def check(work, env, sql):
     os.mkfifo(fifo)
     with large.open("wb") as file:
         file.truncate(64 * 1024 * 1024 + 1)
-    for bad, reason in ((fifo, "must be a regular file"), (large, "exceeds 64 MiB limit")):
+    for bad, reason in ((fifo, "must be a regular file"), (large, "invalid import JSON")):
         output = work / "invalid.json"
         result = subprocess.run([api, "abs-import", "preview", bad, bindings, output],
                                 env=env, text=True, capture_output=True, timeout=3)
@@ -100,6 +116,19 @@ def check(work, env, sql):
         return batch, [r for r in events if r.get("event") in ("abs_import_batch", "abs_import_object")]
 
     plan, items = preview()
+    # Large regular files remain digest-bound, and a second preview must
+    # never clobber a previous approval. Generate padding without a large object.
+    with large.open("wb") as output:
+        output.write(data.read_bytes())
+        for _ in range(65):
+            output.write(b" " * 1024**2)
+    large_plan = work / "large-plan.json"
+    run(api, "abs-import", "preview", large, bindings, large_plan, env=env, timeout=40)
+    previous = large_plan.read_bytes()
+    assert json.loads(previous)["items"] == items
+    result = subprocess.run([api, "abs-import", "preview", data, bindings, large_plan], env=env, capture_output=True)
+    assert result.returncode != 0 and large_plan.read_bytes() == previous
+    assert not list(work.glob(".abs-plan-*.tmp"))
     for book, offset in zip(items, (501, 124)):
         assert book["outcome"] == "added", book
         rows = book["listening"]
@@ -213,9 +242,21 @@ def check(work, env, sql):
     assert issues[0] == "SOURCE_PROGRESS_IDENTITY_MISMATCH"
     assert issues.count("SOURCE_BOOKMARK_MILLISECOND_COLLISION") == 2
     user["bookmarks"] = [user["bookmarks"][0]] * 513
-    assert reasons()[0] == "SOURCE_LISTENING_ROW_LIMIT"
+    assert reasons().count("SOURCE_BOOKMARK_MILLISECOND_COLLISION") == 513
     assert sql("SELECT count(*) FROM abs_import_batches") == "6"
-    # A null target is an erasure marker. It takes precedence over the row limit.
+    # The write batch boundary is independent of how many valid records a
+    # single user has. Import across two boundaries and replay all receipts.
+    old = (user["mediaProgress"], user["bookmarks"], user["listeningSessions"])
+    user["mediaProgress"], user["bookmarks"] = [], []
+    user["listeningSessions"] = [dict(old[2][-1], id=ident()) for _ in range(1025)]
+    plan, items = preview()
+    assert len(items[0]["listening"]) == 1026 and all(
+        r["kind"] == "history" for r in items[0]["listening"][:-1])
+    _, events = apply(plan)
+    assert events[-1]["state"] == "complete"
+    assert reasons().count("DURABLE_RECEIPT") == 1025
+    user["mediaProgress"], user["bookmarks"], user["listeningSessions"] = old
+    # A null target is an erasure marker.
     sql("UPDATE abs_import_users SET target_user=NULL")
     assert reasons()[0] == "SOURCE_USER_BOUND_OR_ERASED"
     mapping["users"] = {}
@@ -265,10 +306,10 @@ def scale(work, env, sql, bundle, mapping, count):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--books", type=int, default=0, help="also measure a 64-account preview (up to 700 books)")
+    parser.add_argument("--books", type=int, default=0, help="also measure a 64-account preview")
     args = parser.parse_args()
-    if not 0 <= args.books <= 700:
-        parser.error("choose 0 to 700 books to fit the 64 MiB preview limit")
+    if args.books < 0:
+        parser.error("choose a nonnegative number of books")
     with tempfile.TemporaryDirectory(prefix="ab-import-") as directory:
         work = Path(directory)
         with cluster(work) as (env, sql):

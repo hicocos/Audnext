@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="robots" content="noindex, nofollow">
+  <link rel="icon" href="/favicon.ico">
+  <title>连接听书 App · Audnext</title>
+  <style nonce="{{nonce}}">
+    :root { color-scheme: light dark; --ink:#122a2a; --muted:#4b6663; --bg:#f4f8f7; --surface:#ffffffef; --line:#d7e5e1; --green:#006858; --soft:#e6f5f0; --glow:#c6efe4; }
+    @media (prefers-color-scheme: dark) {
+      :root { --ink:#edf7f5; --muted:#afc8c4; --bg:#0c1517; --surface:#192a2cf5; --line:#324c49; --green:#86e2c8; --soft:#203e39; --glow:#16413a; }
+    }
+    * { box-sizing:border-box }
+    body { margin:0; min-height:100svh; padding:clamp(1rem,5vw,3rem); display:grid; place-items:center; font:1rem/1.65 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif; background:radial-gradient(ellipse at top left,var(--glow),transparent 65%),var(--bg); color:var(--ink) }
+    main { width:min(100%,29rem); min-width:0 }
+    header, .brand, .live, button, footer { display:flex; align-items:center; gap:.5rem }
+    header { justify-content:space-between; flex-wrap:wrap; margin:0 .25rem 1.25rem }
+    .brand { font-size:1.125rem; font-weight:730; letter-spacing:-.03em }
+    .brand img { border-radius:24% }
+    .live { color:var(--green); font-size:.83rem; font-weight:550 }
+    .live::before { content:""; width:.5rem; height:.5rem; border-radius:50%; background:#16a381; box-shadow:0 0 0 4px var(--soft) }
+    section { background:var(--surface); border:1px solid var(--line); border-radius:1.5rem; padding:clamp(1.15rem,5vw,2rem); box-shadow:0 14px 46px -28px #123a335e }
+    h1 { font-size:1.55rem; line-height:1.35; margin:0 }
+    p { margin:.55rem 0 1.4rem; color:var(--muted); font-size:.91rem }
+    label { font-size:.82rem; font-weight:600; color:var(--muted) }
+    input { width:100%; background:var(--bg); border:1px solid var(--line); border-radius:.8rem; padding:.8rem .95rem; font-size:1rem; line-height:1.45; color:var(--ink); margin:.35rem 0 .75rem; font-family:ui-monospace,monospace }
+    button { background:#007060; color:white; justify-content:center; border:0; border-radius:.8rem; width:100%; min-height:3rem; cursor:pointer; font:inherit; font-weight:600 }
+    button:hover { background:#005d50 }
+    button:active { transform:scale(.99) }
+    ol { margin:1.5rem 0 0; padding:1.2rem 0 0; border-top:1px solid var(--line); list-style:none; counter-reset:step }
+    li { display:flex; align-items:baseline; gap:.75rem; font-size:.92rem; color:var(--muted) }
+    li+li { margin-top:.8rem }
+    li::before { counter-increment:step; content:counter(step); width:1.55rem; flex-shrink:0; text-align:center; line-height:1.55rem; border-radius:50%; color:var(--green); background:var(--soft); font-size:.81rem; font-weight:650 }
+    footer { justify-content:center; margin-top:1rem }
+    a { display:inline-flex; align-items:center; min-height:44px; color:var(--green); font-size:.91rem; font-weight:550; text-decoration:none }
+    a:hover { text-decoration:underline }
+    :focus-visible { outline:2px solid var(--green); outline-offset:3px }
+  </style>
+</head>
+<body>
+  <main>
+    <header>
+      <span class="brand"><img alt="" src="/apple-touch-icon.png" width="34" height="34">Audnext</span>
+      <span class="live">兼容服务已开启</span>
+    </header>
+    <section>
+      <h1>连接听书 App</h1>
+      <p>支持 Audiobookshelf 的 App 可以连接本站，收听进度会自动同步。</p>
+      <label for="address">服务器地址</label>
+      <input id="address" readonly spellcheck="false" aria-label="服务器地址">
+      <button type="button" id="copy" aria-label="复制服务器地址">
+        <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"><rect x="8" y="8" width="13" height="13" rx="3"/><path d="M16 5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2"/></svg>
+        <span role="status">复制服务器地址</span>
+      </button>
+      <noscript>请复制浏览器地址栏中的站点地址，保留末尾的 /abs。</noscript>
+      <ol>
+        <li>在 App 中选择「添加服务器」。</li>
+        <li>粘贴完整地址，保留末尾的 /abs。</li>
+        <li>用本站普通读者账号和密码登录。管理员账号无法在第三方 App 登录。</li>
+      </ol>
+    </section>
+    <footer><a href="/app/">在网页听书　→</a></footer>
+  </main>
+  <script nonce="{{nonce}}">
+    const address = document.querySelector("#address");
+    const button = document.querySelector("#copy");
+    const label = button.querySelector("span");
+    address.value = location.origin + "/abs";
+    address.addEventListener("focus", () => address.select());
+    let timer;
+    button.addEventListener("click", async () => {
+      clearTimeout(timer);
+      try {
+        await navigator.clipboard.writeText(address.value);
+        label.textContent = "已复制，去 App 粘贴";
+      } catch {
+        address.focus();
+        address.select();
+        label.textContent = "请长按地址复制";
+      }
+      timer = setTimeout(() => { label.textContent = "复制服务器地址"; }, 3000);
+    });
+  </script>
+</body>
+</html>

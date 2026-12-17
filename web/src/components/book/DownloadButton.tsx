@@ -3,7 +3,7 @@ import { ArrowUpRight, Check, CircleAlert, Download, LoaderCircle, X } from "luc
 import { useApp } from "@/contexts/AppContext";
 import { useToast } from "@/contexts/ToastContext";
 import { useActionResult } from "@/hooks/useActionResult";
-import { describeError } from "@/lib/api";
+import { ApiError, describeError } from "@/lib/api";
 import { rememberDownload, type DownloadRecord } from "@/lib/downloadRecords";
 import { downloadAttachment, trackName, type DownloadProgress, type Attachment } from "@/lib/downloads";
 import { GlassButton } from "@/components/glass";
@@ -19,7 +19,7 @@ interface Props {
 }
 
 export function DownloadButton({ entry, source, disabled, onBusy, onDone, again = false }: Props) {
-  const { identity } = useApp();
+  const { identity, refreshSite } = useApp();
   const { notify } = useToast();
   const [progress, show] = useState<DownloadProgress>();
   const [result, report] = useActionResult();
@@ -41,9 +41,11 @@ export function DownloadButton({ entry, source, disabled, onBusy, onDone, again 
     onBusy(true);
     report();
     show({ phase: "request" });
+    let requestingAttachment = false;
     try {
       const file = typeof source === "function" ? await source(signal) : source;
       const name = trackName(entry.title, entry.index, file.type);
+      requestingAttachment = true;
       const status = await downloadAttachment(identity, file, name, signal, (state) => {
         if (signal.aborted) return;
         show((prev) =>
@@ -66,7 +68,11 @@ export function DownloadButton({ entry, source, disabled, onBusy, onDone, again 
         if (current.current) notify("已取消下载", "info");
       } else {
         report("error");
-        notify(describeError(reason), "error");
+        if (reason instanceof ApiError && reason.code === "MEDIA_CHANNEL_RESTRICTED") {
+          // Attachment requests run outside the JSON account request helper.
+          if (requestingAttachment) void refreshSite();
+          notify("本站已关闭网页音频下载", "info");
+        } else notify(describeError(reason), "error");
       }
     } finally {
       if (current.current === controller) {

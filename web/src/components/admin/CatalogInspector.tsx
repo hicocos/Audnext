@@ -17,7 +17,7 @@ import { useApp } from "@/contexts/AppContext";
 import { useToast } from "@/contexts/ToastContext";
 import { describeError } from "@/lib/api";
 import { formatFullDateTime } from "@/lib/format";
-import { buildOverrides, validateMetadata, type FieldDraft } from "@/lib/metadata";
+import { buildOverrides, descriptionHint, validateMetadata, type FieldDraft } from "@/lib/metadata";
 import { fieldLabels, fieldText, itemHealth, statusLabels } from "@/lib/op-items";
 import type { Job, OpItem } from "@/lib/types";
 import {
@@ -385,6 +385,7 @@ export function CatalogInspector({
                       ) : (
                         <GlassTextarea
                           {...field}
+                          hint={key === "description" ? descriptionHint : undefined}
                           rows={key === "description" ? 4 : 2}
                           maxLength={key === "description" ? 8192 : undefined}
                           className="min-h-16"
@@ -433,7 +434,7 @@ export function CatalogInspector({
             <option value="aac-mp4">AAC · MP4 音频</option>
           </GlassSelect>
           <p className="text-sm leading-6 text-[var(--ink-secondary)]">
-            提前生成播放缓存可以减少首次播放的等待时间。任务会占用转码队列和磁盘空间，保留原始录音。
+            提前生成播放缓存可以减少首次播放的等待时间。任务会占用转码队列和磁盘空间，保留原始音频。
           </p>
         </div>
       </GlassModal>

@@ -1,3 +1,4 @@
+import { TrailPager } from "@/components/Pager";
 import { useEffect, useRef, useState } from "react";
 import { Link } from "react-router";
 import { Ban, ChevronRight } from "lucide-react";
@@ -34,6 +35,7 @@ export function InviteDetails({ batch, onClose, onResume, onRemoved, reload }: P
   const [filter, setFilter] = useState<InviteStatus | "">("");
   const [trail, setTrail] = useState<number[]>([]);
   const [rows, setRows] = useState<Invite[]>([]);
+  const [total, setTotal] = useState<number>();
   const [next, setNext] = useState<number | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
@@ -72,11 +74,12 @@ export function InviteDetails({ batch, onClose, onResume, onRemoved, reload }: P
     setLoading(true);
     setError("");
 
-    readCodes(accountRequest, batch.batch_id, after, filter, controller.signal).then(
+    readCodes(accountRequest, batch.batch_id, after, filter, controller.signal, true).then(
       (page) => {
         if (controller.signal.aborted) return;
         setRows(page.items);
         setNext(page.next_after);
+        setTotal(page.total_pages);
         setLoading(false);
       },
       (reason) => {
@@ -84,6 +87,7 @@ export function InviteDetails({ batch, onClose, onResume, onRemoved, reload }: P
         setLoading(false);
         setRows([]);
         setNext(null);
+        setTotal(undefined);
         setError(describeError(reason));
       },
     );
@@ -333,21 +337,14 @@ export function InviteDetails({ batch, onClose, onResume, onRemoved, reload }: P
             )}
           </ul>
           {single && single.max_uses > 1 && single.uses > 0 && <RedemptionLog invite={single} />}
-          {(next !== null || trail.length > 0) && (
-            <div className="invite-pagination">
-              {trail.length > 0 && (
-                <GlassButton size="sm" disabled={loading} onClick={() => pageTo(trail.slice(0, -1))}>
-                  上一页
-                </GlassButton>
-              )}
-              <span>第 {trail.length + 1} 页</span>
-              {next !== null && (
-                <GlassButton size="sm" disabled={loading} onClick={() => pageTo([...trail, next])}>
-                  下一页
-                </GlassButton>
-              )}
-            </div>
-          )}
+          <TrailPager
+            label="邀请码翻页"
+            trail={trail}
+            setTrail={pageTo}
+            busy={loading}
+            next={next}
+            total={total}
+          />
           {available && (
             <div className="invite-end">
               <GlassButton

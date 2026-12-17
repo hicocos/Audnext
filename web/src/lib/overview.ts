@@ -24,7 +24,7 @@ export function inventory(content: AdminOverview["content"]) {
   const { total, playable, without_audio, hidden } = content;
   return [
     { label: "可收听", count: playable, key: "playable" },
-    { label: "暂无录音", count: without_audio, key: "unrecorded" },
+    { label: "暂无音频", count: without_audio, key: "unrecorded" },
     {
       label: "音频不可用",
       count: Math.max(0, total - playable - without_audio - hidden),

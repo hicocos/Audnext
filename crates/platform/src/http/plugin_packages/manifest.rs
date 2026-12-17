@@ -5,7 +5,7 @@ use semver::Version;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::Problem;
+use super::{Policy, Problem};
 
 pub(super) const MAX_PACKAGE_BYTES: usize = 16 * 1024;
 
@@ -20,12 +20,16 @@ pub(super) struct Manifest {
     author: String,
     permissions: [Permission; 1],
     pub endpoints: Vec<Endpoint>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media: Option<Policy>,
 }
 
 #[derive(Deserialize, Serialize)]
 enum Permission {
     #[serde(rename = "catalog.read")]
     CatalogRead,
+    #[serde(rename = "media.restrict")]
+    MediaRestrict,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -109,15 +113,15 @@ impl Manifest {
         if raw.len() > MAX_PACKAGE_BYTES {
             return Err(Problem::TooLarge);
         }
+        // Some editors prepend a UTF-8 BOM. Ignore it only when parsing:
+        // hashes and the bytes returned for confirmation must still match.
+        let raw = raw.strip_prefix('\u{feff}').unwrap_or(raw);
         let structure_error = invalid("插件包结构无效，请检查必填字段、字段类型、权限和语义版本。");
         // The typed parser rejects repeated keys, but also accepts positional arrays for structs.
         let manifest: Self = serde_json::from_str(raw).map_err(|_| structure_error)?;
         let value: Value = serde_json::from_str(raw).map_err(|_| structure_error)?;
         if !valid_object_shape(&value) {
             return Err(structure_error);
-        }
-        if manifest.schema_version != 1 {
-            return Err(invalid("插件包的 schema_version 必须为 1。"));
         }
         if !plugin_id(&manifest.id) {
             return Err(invalid(
@@ -130,6 +134,25 @@ impl Manifest {
             || manifest.version.to_string().len() > 128
         {
             return Err(invalid("请检查插件名称、描述、作者和版本长度。"));
+        }
+        match (
+            manifest.schema_version,
+            &manifest.permissions,
+            &manifest.media,
+        ) {
+            (1, [Permission::CatalogRead], None) if value.get("media").is_none() => {}
+            (2, [Permission::MediaRestrict], Some(policy))
+                if value["media"].is_object()
+                    && manifest.endpoints.is_empty()
+                    && policy.valid() =>
+            {
+                return Ok(manifest);
+            }
+            _ => {
+                return Err(invalid(
+                    "请检查插件包格式版本、权限和媒体规则，媒体策略不能同时声明书目端点。",
+                ));
+            }
         }
         if !(1..=8).contains(&manifest.endpoints.len()) {
             return Err(invalid("插件须声明 1–8 个端点。"));
@@ -198,7 +221,7 @@ pub(super) fn text(value: &str, max_chars: usize) -> bool {
     !value.is_empty()
         && value.trim() == value
         && value.chars().count() <= max_chars
-        && !value.chars().any(char::is_control)
+        && !value.chars().any(super::unsafe_character)
 }
 
 fn slug(value: &str, max_bytes: usize) -> bool {
@@ -219,7 +242,7 @@ fn field_name(name: &str) -> bool {
         && !matches!(name, "constructor" | "prototype")
 }
 
-fn invalid(message: &'static str) -> Problem {
+pub(super) fn invalid(message: &'static str) -> Problem {
     Problem::Domain(
         StatusCode::UNPROCESSABLE_ENTITY,
         "INVALID_PLUGIN_PACKAGE",

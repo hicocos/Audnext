@@ -1,10 +1,22 @@
-import catalogExample from "../../../../docs/plugins/catalog-export.abplugin.json?url";
-import { useCallback, useEffect, useState } from "react";
-import { Download, Puzzle, Search, Trash2, Upload } from "lucide-react";
+import { Suspense, lazy, type ReactNode, useCallback, useEffect, useRef, useState } from "react";
+import {
+  Link2,
+  UserSearch,
+  ShieldCheck,
+  Search,
+  Upload,
+  Settings2,
+  ListChecks,
+  AlertTriangle,
+} from "lucide-react";
+import { Link } from "react-router";
 import { useApp } from "@/contexts/AppContext";
 import { useToast } from "@/contexts/ToastContext";
 import { ApiError } from "@/lib/api";
-import type { InstalledPlugin, PluginInspection } from "@/lib/types";
+import type { InstalledPlugin } from "@/lib/types";
+import { packagePath as PACKAGES_PATH } from "@/lib/pluginLoader";
+import { ErrorBoundary } from "@/components/ErrorBoundary";
+import type { PluginSource } from "@/components/admin/PluginInstaller";
 import {
   CopyButton,
   GlassBadge,
@@ -18,6 +30,45 @@ import {
   SectionHeader,
 } from "@/components/glass";
 
+import "@/styles/plugins.css";
+
+const PluginInstaller = lazy(() =>
+  import("@/components/admin/PluginInstaller").then((m) => ({ default: m.PluginInstaller })),
+);
+const PluginDetails = lazy(() =>
+  import("@/components/admin/PluginDetails").then((m) => ({ default: m.PluginDetails })),
+);
+const EnableCheck = lazy(() =>
+  import("@/components/admin/MediaPolicy").then((m) => ({ default: m.EnableCheck })),
+);
+
+function PluginPanel({ children, close }: { children: ReactNode; close: () => void }) {
+  return (
+    <ErrorBoundary
+      fallback={
+        <GlassModal
+          title="插件界面加载失败"
+          open
+          onClose={close}
+          footer={<GlassButton onClick={() => location.reload()}>重新加载</GlassButton>}
+        >
+          <p role="alert">请检查网络连接，关闭此弹窗仍可查看列表。</p>
+        </GlassModal>
+      }
+    >
+      <Suspense
+        fallback={
+          <GlassModal title="插件中心" open onClose={close}>
+            <p role="status">正在加载…</p>
+          </GlassModal>
+        }
+      >
+        {children}
+      </Suspense>
+    </ErrorBoundary>
+  );
+}
+
 interface PluginCardModel {
   id: string;
   name: string;
@@ -27,10 +78,59 @@ interface PluginCardModel {
   installed?: InstalledPlugin;
 }
 
-const PACKAGES_PATH = "/admin/plugin-packages";
+const builtins = new Map([
+  [
+    "audiobookshelf",
+    {
+      name: "Audiobookshelf 协议兼容层",
+      description: "读者可用 Audiobookshelf 客户端收听，同步进度、书签和单库书单。下载需要书库授权。",
+    },
+  ],
+  [
+    "avatar-search",
+    {
+      name: "人物头像搜索",
+      description: "为作者和演播者找头像，支持姓名、主播主页和专辑链接。管理员点击搜索后才会联网。",
+    },
+  ],
+]);
+
+function AvatarSearchDetails() {
+  return (
+    <div className="space-y-4 text-sm leading-relaxed text-[var(--ink-secondary)]">
+      <p>
+        在书架点人物卡片上的头像，切到“找头像”。按作品和来源核对同名人物，选中图片后可以裁剪，点“保存头像”才会更新所有书库共用的头像。
+      </p>
+      <div className="flex flex-wrap gap-4">
+        <Link className="text-link" to="/reader/entities/authors">
+          查看作者
+        </Link>
+        <Link className="text-link" to="/reader/entities/narrators">
+          查看演播者
+        </Link>
+      </div>
+      <p>
+        作者综合搜索会按笔名查阅文书库（潇湘书院）、七猫、黑岩、纵横、快懂百科、Bangumi、维基百科和 Open
+        Library，也会比对塔读、酷匠、17K
+        的推荐或榜单及阅文专题。支持粘贴起点、潇湘书院的作品链接或作家主页，以及 QQ 阅读作家主页。
+      </p>
+      <p>
+        演播者综合搜索会查询喜马拉雅热门主播、快懂百科和
+        Bangumi。也可粘贴喜马拉雅主播主页、专辑链接、懒人听书或蜻蜓 FM 主播主页。多人专辑请核对所属主播。
+      </p>
+      <p>
+        作者和演播者都支持微博数字 UID
+        或主页链接。仅在指定此来源后从新浪公开资料读取头像，部分图片分辨率较低。
+      </p>
+      <InfoCallout title="只在点击搜索时联网">
+        可单独选择一个来源。搜索后，本站或浏览器会读取候选图片，只有能显示并裁剪的图片才可选用。书名只在本站核对。不会批量发送书库名单或自动替换头像。请确认有权使用图片，并遵守来源的署名要求。
+      </InfoCallout>
+    </div>
+  );
+}
 
 export function AdminPluginsPage() {
-  const { accountRequest } = useApp();
+  const { accountRequest, syncSite } = useApp();
   const { notify } = useToast();
 
   const [cards, setCards] = useState<PluginCardModel[]>([]);
@@ -40,48 +140,78 @@ export function AdminPluginsPage() {
   const [busy, setBusy] = useState(false);
 
   const [confirm, setConfirm] = useState<{ card: PluginCardModel; uninstall: boolean }>();
-  const [checking, setChecking] = useState(false);
   const [loadError, setLoadError] = useState("");
   const [detailCard, setDetailCard] = useState<PluginCardModel | null>(null);
-  const [uploadOpen, setUploadOpen] = useState(false);
-  const [uploadExpectedId, setUploadExpectedId] = useState<string | undefined>(undefined);
-  const [inspection, setInspection] = useState<{ raw: string; data: PluginInspection } | null>(null);
-  const [uploadMsg, setUploadMsg] = useState("");
+  const [source, setSource] = useState<PluginSource>();
+  const [listener, setListener] = useState(false);
 
+  const [guideFirst, setGuideFirst] = useState(false);
+  const loadingRequest = useRef<AbortController | undefined>(undefined);
   const loadPlugins = useCallback(async () => {
+    loadingRequest.current?.abort();
+    const controller = new AbortController();
+    const { signal } = controller;
+    loadingRequest.current = controller;
     setLoading(true);
     setLoadError("");
     try {
-      const [builtins, thirdParty] = await Promise.all([
-        accountRequest<{ items: { id: string; enabled: boolean }[] }>("/admin/plugins"),
-        accountRequest<{ items: InstalledPlugin[] }>(PACKAGES_PATH),
+      const [builtinList, thirdParty] = await Promise.all([
+        accountRequest<{ items: { id: string; enabled: boolean }[] }>(
+          "/admin/plugins",
+          "GET",
+          undefined,
+          undefined,
+          signal,
+        ),
+        accountRequest<{ items: InstalledPlugin[]; app_listener?: boolean }>(
+          PACKAGES_PATH,
+          "GET",
+          undefined,
+          undefined,
+          signal,
+        ),
       ]);
+      if (signal.aborted) return;
+      setListener(!!thirdParty.app_listener);
       setCards([
-        ...builtins.items
-          .filter((item) => item.id === "audiobookshelf")
-          .map((item) => ({
-            ...item,
-            name: "Audiobookshelf 协议兼容层",
-            author: "Audnext 内置",
-            description:
-              "允许支持 Audiobookshelf API 的第三方 App 连接本站书库，浏览获准书目并同步收听进度。",
-          })),
+        ...builtinList.items.flatMap((item) => {
+          const info = builtins.get(item.id);
+          return info ? [{ ...item, ...info, author: "Audnext 内置" }] : [];
+        }),
         ...thirdParty.items.map((installed) => ({ ...installed, installed })),
       ]);
     } catch (error) {
+      if (signal.aborted) return;
       setLoadError(error instanceof ApiError ? error.message : "无法读取插件列表");
     } finally {
-      setLoading(false);
+      if (!signal.aborted) setLoading(false);
     }
-  }, [accountRequest, notify]);
+  }, [accountRequest]);
 
   useEffect(() => {
     void loadPlugins();
+    return () => loadingRequest.current?.abort();
   }, [loadPlugins]);
+
+  function installedRow(row: InstalledPlugin) {
+    const next = { ...row, installed: row };
+    setCards((previous) =>
+      previous.some((c) => c.installed && c.id === row.id)
+        ? previous.map((c) => (c.installed && c.id === row.id ? next : c))
+        : [...previous, next],
+    );
+    void loadPlugins();
+  }
+
+  const toEnable =
+    confirm && !confirm.uninstall && !confirm.card.enabled && confirm.card.installed?.media
+      ? confirm.card.installed
+      : undefined;
 
   const togglePlugin = async (card: PluginCardModel) => {
     if (busy) return;
     setBusy(true);
+    let feedback: [string, "success" | "error"];
     try {
       if (card.installed) {
         await accountRequest(`${PACKAGES_PATH}/${card.id}`, "PUT", {
@@ -89,15 +219,21 @@ export function AdminPluginsPage() {
           expected_revision: card.installed.revision,
         });
       } else {
-        await accountRequest("/admin/plugins/audiobookshelf", "PUT", { enabled: !card.enabled });
+        await accountRequest("/admin/plugins/" + card.id, "PUT", { enabled: !card.enabled });
       }
-      notify(`${card.name}已${card.enabled ? "停用" : "启用"}`, "success");
-      await loadPlugins();
+      feedback = [`${card.name}已${card.enabled ? "停用" : "启用"}`, "success"];
     } catch (error) {
-      notify(error instanceof ApiError ? error.message : "状态切换失败", "error");
+      feedback = [error instanceof ApiError ? error.message : "未收到状态切换回执，请核对插件列表", "error"];
+    }
+    if (card.installed?.media) syncSite({});
+    // Let the dialog release its live region before mounting the toast.
+    // WebKit can otherwise resize a toast on a detached dialog during refresh.
+    setConfirm(undefined);
+    try {
+      await loadPlugins();
     } finally {
-      setConfirm(undefined);
       setBusy(false);
+      notify(...feedback);
     }
   };
 
@@ -117,66 +253,9 @@ export function AdminPluginsPage() {
       notify(`${card.name} 已卸载`, "success");
       await loadPlugins();
     } catch (error) {
-      notify(error instanceof ApiError ? error.message : "卸载失败", "error");
-    } finally {
-      setConfirm(undefined);
-      setBusy(false);
-    }
-  };
-
-  const openUploadModal = (expectedId?: string) => {
-    setDetailCard(null);
-    setUploadExpectedId(expectedId);
-    setInspection(null);
-    setUploadMsg("");
-    setUploadOpen(true);
-  };
-
-  const handleFileChange = async (event: React.ChangeEvent<HTMLInputElement>) => {
-    const file = event.target.files?.[0];
-    event.target.value = "";
-    if (!file || checking) return;
-    if (file.size > 16384) {
-      setUploadMsg("插件包超过 16 KiB 上限，请重新选择。");
-      return;
-    }
-    setChecking(true);
-    setUploadMsg("正在校验插件包结构与摘要…");
-    try {
-      const raw = await file.text();
-      const result = await accountRequest<PluginInspection>(`${PACKAGES_PATH}/inspect`, "POST", {
-        package: raw,
-      });
-      if (uploadExpectedId && uploadExpectedId !== result.package.id) {
-        setUploadMsg("请选择与当前插件 ID 一致的新版本包。");
-        return;
-      }
-      setInspection({ raw, data: result });
-      setUploadMsg("");
-    } catch (error) {
-      setUploadMsg(error instanceof ApiError ? error.message : "插件包校验失败");
-    } finally {
-      setChecking(false);
-    }
-  };
-
-  const confirmInstall = async () => {
-    if (!inspection || busy) return;
-    setBusy(true);
-    try {
-      await accountRequest(PACKAGES_PATH, "POST", {
-        package: inspection.raw,
-        digest: inspection.data.package.digest,
-        expected_revision: inspection.data.installed?.revision ?? null,
-      });
-      notify(
-        `${inspection.data.package.name}${inspection.data.action === "update" ? "已更新（更新后默认停用，请确认后启用）" : "已安装"}`,
-        "success",
-      );
-      setUploadOpen(false);
+      notify(error instanceof ApiError ? error.message : "未收到卸载回执，请核对插件列表", "error");
+      setDetailCard(null);
       await loadPlugins();
-    } catch (error) {
-      setUploadMsg(error instanceof ApiError ? error.message : "安装失败");
     } finally {
       setConfirm(undefined);
       setBusy(false);
@@ -197,7 +276,7 @@ export function AdminPluginsPage() {
     <div className="space-y-6">
       <SectionHeader
         title="插件中心"
-        description="管理 Audiobookshelf 客户端接入和只读书目扩展。"
+        description="可通过 HTTPS 直链或本地文件安装外部插件。新插件默认停用，确认后再启用。"
         actions={
           <div className="flex flex-wrap items-center gap-2">
             <RefreshButton
@@ -214,7 +293,16 @@ export function AdminPluginsPage() {
               variant="tinted"
               size="sm"
               disabled={busy || loading}
-              onClick={() => openUploadModal()}
+              onClick={() => setSource({ mode: "link" })}
+            >
+              <Link2 size={15} aria-hidden="true" />
+              直链加载
+            </GlassButton>
+            <GlassButton
+              variant="glass"
+              size="sm"
+              disabled={busy || loading}
+              onClick={() => setSource({ mode: "file" })}
             >
               <Upload className="h-3.5 w-3.5" />
               上传插件包
@@ -280,21 +368,72 @@ export function AdminPluginsPage() {
           </GlassCard>
         ) : (
           visible.map((card) => (
-            <GlassCard key={card.id} material="frosted" className="plugin-row">
+            <GlassCard
+              key={(card.installed ? "package:" : "builtin:") + card.id}
+              material="frosted"
+              className="plugin-row"
+            >
               <div className="flex h-14 w-14 shrink-0 items-center justify-center rounded-2xl bg-[var(--accent-soft)] border border-[var(--accent-border)] text-lg font-bold text-[var(--accent)]">
-                {card.installed ? Array.from(card.name.trim())[0] : "ABS"}
+                {card.installed?.media ? (
+                  <ShieldCheck aria-hidden="true" />
+                ) : card.installed ? (
+                  Array.from(card.name.trim())[0]
+                ) : card.id === "avatar-search" ? (
+                  <UserSearch aria-hidden="true" />
+                ) : (
+                  "ABS"
+                )}
               </div>
-              <div className="min-w-0 flex-1 space-y-1">
+              <div className="min-w-0 flex-1 space-y-1 [overflow-wrap:anywhere]">
                 <div className="flex flex-wrap items-center gap-2">
                   <h2 className="text-base font-bold text-[var(--ink-primary)]">{card.name}</h2>
                   <GlassBadge tone={card.installed ? "neutral" : "accent"}>
-                    {card.installed ? `第三方 · ${card.author} · v${card.installed.version}` : "内置协议"}
+                    {card.installed
+                      ? `第三方 · ${card.author} · v${card.installed.version}`
+                      : card.id === "avatar-search"
+                        ? "内置插件"
+                        : "内置协议"}
                   </GlassBadge>
+                  {card.installed?.media && <GlassBadge tone="accent">媒体策略</GlassBadge>}
                   <GlassBadge tone={card.enabled ? "success" : "neutral"}>
                     {card.enabled ? "运行中" : "已停用"}
                   </GlassBadge>
                 </div>
                 <p className="text-xs sm:text-sm text-[var(--ink-secondary)]">{card.description}</p>
+                {card.installed?.media && !card.installed.media.playback.includes("web") && (
+                  <div className="plugin-shortcuts">
+                    {!listener && card.installed.media.playback.some((channel) => channel === "app" || channel === "bound_app") && (
+                      <span className="inline-flex gap-1 items-center text-[var(--warning)]">
+                        <AlertTriangle size={14} aria-hidden="true" />
+                        本节点未配置 App 入口
+                      </span>
+                    )}
+                    <button
+                      type="button"
+                      disabled={busy || loading}
+                      onClick={() => {
+                        setGuideFirst(true);
+                        setDetailCard(card);
+                      }}
+                    >
+                      <Settings2 size={14} aria-hidden="true" />
+                      设置网页引导
+                    </button>
+                    {!card.enabled && (
+                      <button
+                        type="button"
+                        disabled={busy || loading}
+                        onClick={() => setConfirm({ card, uninstall: false })}
+                      >
+                        <ListChecks size={15} aria-hidden="true" />
+                        检查启用条件
+                      </button>
+                    )}
+                    {card.installed.settings?.downloads_disabled && (
+                      <GlassBadge tone="neutral">{card.enabled ? "下载已暂停" : "启用后暂停下载"}</GlassBadge>
+                    )}
+                  </div>
+                )}
               </div>
               <div className="flex flex-wrap items-center gap-3">
                 <GlassSwitch
@@ -308,7 +447,10 @@ export function AdminPluginsPage() {
                   variant="glass"
                   size="sm"
                   disabled={busy || loading}
-                  onClick={() => setDetailCard(card)}
+                  onClick={() => {
+                    setGuideFirst(false);
+                    setDetailCard(card);
+                  }}
                 >
                   配置与详情
                 </GlassButton>
@@ -320,19 +462,20 @@ export function AdminPluginsPage() {
 
       {/* Plugin Detail Modal */}
       <GlassModal
-        open={Boolean(detailCard)}
-        onClose={() => setDetailCard(null)}
+        open={!!detailCard && !detailCard.installed}
+        onClose={() => !busy && setDetailCard(null)}
         title={detailCard?.name ?? ""}
         subtitle={
-          detailCard?.installed
-            ? `${detailCard.author} · v${detailCard.installed.version}`
-            : "Audnext 内置兼容层"
+          detailCard?.id === "avatar-search" ? "Audnext 内置插件 · 仅管理员可用" : "Audnext 内置兼容层"
         }
       >
         {detailCard &&
-          (!detailCard.installed ? (
+          !detailCard.installed &&
+          (detailCard.id === "avatar-search" ? (
+            <AvatarSearchDetails />
+          ) : (
             <div className="space-y-4 text-sm text-[var(--ink-secondary)]">
-              <p>{detailCard.description}</p>
+              <p>{detailCard.enabled ? "在听书 App 中添加 Audiobookshelf 服务器，粘贴下方完整地址。" : "启用后，读者即可在听书 App 里添加本站。"}</p>
               <div className="space-y-1.5">
                 <p className="text-xs font-semibold text-[var(--ink-primary)]">
                   第三方客户端填写的服务器地址
@@ -343,161 +486,84 @@ export function AdminPluginsPage() {
                     variant="subtle"
                     size="sm"
                     value={absUrl}
+                    aria-label="复制服务器地址"
+                    confirmation="已复制服务器地址"
                     fallback="请手动选择并复制服务器地址"
                   />
                 </div>
               </div>
-              <InfoCallout tone="warning" title="连接与播放条件">
-                客户端可浏览获准书目并同步进度。播放音频还需要支持客户端证书的 App 入口。停用后，已签发的
-                Audiobookshelf 凭据将失效。
+              {detailCard.enabled && (
+                <a className="text-link" href={absUrl} target="_blank" rel="noopener noreferrer">
+                  打开连接说明
+                </a>
+              )}
+              <InfoCallout title="读者如何登录">
+                使用本站普通读者账号和密码。管理员账号无法登录第三方 App。书库权限、设备数和同时播放数量仍按本站设置执行。
               </InfoCallout>
-            </div>
-          ) : (
-            <div className="space-y-4 text-sm">
-              <p className="text-[var(--ink-secondary)]">{detailCard.description}</p>
-              <div>
-                <p className="text-xs font-semibold text-[var(--ink-primary)] mb-1">权限边界</p>
-                <p className="text-xs text-[var(--ink-muted)]">
-                  只读扩展仅可查询调用者有权限访问的已发布书目。调用接口时需要 Audnext 原生 Bearer
-                  访问令牌，网页登录状态和 Audiobookshelf 凭据均不适用。
-                </p>
-              </div>
-              <div>
-                <p className="text-xs font-semibold text-[var(--ink-primary)] mb-2">已注册扩展端点</p>
-                <ul className="space-y-2">
-                  {detailCard.installed.endpoints.map((ep) => (
-                    <li key={ep.name} className="rounded-xl glass-surface-subtle p-3 text-xs space-y-0.5">
-                      <code className="font-mono text-[var(--accent)]">
-                        /extensions/{detailCard.installed!.id}/{ep.name}
-                      </code>
-                      <p className="text-[var(--ink-muted)]">
-                        单次上限 {ep.limit} 条 · 返回字段：{ep.fields.map((f) => f.name).join("、")}
-                      </p>
-                    </li>
-                  ))}
-                </ul>
-              </div>
-              <div className="flex flex-wrap gap-2 pt-2 border-t border-[var(--glass-border-subtle)]">
-                <GlassButton
-                  variant="glass"
-                  size="sm"
-                  onClick={() => openUploadModal(detailCard.installed!.id)}
-                >
-                  <Upload className="h-3.5 w-3.5" />
-                  上传新版本
-                </GlassButton>
-                <GlassButton
-                  variant="danger"
-                  size="sm"
-                  loading={busy}
-                  onClick={() => setConfirm({ card: detailCard, uninstall: true })}
-                >
-                  <Trash2 className="h-3.5 w-3.5" />
-                  卸载插件
-                </GlassButton>
-              </div>
+              <p className="text-xs">停用后，已连接的 App 将退出登录。再次启用时需重新登录。</p>
             </div>
           ))}
       </GlassModal>
+      {detailCard?.installed && (
+        <PluginPanel close={() => setDetailCard(null)}>
+          <PluginDetails
+            plugin={detailCard.installed}
+            listener={listener}
+            guideFirst={guideFirst}
+            close={() => setDetailCard(null)}
+            onSaved={(saved) => {
+              setDetailCard({ ...saved, installed: saved });
+              installedRow(saved);
+            }}
+            onUpdate={() => {
+              setSource({ mode: "link", expectedId: detailCard.id });
+              setDetailCard(null);
+            }}
+            onCheck={() => setConfirm({ card: detailCard, uninstall: false })}
+            onUninstall={() => setConfirm({ card: detailCard, uninstall: true })}
+          />
+        </PluginPanel>
+      )}
 
-      {/* Upload & Inspect Modal */}
+      {source && (
+        <PluginPanel close={() => setSource(undefined)}>
+          <PluginInstaller
+            source={source}
+            listener={listener}
+            close={() => setSource(undefined)}
+            onInstalled={(row) => {
+              setQuery("");
+              setFilter("all");
+              installedRow(row);
+            }}
+            onOpen={(row, guide) => {
+              setSource(undefined);
+              setGuideFirst(guide);
+              setDetailCard({ ...row, installed: row });
+            }}
+          />
+        </PluginPanel>
+      )}
+      {toEnable && (
+        <PluginPanel close={() => setConfirm(undefined)}>
+          <EnableCheck
+            plugin={toEnable}
+            close={() => setConfirm(undefined)}
+            onRefresh={() => {
+              setConfirm(undefined);
+              setDetailCard(null);
+              void loadPlugins();
+            }}
+            onEnabled={() => {
+              setConfirm(undefined);
+              setDetailCard(null);
+              void loadPlugins();
+            }}
+          />
+        </PluginPanel>
+      )}
       <GlassModal
-        open={uploadOpen}
-        onClose={() => !checking && !busy && setUploadOpen(false)}
-        title={uploadExpectedId ? "上传插件新版本" : "上传插件包"}
-        subtitle="支持 .abplugin.json 声明式插件（最大 16 KiB）"
-      >
-        <div className="space-y-4">
-          {!inspection ? (
-            <>
-              <label className="flex flex-col items-center justify-center gap-2 rounded-2xl focus-within:ring-2 focus-within:ring-[var(--accent)] border-2 border-dashed border-[var(--input-border)] glass-surface-subtle p-5 cursor-pointer hover:border-[var(--accent)] transition-colors">
-                <Puzzle className="h-8 w-8 text-[var(--accent)]" />
-                <span className="text-sm font-medium text-[var(--ink-primary)]">
-                  点击选择 .abplugin.json 文件
-                </span>
-                <span className="text-xs text-[var(--ink-muted)]">单文件大小上限 16 KiB</span>
-                <input
-                  type="file"
-                  disabled={checking || busy}
-                  accept=".json,application/json"
-                  onChange={(e) => void handleFileChange(e)}
-                  className="sr-only"
-                />
-              </label>
-              <div className="flex flex-wrap gap-2 items-center justify-between rounded-2xl glass-surface-subtle px-4 py-3 text-xs">
-                <span className="text-[var(--ink-muted)]">需要参考标准声明格式？</span>
-                <a
-                  href={catalogExample}
-                  download="catalog-export.abplugin.json"
-                  className="inline-flex items-center gap-1 font-medium text-[var(--accent)] hover:underline"
-                >
-                  <Download className="h-3.5 w-3.5" />
-                  下载示例插件包
-                </a>
-              </div>
-            </>
-          ) : (
-            <div className="space-y-4 text-sm">
-              <div>
-                <h3 className="text-base font-bold text-[var(--ink-primary)]">
-                  {inspection.data.package.name}
-                </h3>
-                <p className="text-xs text-[var(--ink-muted)]">
-                  {inspection.data.package.author} · v{inspection.data.package.version} · ID{" "}
-                  <code className="font-mono">{inspection.data.package.id}</code>
-                </p>
-              </div>
-              <p className="text-[var(--ink-secondary)]">{inspection.data.package.description}</p>
-              <InfoCallout title="只读权限">
-                {inspection.data.package.permissions.join("、")}。安装或更新后需手动启用。
-              </InfoCallout>
-              <p className="select-text break-all text-xs text-[var(--ink-muted)]">
-                摘要 · {inspection.data.package.digest}
-              </p>
-              <ul className="space-y-1.5">
-                {inspection.data.package.endpoints.map((ep) => (
-                  <li key={ep.name} className="rounded-xl glass-surface-subtle p-2.5 text-xs">
-                    <code className="font-mono text-[var(--accent)]">
-                      /extensions/{inspection.data.package.id}/{ep.name}
-                    </code>
-                    <p className="mt-1 leading-relaxed">
-                      每次最多 {ep.limit} 条 · {ep.fields.map((field) => field.name).join("、")}
-                    </p>
-                  </li>
-                ))}
-              </ul>
-              <div className="flex flex-wrap items-center justify-end gap-2">
-                <GlassButton
-                  variant="subtle"
-                  disabled={busy}
-                  onClick={() => {
-                    setInspection(null);
-                    setUploadMsg("");
-                  }}
-                >
-                  重新选择
-                </GlassButton>
-                {(inspection.data.action === "install" || inspection.data.action === "update") && (
-                  <GlassButton variant="tinted" loading={busy} onClick={() => void confirmInstall()}>
-                    {inspection.data.action === "update" ? "确认更新" : "确认安装"}
-                  </GlassButton>
-                )}
-              </div>
-              {inspection.data.action === "unchanged" && (
-                <p className="text-xs text-[var(--ink-muted)]">
-                  此插件包与当前已安装版本完全相同，无需重复安装。
-                </p>
-              )}
-              {inspection.data.action === "version_conflict" && (
-                <p className="text-xs text-[var(--danger)]">更新包版本号必须严格高于当前已安装版本。</p>
-              )}
-            </div>
-          )}
-          {uploadMsg && <p className="text-xs text-[var(--ink-secondary)]">{uploadMsg}</p>}
-        </div>
-      </GlassModal>
-      <GlassModal
-        open={!!confirm}
+        open={!!confirm && !toEnable}
         onClose={() => !busy && setConfirm(undefined)}
         title={confirm?.uninstall ? "卸载插件" : confirm?.card.enabled ? "停用插件" : "启用插件"}
         size="sm"
@@ -524,15 +590,25 @@ export function AdminPluginsPage() {
           <div className="space-y-3 text-sm leading-7">
             <strong>{confirm.card.name}</strong>
             <p>
-              {confirm.uninstall
-                ? "移除已安装的插件并关闭它的扩展接口。"
-                : confirm.card.installed
-                  ? confirm.card.enabled
-                    ? "该插件提供的扩展接口将停止服务。"
-                    : "启用后可以通过扩展接口读取调用者获准访问的书目。"
+              {confirm.card.installed?.media
+                ? confirm.uninstall
+                  ? "删除此插件及本站填写的提示和链接，书库权限将保留。"
                   : confirm.card.enabled
-                    ? "已签发的 Audiobookshelf 凭据会立即失效。客户端需要在服务重新启用后再次登录。"
-                    : "允许读者通过兼容 Audiobookshelf 的客户端登录本站并访问获准的书库。"}
+                    ? "停用后将立即恢复原有的播放和下载规则。拥有书库权限的用户可能重新获得网页访问权限。"
+                    : "确认后将立即应用到所有账号，包括管理员。"
+                : confirm.uninstall
+                  ? "移除已安装的插件并关闭它的扩展接口。"
+                  : confirm.card.installed
+                    ? confirm.card.enabled
+                      ? "该插件提供的扩展接口将停止服务。"
+                      : "启用后可以通过扩展接口读取调用者获准访问的书目。"
+                    : confirm.card.id === "avatar-search"
+                      ? confirm.card.enabled
+                        ? "停用后将关闭联网搜索。已保存的头像、上传图片和图片直链都不受影响。"
+                        : "仅管理员可以使用。点击搜索时会向所选来源查询姓名或主页 ID，并加载候选图片。不会自动扫描书库。"
+                      : confirm.card.enabled
+                        ? "已签发的 Audiobookshelf 凭据会立即失效。客户端需要在服务重新启用后再次登录。"
+                        : "允许普通读者使用 Audiobookshelf 客户端收听和同步书签、书单，无需安装设备证书。音轨下载受书库下载权限和站点媒体策略限制。"}
             </p>
           </div>
         )}

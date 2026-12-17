@@ -14,7 +14,7 @@ case "${1:-help}" in
         fi
         exec /opt/audiobook/bin/audiobook-api add-library "$@"
         ;;
-    bootstrap-user|account-reset|register-root)
+    bootstrap-user|account-reset|register-root|install-package)
         exec /opt/audiobook/bin/audiobook-api "$@"
         ;;
     help)
@@ -25,6 +25,7 @@ Usage: docker compose run --rm admin COMMAND
   account-reset USERNAME                            Issue a password reset code
   add-library USERNAME DISPLAY_NAME [PATH]           Add a book library and register its source
   register-root LIBRARY_ID PATH [--trust-local-moves]
+  install-package SHA256                           Install a new disabled package from stdin
   psql [ARGS...]                                    Connect as the database owner
 EOF
         ;;

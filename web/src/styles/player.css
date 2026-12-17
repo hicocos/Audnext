@@ -256,8 +256,7 @@
   padding-top: 1rem;
   margin-top: 1.75rem;
 }
-.player-tools button,
-.player-rates button {
+.player-tools button {
   display: flex;
   align-items: center;
   justify-content: center;
@@ -272,59 +271,21 @@
     color 140ms,
     transform 140ms var(--ease-out);
 }
-.player-rates {
-  display: grid;
-  grid-template-columns: repeat(5, minmax(0, 1fr));
-  gap: 0.45rem;
-}
-.player-rates button {
-  background: var(--glass-bg-subtle);
-}
 .player-tools button.armed {
   color: var(--accent);
 }
 @media (hover: hover) and (pointer: fine) {
-  .player-tools button:hover,
-  .player-rates button:hover {
+  .player-tools button:hover {
     background: var(--glass-bg-hover);
   }
 }
-.player-tools button:active,
-.player-rates button:active {
+.player-tools button:active {
   transform: scale(0.96);
 }
-.player-tools button[aria-expanded="true"],
-.player-rates button[aria-pressed="true"] {
+.player-tools button[aria-expanded="true"] {
   background: var(--accent-soft);
   color: var(--accent-strong);
   box-shadow: inset 0 0 0 1px var(--accent-border);
-}
-.player-subpanel {
-  padding-top: 1.3rem;
-  animation: glass-in 160ms var(--ease-out);
-}
-.player-subpanel .chapter-scroll {
-  max-height: 28dvh;
-}
-.player-more-actions {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 0.5rem;
-}
-.player-more-actions button {
-  min-width: 0;
-  white-space: normal;
-  padding-inline: 0.5rem;
-}
-@container player (width < 36rem) {
-  .player-more-actions {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-}
-@container player (width < 18rem) {
-  .player-more-actions {
-    grid-template-columns: minmax(0, 1fr);
-  }
 }
 .sequence-note,
 .player-error {
@@ -445,22 +406,6 @@
     margin-top: 1.25rem;
     padding-top: 0.65rem;
   }
-  .player-rates {
-    gap: 0.3rem;
-  }
-  .player-rates button {
-    font-size: 0.795rem;
-    border-radius: 0.7rem;
-  }
-  .player-panel.has-panel .player-art {
-    display: none;
-  }
-  .player-panel.has-panel .playing-title {
-    -webkit-line-clamp: 1;
-  }
-  .player-subpanel {
-    padding-block: 1rem 0.4rem;
-  }
   .player-header {
     padding-top: 0.4rem;
   }
@@ -525,12 +470,6 @@
   .player-tools button {
     min-height: min(3.55rem, 66px);
   }
-  .player-rates {
-    grid-template-columns: repeat(5, minmax(0, 1fr));
-  }
-  .player-rates button {
-    min-height: 2.4rem;
-  }
 }
 @container player (width < 17rem) {
   .playing-title {
@@ -540,12 +479,6 @@
     margin-top: 0.15rem;
     font-size: 0.8rem;
   }
-  .player-rates {
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-  }
-  .player-rates button:last-child {
-    grid-column: 2;
-  }
   .player-tools button {
     font-size: 0.72rem;
   }
@@ -554,13 +487,6 @@
   }
   .player-tools button:nth-child(2) {
     font-size: min(0.72rem, 4.35cqw);
-  }
-  .player-subpanel {
-    padding-block: 0.5rem;
-  }
-  .player-subpanel .button-sm {
-    min-height: 44px;
-    padding-inline: 0.55rem;
   }
 }
 @container strip (width < 22rem) {
@@ -702,14 +628,11 @@
   .player-scroll .playing {
     display: contents;
   }
-  .player-art,
-  .player-dialog .player-subpanel {
+  .player-art {
     flex: 1 0 10.5rem;
     order: 1;
     min-height: 0;
     min-width: 0;
-  }
-  .player-art {
     display: grid;
     place-items: center;
     container: art / size;
@@ -765,37 +688,6 @@
     width: 1.35rem;
     stroke-width: 1.8;
   }
-  .player-dialog .player-subpanel {
-    overflow: auto;
-    padding: 0.9rem;
-    border-radius: 1.2rem;
-    background: var(--paper);
-    border: 1px solid var(--glass-border-subtle);
-    box-shadow: var(--glass-shadow);
-  }
-  .player-dialog .player-option-title {
-    display: flex;
-  }
-  .player-dialog .player-subpanel .chapters {
-    gap: 0.625rem;
-    display: flex;
-    flex-direction: column;
-    min-height: 100%;
-    height: 100%;
-  }
-  .player-dialog .player-subpanel .chapter-scroll {
-    flex: 1;
-    min-height: 5rem;
-    max-height: none;
-    overscroll-behavior: auto;
-  }
-  .player-dialog .player-subpanel .player-rates {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 0.5rem;
-  }
-  .player-dialog .player-subpanel .player-rates button {
-    min-height: 2.8rem;
-  }
 }
 @media (width < 40rem) and (orientation: portrait) and (height < 44rem) {
   .player-dialog .player-scroll {
@@ -826,7 +718,6 @@
     min-width: 52px;
     min-height: 44px;
   }
-  .player-dialog .player-subpanel,
   .player-art {
     flex-basis: clamp(110px, 23dvh, 156px);
   }
@@ -837,59 +728,6 @@
   }
 }
 
-.player-option-title {
-  display: none;
-  margin: -0.4rem -0.25rem 0.6rem 0;
-  align-items: center;
-  justify-content: space-between;
-  gap: 0.5rem;
-  font-weight: 650;
-}
-.time-jump[open] .lucide-chevron-down {
-  transform: rotate(180deg);
-}
-.time-jump summary::-webkit-details-marker {
-  display: none;
-}
-.time-jump form input {
-  text-align: center;
-  padding-inline: 0.25rem;
-}
-.player-dialog .time-jump form > div {
-  min-width: 52px;
-}
-.player-dialog .time-jump form .glass-button {
-  flex: 1 1 66px;
-  min-height: 44px;
-  padding: 6px;
-}
-.bookmark-jumps {
-  max-height: 15rem;
-  overflow: auto;
-}
-.bookmark-jumps button:active {
-  background: var(--accent-soft);
-}
-@media (width < 40rem) and (orientation: portrait),
-  (orientation: landscape) and (30rem <= width < 72rem) and (height < 35rem) {
-  .timer-presets {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-  .timer-presets .glass-button:last-of-type {
-    grid-column: 1/-1;
-  }
-  .player-dialog .player-subpanel .button-sm {
-    min-height: 44px;
-  }
-  .player-dialog .player-subpanel .bookmark-jumps {
-    max-height: none;
-    overflow: visible;
-  }
-}
-
-/* In landscape the cover is also the tools area. The timeline and transport
-   keep their positions when a chapter list or timer replaces the artwork. */
 @media (orientation: landscape) and (30rem <= width < 72rem) and (height < 35rem) {
   .player-dialog .player-panel {
     padding-top: env(safe-area-inset-top);
@@ -898,8 +736,7 @@
     padding: 3px clamp(14px, 3vw, 36px);
     touch-action: auto;
   }
-  .player-header::before,
-  .player-dialog .player-panel.has-panel .player-art {
+  .player-header::before {
     display: none;
   }
   .player-dialog .player-header p {
@@ -920,7 +757,7 @@
     column-gap: clamp(14px, 4vw, 40px);
     padding: 0 clamp(16px, 4.5vw, 48px) 6px;
   }
-  .player-dialog :is(.player-art, .player-subpanel) {
+  .player-dialog .player-art {
     grid-area: 1 / 1;
     contain: size;
     min-height: 140px;
@@ -972,37 +809,6 @@
   .player-dialog .player-tools button svg {
     width: min(1.25rem, 21px);
     height: min(1.25rem, 21px);
-  }
-  .player-dialog .player-subpanel {
-    container: options / inline-size;
-    padding: 12px;
-    overscroll-behavior: contain;
-    border-radius: 1rem;
-  }
-  .player-dialog .player-option-title {
-    margin-bottom: 4px;
-  }
-  .player-dialog .player-more-actions {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-  .player-dialog .player-subpanel .player-rates {
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-  }
-  .player-dialog .player-subpanel .player-rates button {
-    min-height: 44px;
-  }
-  .player-dialog .player-subpanel .button-sm {
-    white-space: normal;
-    padding-inline: 5px;
-  }
-  @container options (width < 13rem) {
-    .player-dialog .player-subpanel .player-rates {
-      grid-template-columns: repeat(2, minmax(0, 1fr));
-    }
-    .player-dialog .player-more-actions,
-    .player-dialog .timer-presets {
-      grid-template-columns: minmax(0, 1fr);
-    }
   }
 }
 @media (orientation: landscape) and (30rem <= width < 72rem) and (height < 27rem) {
@@ -1192,12 +998,7 @@
     radial-gradient(ellipse at 100% 0, var(--ambient-b), transparent 72%),
     linear-gradient(180deg, var(--accent-soft), transparent);
 }
-.player-dialog .player-subpanel {
-  background: var(--glass-bg);
-  border-radius: 1.25rem;
-  backdrop-filter: blur(18px) saturate(155%);
-}
-.player-dialog .player-panel:not(.has-panel) .player-art .book-cover {
+.player-dialog .player-panel .player-art .book-cover {
   box-shadow:
     -1px 2px 4px #041e2056,
     0 15px 25px -10px #0714124a,
@@ -1212,7 +1013,7 @@
   .player-dialog .player-light {
     display: none;
   }
-  .player-dialog :is(.player-tools, .player-subpanel) {
+  .player-dialog .player-tools {
     background: var(--paper);
     backdrop-filter: none;
   }

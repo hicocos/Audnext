@@ -27,6 +27,7 @@ const adminPages = {
   feedback: () => import("@/pages/admin/AdminFeedbackPage").then((m) => ({ default: m.AdminFeedbackPage })),
   settings: () => import("@/pages/admin/AdminSettingsPage").then((m) => ({ default: m.AdminSettingsPage })),
   points: () => import("@/pages/admin/AdminPointsPage").then((m) => ({ default: m.AdminPointsPage })),
+  telegram: () => import("@/pages/admin/AdminTelegramPage").then((m) => ({ default: m.AdminTelegramPage })),
   geetest: () => import("@/pages/admin/AdminGeetestPage").then((m) => ({ default: m.AdminGeetestPage })),
   mail: () => import("@/pages/admin/AdminMailPage").then((m) => ({ default: m.AdminMailPage })),
   plugins: () => import("@/pages/admin/AdminPluginsPage").then((m) => ({ default: m.AdminPluginsPage })),

@@ -95,7 +95,7 @@ export function administration({ id, identity, empty }) {
   };
   const batchPath = "/admin/invites/batches/" + batch.batch_id;
   let issued = false;
-  const items = ["没有录音的书", "行记".repeat(90)].map((title, i) => ({
+  const items = ["没有音频的书", "行记".repeat(90)].map((title, i) => ({
     title,
     library_id: id(5),
     item_id: id(90 + i),
@@ -114,6 +114,13 @@ export function administration({ id, identity, empty }) {
     can_edit: true,
     missing_fields: [],
   }));
+  let firstScanInProgress = true;
+  let initialRootScan = false;
+  let automation = {
+    enabled: true, local_scans: true, debounce_seconds: 60, reconcile_seconds: null,
+    revision: 1, paused: false, worker_interval_seconds: 900,
+    cleanup: { pending_runs: 68, pending_entries: 11200000, oldest_ended_at: at },
+  };
   const unchanged = {
     job_id: id(68),
     library_id: id(3),
@@ -124,6 +131,27 @@ export function administration({ id, identity, empty }) {
     unchanged: true,
     progress: { processed: 0, total: 0, unit: "files" },
   };
+  let retryState;
+  const originalScan = () => ({
+    job_id: id(66), library_id: id(3), root_id: id(62), type: "scan", state: "failed",
+    submitted_at: at, started_at: at, ended_at: at, generation: 1, attempt_count: 1, max_attempts: 3,
+    newest_error_code: "COVERAGE_INTERRUPTED",
+    progress: { processed: 0, total: 0, unit: "files" },
+    scan_counts: { walked_entries: 40000, enumerated: 0, cache_hits: 0, probe_calls: 0, catalog_writes: 0 },
+    retry: retryState && { job_id: id(67), state: retryState },
+  });
+  const deferredScan = {
+    ...originalScan(), job_id: id(69), automatic: true, local_count: 2, state: "deferred",
+    newest_error_code: "SCAN_SOURCE_CHANGED",
+  };
+  const retryScan = () => ({
+    job_id: id(67), retry_of_job_id: id(66), library_id: id(3), root_id: id(62), type: "scan",
+    state: retryState, submitted_at: at, generation: 1, attempt_count: 1, max_attempts: 3,
+    progress: { processed: retryState === "succeeded" ? 170835 : 1000, total: 170835, unit: "files" },
+    scan_counts: {
+      walked_entries: 171208, enumerated: 170835, cache_hits: 170835, probe_calls: 0, catalog_writes: 0,
+    },
+  });
   const devices = [
     { device_id: identity.device.device_id, name: "手机", created_at: at, revoked_at: null },
     { device_id: id(41), name: "旧平板", created_at: at, revoked_at: at },
@@ -234,13 +262,37 @@ export function administration({ id, identity, empty }) {
         Object.assign(libraries[0], body);
         return reply({library_id: id(3), ...body});
       }
+      case "/admin/operations/scan-automation":
+        if (method === "PUT") {
+          assert.equal(body.revision, automation.revision);
+          automation = { ...automation, ...body, revision: automation.revision + 1 };
+        }
+        return reply(automation);
+      case "/admin/scan-directories": {
+        const path = query.get("path");
+        const cursor = query.get("cursor");
+        if (path) {
+          assert.equal(path, "长篇选集");
+          assert.equal(cursor, null);
+        }
+        if (cursor) assert.equal(cursor, "a".repeat(64) + ":目录 & +");
+        return reply({
+          path, base: "/audiobooks", absolute_path: path ? "/audiobooks/" + path : "/audiobooks",
+          pin: "b".repeat(64), overlap: null, audio_files: path ? 6416 : 0,
+          items: path ? [] : [{ name: cursor ? "长篇选集" : "目录 & +", overlap: null }],
+          truncated: !cursor && !path,
+          total_pages: path ? 0 : 2,
+          next_cursor: cursor || path ? null : "a".repeat(64) + ":目录 & +",
+        });
+      }
       case "/operations/libraries/" + id(3) + "/roots":
       case "/operations/libraries/" + id(4) + "/roots": {
         const library_id = path.split("/")[3];
         return reply({
           library_id,
           can_bind: true,
-          active_job: null,
+          automatic: automation.enabled,
+          active_job: initialRootScan && library_id === id(3) ? id(68) : null,
           items:
             library_id === id(4)
               ? []
@@ -248,25 +300,66 @@ export function administration({ id, identity, empty }) {
                   {
                     root_id: id(62),
                     path: "/audiobooks/books/" + "长目录".repeat(12),
-                    coverage: "complete",
+                    pending: initialRootScan ? null : {
+                      pending_paths: 17, pending_since: at, last_change_at: at,
+                      next_check_at: new Date(Date.now() + 60000).toISOString(), deferrals: 1,
+                    },
+                    coverage: initialRootScan ? "unknown" : "interrupted",
                     availability: "online",
                     configured_at: at,
-                    reconciled_at: at,
+                    reconciled_at: initialRootScan ? null : at,
                     item_count: 0,
                   },
                 ],
         });
       }
+      case "/jobs/" + id(69):
+        return reply(deferredScan);
       case "/jobs":
+        if (query.get("state") === "deferred") return reply({ ...empty, items: [deferredScan] });
+        if (query.get("state") === "failed")
+          return reply(retryState === "succeeded" ? empty : { ...empty, items: [originalScan()] });
+        if (retryState) return reply({ ...empty, items: [retryScan()] });
         return reply(query.get("hide_unchanged") === "true" ? empty : { ...empty, items: [unchanged] });
+      case "/jobs/" + id(66):
+        return reply(originalScan());
+      case "/jobs/" + id(66) + "/retry":
+        assert.equal(method, "POST");
+        retryState = "running";
+        return reply(retryScan(), 202);
+      case "/jobs/" + id(67):
+        return reply(retryScan());
       case "/jobs/" + id(68):
+        if (firstScanInProgress) {
+          return reply({
+            ...unchanged,
+            state: "running",
+            unchanged: false,
+            root_id: id(62),
+            generation: 1,
+            attempt_count: 1,
+            max_attempts: 3,
+            progress: { processed: 480, total: 170835, unit: "files" },
+            scan_counts: {
+              walked_entries: 210005, enumerated: 170835, cache_hits: 0, probe_calls: 480,
+              catalog_writes: 0, books: { available: 0, pending: 0, invalid: 0 },
+            },
+          });
+        }
         return reply({
           ...unchanged,
           root_id: id(62),
           generation: 1,
           attempt_count: 1,
           max_attempts: 3,
-          scan_counts: { enumerated: 2, cache_hits: 1, probe_calls: 1, catalog_writes: 0 },
+          scan_counts: {
+            walked_entries: 210005,
+            enumerated: 2,
+            cache_hits: 1,
+            probe_calls: 1,
+            catalog_writes: 0,
+            books: { available: 1, pending: 0, invalid: 1 },
+          },
         });
       case "/jobs/" + id(68) + "/attempts":
         return reply({
@@ -353,7 +446,8 @@ export function administration({ id, identity, empty }) {
     const box = await drawer.boundingBox();
     assert(box && box.x === 0 && box.y === 0 && box.height === 844 && box.width <= 264);
     const links = drawer.getByRole("link");
-    assert.equal(await links.count(), 13);
+    assert.equal(await links.count(), 14);
+    await drawer.getByRole("link", { name: "Telegram 绑定" }).waitFor();
     await drawer.getByRole("link", { name: "人机验证" }).waitFor();
     const first = await links.nth(0).boundingBox();
     const second = await links.nth(1).boundingBox();
@@ -456,6 +550,7 @@ export function administration({ id, identity, empty }) {
     await copy("复制选中链接", prefix + codes[1].code);
     await click("取消选择");
     await copy("复制第 3 个邀请码", codes[2].code);
+    await detail.locator('.toast-note[data-type="success"]').getByText("已复制", { exact: true }).waitFor();
     await page.evaluate(() => {
       window.denyClipboard = true;
     });
@@ -575,31 +670,31 @@ export function administration({ id, identity, empty }) {
     await text("reader");
 
     await go("admin/catalog");
-    await text("没有录音的书");
+    await text("没有音频的书");
     assert.equal(last("/operations/items").query.get("include_cover"), "true");
     assert.equal(last("/operations/items").query.get("library_id"), id(5));
     await page.setViewportSize({ width: 320, height: 720 });
     const bookSearch = page.getByRole("searchbox", { name: "搜索书名、作者、标签或编号" });
     await bookSearch.focus();
     assert.equal(await page.locator(".op-search .search-drops").count(), 0);
-    await bookSearch.fill("没有录音");
+    await bookSearch.fill("没有音频");
     await text("共 1 本");
     assert.ok((await bookSearch.boundingBox()).width > 100);
-    assert.equal(last("/operations/items").query.get("q"), "没有录音");
+    assert.equal(last("/operations/items").query.get("q"), "没有音频");
     assert.equal(last("/operations/items").query.get("library_id"), id(5));
     await bookSearch.fill("不存在的书名");
     await bookSearch.press("Enter");
     await page.getByText("当前书库中没有匹配的书目").waitFor();
     await click("清除筛选");
-    await text("没有录音的书");
+    await text("没有音频的书");
     assert.equal(await bookSearch.inputValue(), "");
     await bookSearch.fill(id(90));
     await bookSearch.press("Enter");
-    await dialog("没有录音的书").waitFor();
+    await dialog("没有音频的书").waitFor();
     await click("关闭弹窗");
-    await dialog("没有录音的书").waitFor({ state: "detached" });
+    await dialog("没有音频的书").waitFor({ state: "detached" });
     await bookSearch.fill("");
-    await text("没有录音的书");
+    await text("没有音频的书");
     console.log("✓ 小屏管理搜索、清除筛选与按编号直达书目");
     await click("多选");
     await click("选前 1 本");
@@ -611,11 +706,65 @@ export function administration({ id, identity, empty }) {
     await click("多选");
     await click("全选");
     await text("已选 1 本");
-    await check("优先已有馆藏，筛选无录音版本并多选", widths);
+    await check("优先已有馆藏，筛选无音频版本并多选", widths);
     await click("退出多选");
     await go("admin/jobs?library=" + id(4));
     await text("还没有绑定目录");
     assert.equal(await button("开始扫描").count(), 0);
+    await click("绑定目录");
+    const directoryPicker = dialog("绑定目录");
+    await directoryPicker.getByText("第 1 页，共 2 页", { exact: true }).waitFor({ state: "attached" });
+    await directoryPicker.getByRole("button", { name: "下一页" }).click();
+    await directoryPicker.getByText("第 2 页，共 2 页", { exact: true }).waitFor({ state: "attached" });
+    await directoryPicker.getByText("长篇选集", { exact: true }).waitFor();
+    await directoryPicker.getByRole("button", { name: "上一页" }).click();
+    await directoryPicker.getByText("目录 & +", { exact: true }).waitFor();
+    await directoryPicker.getByRole("button", { name: "下一页" }).click();
+    await directoryPicker.getByText("长篇选集", { exact: true }).click();
+    await directoryPicker.getByText(/本层共 6416 个音频文件/).waitFor();
+    assert.equal(await directoryPicker.getByRole("navigation", { name: "目录分页" }).count(), 0);
+    await directoryPicker.getByRole("button", { name: "上级目录" }).click();
+    await directoryPicker.getByText("目录 & +", { exact: true }).waitFor();
+    await directoryPicker.getByRole("button", { name: "取消" }).click();
+    await directoryPicker.waitFor({ state: "detached" });
+    console.log("✓ 目录翻页、特殊字符、音频统计和返回上层");
+    await page.getByLabel("目标书库", { exact: true }).selectOption(id(3));
+    await button("开始扫描").waitFor();
+    await text("上次扫描中断");
+    await page.getByText(/等待文件稳定，最早/).waitFor();
+    await page.getByRole("button", { name: /自动扫描设置/ }).click();
+    const auto = dialog("自动扫描设置");
+    const quiet = auto.getByLabel("文件稳定等待时间（秒）");
+    assert.equal(await quiet.inputValue(), "60");
+    await auto.getByText(/68 份待清理/).waitFor();
+    await check("自动扫描开关、等待时间和临时清单", widths);
+    await quiet.fill("0");
+    assert.ok(await button("保存自动扫描设置").isDisabled());
+    await quiet.fill("90");
+    await auto.getByLabel("完整核对间隔（秒）").fill("1800");
+    await auto.getByRole("switch", { name: "优先扫描变动的书目" }).click();
+    await click("保存自动扫描设置");
+    await auto.waitFor({ state: "detached" });
+    assert.deepEqual(last("/admin/operations/scan-automation").body, {
+      enabled: true, local_scans: false, revision: 1, debounce_seconds: 90, reconcile_seconds: 1800,
+    });
+    await page.getByRole("button", { name: /自动扫描设置/ }).click();
+    assert.equal(await quiet.inputValue(), "90");
+    await auto.getByRole("button", { name: "恢复默认值" }).click();
+    assert.equal(await quiet.inputValue(), "60");
+    await click("保存自动扫描设置");
+    await auto.waitFor({ state: "detached" });
+    assert.equal(automation.reconcile_seconds, null);
+    assert.equal(automation.local_scans, true);
+    initialRootScan = true;
+    await page.getByLabel("目标书库", { exact: true }).selectOption(id(4));
+    await text("还没有绑定目录");
+    await page.getByLabel("目标书库", { exact: true }).selectOption(id(3));
+    await button("查看扫描进度").waitFor();
+    await page.getByText(/首次扫描尚未完成.*0 条入库记录/).waitFor();
+    initialRootScan = false;
+    await page.getByLabel("目标书库", { exact: true }).selectOption(id(4));
+    await text("还没有绑定目录");
     await page.getByLabel("目标书库", { exact: true }).selectOption(id(3));
     await button("开始扫描").waitFor();
     assert.doesNotMatch(
@@ -633,6 +782,7 @@ export function administration({ id, identity, empty }) {
     await example.click();
     await text("三体{张三}/");
     await text("0001 科学边界.mp3");
+    await page.getByText(/刘慈欣著、张三演播/).waitFor();
     await text("cover.jpg");
     await text("desc.txt");
     await check("书库识别优先级与目录示例", widths);
@@ -661,12 +811,57 @@ export function administration({ id, identity, empty }) {
     await path.click();
     assert(entries("/jobs").every((call) => call.method === "GET"));
     await page.locator(".job-entry").first().click();
+    await text("正在核对音轨，每本书核对完成后就会入库。");
+    assert.equal(await page.locator("progress").first().getAttribute("max"), "170835");
+    await check("大书库首本核对进度", widths);
+    firstScanInProgress = false;
+    await page.getByRole("dialog").getByRole("button", { name: "刷新", exact: true }).click();
+    await text("已遍历 210,005 个目录项");
+    await text("完成，有异常");
+    await text("请展开下方执行记录查看异常原因。");
     await click("执行记录与诊断");
     const cause = page.getByText("音频未通过检测，请检查文件格式与完整性");
     await cause.waitFor();
     await cause.click();
     await text("PROBE_REJECTED");
     await check("扫描文件显示中文原因，可展开原始错误码", widths);
+    await click("关闭弹窗");
+
+    await go("admin/jobs?state=deferred");
+    await page.locator(".job-entry").getByText("已延后", { exact: true }).click();
+    await text("延后原因");
+    await text("本次只核对 2 处变动，不更新整个目录的覆盖状态。");
+    assert.equal(await button("重试任务").count(), 0);
+    await check("局部扫描变动后延迟核对，保留原任务详情", widths);
+    await click("关闭弹窗");
+    await page.getByRole("button", { name: /删除任务记录 自动局部扫描/ }).waitFor();
+    await go("admin/jobs?state=failed");
+    const entry = page.locator(".job-entry");
+    await entry.getByText("已遍历 40,000 项").click();
+    await text("已遍历 40,000 个目录项，尚未开始处理音频");
+    assert.doesNotMatch(await dialog("书库扫描").innerText(), /0 \/ 0 个文件/);
+    await click("重试任务");
+    await button("查看原任务").waitFor();
+    await click("关闭弹窗");
+    await entry.getByText("重试中").click();
+    await button("查看重试进度").waitFor();
+    assert.equal(await button("重试任务").count(), 0);
+    await click("关闭弹窗");
+    await text("有任务在进行中，列表每 8 秒自动更新。");
+    retryState = "succeeded";
+    await text("当前筛选条件下没有任务");
+    await go("admin/jobs");
+    await entry.getByText("重试成功").click();
+    await click("查看原任务");
+    await text("重试已成功");
+    await text("原任务失败原因");
+    await dialog("书库扫描").getByText(/核对扫描时的目录项上限/).click();
+    await text("COVERAGE_INTERRUPTED");
+    assert.equal(await button("重试任务").count(), 0);
+    await check("重试成功后收起原失败记录，仍可查看原始错误", widths);
+    await click("查看重试结果");
+    await dialog("书库扫描").getByText("重试成功", { exact: true }).waitFor();
+    assert.equal(entries("/jobs/" + id(66) + "/retry").length, 1);
     await click("关闭弹窗");
 
     await testCleanupSlide(page);

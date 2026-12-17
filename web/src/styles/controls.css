@@ -244,32 +244,19 @@ input[type="password"]::-ms-reveal {
   .refresh-action[data-action="success"] .button-face {
     transform: translateY(-4px) scale(0.95);
   }
-  .save-heart > i {
-    position: absolute;
-    inset: -0.5rem;
-    pointer-events: none;
-    opacity: 0;
-    background: repeating-conic-gradient(currentColor 0deg 7deg, transparent 7deg 60deg);
-    mask: radial-gradient(transparent 48%, #000 50% 63%, transparent 65%);
-    transform: scale(1.15);
-    transition:
-      opacity 175ms 75ms ease-out,
-      transform 270ms var(--ease-out);
-    @starting-style {
-      opacity: 0.88;
-      transform: scale(0.55);
-    }
-  }
   .save-heart[data-pop] svg {
-    animation: favorite-pop 260ms var(--ease-out);
+    animation: favorite-pop 320ms ease-out;
   }
 }
 @keyframes favorite-pop {
   0% {
-    transform: scale(0.84);
+    transform: scale(0.9);
   }
-  45% {
-    transform: scale(1.22);
+  40% {
+    transform: scale(1.14);
+  }
+  72% {
+    transform: scale(0.98);
   }
   100% {
     transform: scale(1);

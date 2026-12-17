@@ -28,14 +28,14 @@ python3 /opt/audiobook/deploy/ops/abs-export.py \
 }
 ```
 
-使用本地迁移角色的 `AB_MIGRATE_DATABASE_URL_FILE`、目标 `AB_MEDIA_DIR` 和当前发布使用的 `AB_FFPROBE`。首次运行须完成[当前版本的迁移及角色授权](../deploy/README.md#升级到-0049)，并确认正常服务就绪。
+使用本地迁移角色的 `AB_MIGRATE_DATABASE_URL_FILE`、目标 `AB_MEDIA_DIR` 和当前发布使用的 `AB_FFPROBE`。首次运行须完成[当前版本的迁移及角色授权](../deploy/README.md#升级到-0057)，并确认正常服务就绪。
 
 ```bash
 /opt/audiobook/bin/audiobook-api abs-import preview bundle.json mapping.json plan.json
 /opt/audiobook/bin/audiobook-api abs-import apply bundle.json mapping.json plan.json "$(cat /proc/sys/kernel/random/uuid)"
 ```
 
-导出包、映射和计划均须为常规文件，每个文件上限为 64 MiB。预览会检查计划大小，超限时缩小导出批次再试。新计划文件仅供属主读写，请妥善保管。执行时每本书都会重新核对账号绑定和当前书库授权。预览后的撤权会阻止该账号的个人记录写入。
+导出包、映射和计划均须为常规文件。读取时同步计算整份文件的 SHA-256，预览按书写入目标目录下的临时文件，完成后才以指定名称发布，不覆盖已有计划。输入数据结构和当前书目的报告仍需内存，请给迁移进程和计划文件预留空间。新计划文件仅供属主读写，请妥善保管。执行时每本书都会重新核对账号绑定和当前书库授权。预览后的撤权会阻止该账号的个人记录写入。
 
 预览以逐书只读事务读取目标映射及个人记录，并读取、核对源文件大小和 SHA-256。它把预计新增、复用、更新、冲突、跳过和失败写进新建的计划文件。提交绑定文件摘要、书库映射、媒体存储 UUID、原条目映射、媒体内容、有序轨道路径及目标中的来源元数据版本。每本书在正式写入前做受限 FFprobe 和快照校验，可能新增预览无法判断的探测失败。执行用 JSON 行输出每个对象的处理和每批结果。检查 `abs_import_batch.state` 和退出码，两者分别为 `complete`/0 或 `partial`/1。初始化错误同样退出 1。中断后，PostgreSQL 可能暂存 `running`，下次获得导入作业锁的执行将其登记为 `interrupted`。
 
@@ -43,7 +43,7 @@ python3 /opt/audiobook/deploy/ops/abs-export.py \
 
 ## 已有导入记录的兼容性
 
-从 0028 升级时，按[部署指南](../deploy/README.md#升级到-0049)完成迁移和授权。0029 会按已有记录补齐轨道路径。若 ABS 音轨已改名但旧记录中缺少新名称，请先在 ABS 重新扫描，再导出并重新预览。旧计划也需要重新生成。
+从 0028 升级时，按[部署指南](../deploy/README.md#升级到-0057)完成迁移和授权。0029 会按已有记录补齐轨道路径。若 ABS 音轨已改名但旧记录中缺少新名称，请先在 ABS 重新扫描，再导出并重新预览。旧计划也需要重新生成。
 
 ### 已发布媒体时间轴
 
@@ -67,7 +67,7 @@ v28 与 v29 对半毫秒的换算可能生成不同的章界，也可能因源�
 | --- | --- | --- |
 | 书库及文件夹 | `library.id`、`folder.id`、`library.lastScan`、显式库和盘根映射 | `name`、`fullPath`、`lastScanVersion`、`addedAt` 用于审阅输入。目标库名称、权限及配置由平台维护。 |
 | 书目与媒体 | `id`、`media.id`、`libraryId`、`folderId`、`relPath`、`isFile`、`isMissing`、`isInvalid`、有序轨道、内容 SHA-256 与大小、章节 | `oldLibraryItemId` 仅留源证据。封面、排除轨、电子书、播客及 ABS 内部 inode 或标签缓存不属于该格式。已有目标快照在源失联时继续可用。 |
-| 书目元数据 | `title`、`description`、作者/演播者/系列名称及 `tags`。目标人工覆盖和隐藏策略优先。 | 来源作者/系列 UUID、系列 `sequence`、`subtitle`、`publisher`、`language`、`isbn`、`asin`、`publishedYear`、`publishedDate`、`explicit`、`abridged` 无已验证等价导入语义，留源证据。 |
+| 书目元数据 | `title`、`description`、作者/演播者/系列名称及 `tags`。目标人工覆盖和隐藏策略优先。 | 来源作者/系列 UUID、系列 `sequence`、`subtitle` 和 `explicit` 仅保留作来源记录。导出工具会排除出版字段的值。 |
 | 轨道和章节 | `index`、`startOffset`、`duration`、`metadata.relPath`、`metadata.size`，章节 `start`、`end`、`title` | 章节 `id` 和轨道标识在新平台重新生成。来源轨道 `title` 留作上下文，流号和轨道标签取目标 FFprobe 结果。格式识别失败、原始 ADTS AAC 或时长不一致进入对象失败结果。 |
 | 用户 | `id`、`type`、`isActive`、显式本地用户 UUID | `username` 用于查对，无自动绑定。凭据、会话、设备、邮箱、管理员身份及来源权限不进入目标账号。摘除账号时删除已导入私有收据并保留绑定墓碑。 |
 | 进度 | 进度 ID、复合来源键、`currentTime`、`isFinished`、`lastUpdate`，以 `duration` 核对采样时间轴 | `progress` 为 ABS 比例，`startedAt`、`finishedAt` 为来源时间，`hideFromContinueListening`、`ebookLocation`、`ebookProgress`、`episodeId` 属于不同规则或媒体类型。目标接收时刻与来源更新时间分别保存。 |
@@ -76,6 +76,6 @@ v28 与 v29 对半毫秒的换算可能生成不同的章界，也可能因源�
 
 进度和书签读取输入 JSON 数字的十进制值，转为整数毫秒，恰好半毫秒时向上取整。预览、落库和碰撞判断使用同一换算。日期戳直接使用来源 epoch 毫秒。用原轨偏移识别所在轨并把轨内毫秒转到对应目标轨，结束位置取整书末尾。每轨允许 FFprobe 与 ABS 的时长相差至多 100 ms，超出界限需重新识别时间轴。该容差用于容器报告差异，例如锁定版 ABS 样本把 15 秒、23 秒 MP3 按整数秒呈现，Debian FFprobe 保留 MP3 帧填充。续播点与完成状态分别写入，收听时长只采用独立历史字段。
 
-媒体身份按源实例、书目 UUID、媒体 UUID 与有序内容/时间轴指纹确认。文件夹移动和同一书内的轨道改名均追加有序路径沿革。内容与时间轴相同时复用原版本，同名不同来源 ID 各自独立。ABS 元数据编辑可以保持扫描时间不变。事务核对预览时记录的来源元数据版本，发现新提交时保留新值并返回 `SOURCE_METADATA_CHANGED_SINCE_PREVIEW`。换版保留旧快照和旧位置；正常播放仅在唯一的轨道字节、流号、长度和时长均相符时提交映射后的起点，否则提示重新选位置。换版时保留已写入的原位置。在已有导入版本发生变化以后，ABS 新位置记录的写入时版本无法证明，这类新进度和书签需人工处理。预览和执行报告对应的处置原因。导入把音频读取按部署限制分批，每批最多 10,000 本，每本的轨数上限由 `AB_SCAN_MAX_TRACKS` 设置，默认 4,096 轨，每个数据库对象独立提交。每份包最多显式绑定 64 个账号，每本书单次最多写入 512 条个人记录，超出预算报告对应用户并保留已完成对象。
+媒体身份按源实例、书目 UUID、媒体 UUID 与有序内容/时间轴指纹确认。文件夹移动和同一书内的轨道改名均追加有序路径沿革。内容与时间轴相同时复用原版本，同名不同来源 ID 各自独立。ABS 元数据编辑可以保持扫描时间不变。事务核对预览时记录的来源元数据版本，发现新提交时保留新值并返回 `SOURCE_METADATA_CHANGED_SINCE_PREVIEW`。换版保留旧快照和旧位置；正常播放仅在唯一的轨道字节、流号、长度和时长均相符时提交映射后的起点，否则提示重新选位置。换版时保留已写入的原位置。在已有导入版本发生变化以后，ABS 新位置记录的写入时版本无法证明，这类新进度和书签需人工处理。预览和执行报告对应的处置原因。导出按来源返回的总数逐页读取，遇到重复条目、总数改变或提前空页会提示重新导出。每包书目、书库和账号数量默认不设业务上限。每本的轨数默认不设上限，可通过 `AB_SCAN_MAX_TRACKS` 指定正数。每个数据库对象独立提交，个人记录超过 512 条会在同一事务中继续分批处理，已有本地记录与权限校验仍然生效。
 
 现场导入前用受控副本预览并确认用户映射。来源版本存疑的精确位置需要人工核对。

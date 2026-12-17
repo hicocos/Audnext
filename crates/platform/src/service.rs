@@ -47,17 +47,30 @@ pub async fn serve(runtime: Runtime, listener: TcpListener, origin: Option<Strin
     } else {
         None
     };
-    let routes = http::router(runtime.clone(), origin)?;
+    let routes = http::router(runtime.clone(), origin.clone())?;
     let mut sigterm = signal(SignalKind::terminate()).context("register SIGTERM handler")?;
     let mut sigint = signal(SignalKind::interrupt()).context("register SIGINT handler")?;
     let (stop, shutdown) = watch::channel(false);
     let mut tasks = JoinSet::new();
-    if service == "worker" {
+    if let Some(origin) = origin {
+        supervise(
+            &mut tasks,
+            "Telegram bot",
+            http::telegram::run(runtime.clone(), origin, stop.subscribe()),
+        );
+    } else {
         supervise(
             &mut tasks,
             "scanner",
             crate::scan::run(runtime.clone(), stop.subscribe()),
         );
+        if runtime.config().thumbnail_prebuild {
+            supervise(
+                &mut tasks,
+                "cover thumbnails",
+                crate::thumbnails::worker::run(runtime.clone(), stop.subscribe()),
+            );
+        }
         supervise(
             &mut tasks,
             "derived media",

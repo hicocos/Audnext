@@ -156,10 +156,27 @@ def upgrade(work, env, sql):
     assert {row.split("|")[1] for row in before.splitlines()} == {
         "faulted", "uninstalled", "unknown", "installed"}
     api = BIN / "audiobook-api"
-    run(api, "migrate", env=env)
+    # 0049 changed only the existing view. 0050 adds source tables that
+    # require the same grant step as a Compose upgrade.
+    run(api, "migrate", "--through", "49", env=env)
     assert sql(query, "-U", "ab_api") == before
+    run(api, "migrate", "--through", "50", env=env)
+    check_release_ledger(sql, 50)
+    sql("""
+        INSERT INTO users(username,password_hash) VALUES ('upgrade','$argon2id$unusable');
+        INSERT INTO user_collections(user_id,collection_id,name,item_ids,revision)
+        SELECT user_id,gen_random_uuid(),'旧书单',
+            ARRAY(SELECT md5(n::text)::uuid FROM generate_series(100,1,-1) n),9
+        FROM users WHERE username='upgrade';
+    """)
+    collection = "SELECT user_id,collection_id,name,item_ids,revision FROM user_collections"
+    saved = sql(collection)
+    assert saved and sql("SELECT cardinality(item_ids) FROM user_collections") == "100"
     run(api, "migrate", env=env)
     grant_roles(sql)
+    assert saved == sql(collection)
+    assert sql("UPDATE user_collections SET item_ids=array_append(item_ids,gen_random_uuid()) "
+               "RETURNING cardinality(item_ids)") == "101"
     assert sql(query, "-U", "ab_api") == before
     keyed = (REPO / "crates/platform/queries/page_snapshot.sql").read_text()
     assert sql(f"SELECT i.version_id,snapshot.state FROM media_versions i {keyed} "

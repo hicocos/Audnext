@@ -2,7 +2,7 @@ import { Waveform } from "@/components/Waveform";
 import { historyScope, rememberQuery } from "@/lib/searchHistory";
 import { RefreshButton } from "@/components/glass";
 import { useListeningRefresh } from "@/hooks/useListeningRefresh";
-import { lazy, Suspense, useLayoutEffect, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Link, useNavigate } from "react-router";
 import { ArrowRight, AudioLines, BookOpen, ChevronRight, Pause, Play, Repeat2, Search } from "lucide-react";
 import { useApp } from "@/contexts/AppContext";
@@ -14,11 +14,17 @@ import type { Book, BookDetail, LibraryHome, Page, RecentItem } from "@/lib/type
 import { BookCover, GlassButton } from "@/components/glass";
 import { BookCard, ShelfLoading } from "@/components/BookCard";
 import { FavoriteButton } from "@/components/book/FavoriteButton";
+import { SynopsisPreview } from "@/components/book/Synopsis";
 import { Announcement } from "@/components/SiteInfo";
 import { EmptyState, LibraryState, LoadError } from "@/components/ReaderState";
 import { ShelfRail } from "@/components/ShelfRail";
 import { ErrorBoundary } from "@/components/ErrorBoundary";
+import { ReaderAppLinks } from "@/components/book/ReaderAppLinks";
 import "@/styles/home.css";
+
+const SHELF_SIZE = 12;
+// Reserve a candidate for the spotlight so removing it still leaves a full grid.
+const HOME_BOOK_LIMIT = SHELF_SIZE + 1;
 
 const SearchExplorer = lazy(() =>
   import("@/components/SearchExplorer").then((m) => ({ default: m.SearchExplorer })),
@@ -83,7 +89,7 @@ function Home() {
   const { allowed, params } = useLibraryScope();
   const scope = params.size ? "&" + params : "";
   const home = useAccountData<LibraryHome>(
-    allowed ? "/me/library-home" + (params.size ? "?" + params : "") : null,
+    allowed ? "/me/library-home?recent_limit=" + HOME_BOOK_LIMIT + scope : null,
   );
   const recent = useAccountData<Page<RecentItem>>(
     allowed ? "/me/continue?limit=10&preview=true" + scope : null,
@@ -94,7 +100,7 @@ function Home() {
   // A catalog can contain visible records before the first media import.
   const fallback = useAccountData<Page<Book>>(
     data?.counts.readable_items && !data.recently_added.length
-      ? "/items?cards=true&limit=13&sort=title" + scope
+      ? "/items?cards=true&limit=" + HOME_BOOK_LIMIT + "&sort=title" + scope
       : null,
   );
   const books = data?.recently_added.length ? data.recently_added : fallback.data?.items || [];
@@ -112,7 +118,8 @@ function Home() {
   const choosing = recent.loading && !recent.data;
   const pick = choosing ? undefined : candidates[index];
   const detail = useAccountData<BookDetail>(pick ? "/items/" + pick.item_id : null);
-  const shelf = choosing ? [] : books.filter((b) => b.item_id !== pick?.item_id).slice(0, 12);
+  const shelf = choosing ? [] : books.filter((b) => b.item_id !== pick?.item_id).slice(0, SHELF_SIZE);
+  const shelfTitle = data?.recently_added.length ? "最近入库" : "馆藏书目";
   const retry = () => {
     home.reload();
     recent.reload();
@@ -227,9 +234,9 @@ function Home() {
             )
           )}
           {shelf.length > 0 ? (
-            <section aria-label={data?.recently_added.length ? "最近入藏" : "馆藏书目"}>
+            <section aria-label={shelfTitle}>
               <div className="shelf-heading">
-                <h2>{data?.recently_added.length ? "最近入藏" : "馆藏书目"}</h2>
+                <h2>{shelfTitle}</h2>
                 <Link to="/reader/catalog" className="text-link">
                   全部 {data?.counts.readable_items.toLocaleString("zh-CN")} 本
                   <ArrowRight size={15} />
@@ -250,7 +257,7 @@ function Home() {
               </div>
             </section>
           ) : choosing || (home.loading && !home.data) || (fallback.loading && !fallback.data) ? (
-            <ShelfLoading count={12} />
+            <ShelfLoading count={SHELF_SIZE} />
           ) : (
             !pick &&
             !error && (
@@ -261,7 +268,7 @@ function Home() {
                     <ArrowRight size={15} />
                   </Link>
                 ) : (
-                  <p>新书入藏后将在这里显示。</p>
+                  <p>新书入库后将在这里显示。</p>
                 )}
               </EmptyState>
             )
@@ -294,6 +301,12 @@ function Spotlight({
 }) {
   const { site } = useApp();
   const player = usePlayer();
+  const previousPlayback = useRef(site?.web_playback);
+  useEffect(() => {
+    // Re-read the book grant after a restriction is removed while Home is open.
+    if (previousPlayback.current === false && site?.web_playback) reload();
+    previousPlayback.current = site?.web_playback;
+  }, [site?.web_playback, reload]);
   const preview = "preview" in item ? item.preview : undefined;
   const url = "/reader/book/" + item.item_id;
   const same =
@@ -302,6 +315,23 @@ function Spotlight({
   const pause = same && player.isPlaying;
   const unavailable = book && playbackBlock(book, site);
   const playable = book && !unavailable;
+  const notice =
+    site &&
+    !site.maintenance &&
+    !site.web_playback &&
+    book?.availability === "available" &&
+    book.timeline?.tracks?.length
+      ? site.media_notice
+      : undefined;
+  const app =
+    notice?.home_action === "app" &&
+    (notice.open_url || notice.download_url || notice.ios_url || notice.android_url);
+  const detailsButton = (
+    <Link to={url} className="glass-button button-tinted button-md">
+      <BookOpen size={16} />
+      查看详情
+    </Link>
+  );
   const position = same ? player.position : "position" in item ? item.position : null;
   const matches = book
     ? position?.media_version_id === book.timeline?.media_version_id
@@ -332,7 +362,9 @@ function Spotlight({
       <div className="spot-summary">
         <div className="spot-edition">
           <span className="edition-mark" />
-          <span className="truncate">{resume ? "继续收听" : "随便听听"}</span>
+          <span className="truncate">
+            {notice ? (resume ? "最近收听" : "推荐书目") : resume ? "继续收听" : "随便听听"}
+          </span>
           {onNext && (
             <button type="button" onClick={onNext} title="换一本" aria-label="换一本">
               <Repeat2 size={16} />
@@ -347,7 +379,7 @@ function Spotlight({
           {authors && <span title={authors}>{authors} 著</span>}
           {narrators && <span title={narrators}>{narrators} 演播</span>}
           {book && total >= 1000 && <span className="spot-time">{formatClock(total)}</span>}
-          {unavailable === "暂无录音" && <span>暂无录音</span>}
+          {unavailable === "暂无音频" && <span>暂无音频</span>}
         </div>
         {resume || (!book && !error && position && preview?.version_matches !== false) ? (
           <div className="spot-progress" aria-hidden={!resume || undefined}>
@@ -357,7 +389,7 @@ function Spotlight({
             <p>{resume ? `已听 ${formatClock(current)} / ${formatClock(total)}` : "确认收听位置…"}</p>
           </div>
         ) : book?.description ? (
-          <p className="spot-description">{book.description}</p>
+          <SynopsisPreview text={book.description} />
         ) : null}
         {error && (
           <button type="button" className="text-xs text-[var(--danger)]" onClick={reload}>
@@ -379,11 +411,10 @@ function Spotlight({
             {pause ? <Pause size={15} fill="currentColor" /> : <Play size={15} fill="currentColor" />}
             {pause ? "暂停播放" : resume ? "继续收听" : "开始收听"}
           </GlassButton>
+        ) : app && notice ? (
+          <ReaderAppLinks notice={notice} itemId={item.item_id} primaryOnly fallback={detailsButton} />
         ) : (
-          <Link to={url} className="glass-button button-tinted button-md">
-            <BookOpen size={16} />
-            查看详情
-          </Link>
+          detailsButton
         )}
         {book && (
           <FavoriteButton

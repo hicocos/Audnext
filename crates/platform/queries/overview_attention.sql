@@ -7,6 +7,10 @@ CROSS JOIN LATERAL (
         WHEN $2 = 'unbound' THEN (NOT EXISTS (
             SELECT FROM library_roots r WHERE r.library_id = l.library_id AND r.detached_at IS NULL
         ))::int
+        WHEN $2 = 'waiting' THEN (
+            SELECT count(*) FROM library_roots r JOIN scan_change_status c USING(root_id)
+            WHERE r.library_id=l.library_id AND r.detached_at IS NULL
+        )
         WHEN $2 IN ('interrupted', 'offline') THEN (
             SELECT count(*) FROM library_roots r WHERE r.library_id = l.library_id AND r.detached_at IS NULL
               AND CASE WHEN $2 = 'offline' THEN r.availability = 'offline' ELSE r.scan_coverage = 'interrupted' END

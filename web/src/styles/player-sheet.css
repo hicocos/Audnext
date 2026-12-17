@@ -1,0 +1,347 @@
+/* Keep the player's layout intact. The dialog already follows the visual
+   viewport when a keyboard opens, so the layer can anchor to its edges. */
+.player-sheet-layer {
+  container: sheet-viewport / size;
+  position: absolute;
+  z-index: 2;
+  inset: 0;
+  display: flex;
+  align-items: end;
+  justify-content: center;
+  overflow: clip;
+  padding-top: max(2.75rem, env(safe-area-inset-top, 0px));
+  overscroll-behavior: contain;
+}
+.player-sheet-shade {
+  position: absolute;
+  inset: 0;
+  background: rgb(5 23 25 / 32%);
+  animation: player-dim 220ms ease-out;
+  touch-action: pinch-zoom;
+}
+[data-theme="dark"] .player-sheet-shade {
+  background: rgb(0 8 10 / 54%);
+}
+.player-sheet {
+  --sheet-bg: color-mix(in srgb, var(--paper) 85%, var(--canvas-bg));
+  container: sheet / inline-size;
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  width: min(100%, 38rem);
+  max-height: 100%;
+  padding-bottom: max(1rem, env(safe-area-inset-bottom, 0px));
+  overflow: hidden;
+  border-radius: 1.625rem 1.625rem 0 0;
+  background: var(--sheet-bg);
+  box-shadow:
+    0 -8px 40px -8px rgb(3 23 25 / 18%),
+    inset 0 1px var(--rim);
+  outline: none;
+  animation: player-rise 280ms var(--ease-drawer);
+}
+@media (prefers-reduced-transparency: no-preference) and (prefers-contrast: no-preference) {
+  .player-sheet-shade {
+    -webkit-backdrop-filter: blur(2px);
+    backdrop-filter: blur(2px);
+  }
+}
+@keyframes player-rise {
+  from {
+    transform: translate3d(0, 100%, 0);
+  }
+}
+@keyframes player-dim {
+  from {
+    opacity: 0;
+  }
+}
+.player-sheet-grip,
+.player-option-title {
+  flex: none;
+  touch-action: pan-x pinch-zoom;
+  cursor: grab;
+  user-select: none;
+  -webkit-user-select: none;
+}
+.player-sheet-grip {
+  display: grid;
+  place-items: center;
+  height: 24px;
+}
+.player-sheet-grip::after {
+  content: "";
+  width: 40px;
+  height: 4px;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--ink-secondary) 28%, transparent);
+}
+.player-subpanel {
+  padding-inline: max(clamp(14px, 5vw, 1.5rem), env(safe-area-inset-left, 0px))
+    max(clamp(14px, 5vw, 1.5rem), env(safe-area-inset-right, 0px));
+  padding-bottom: 6px;
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  scroll-padding-block: 8px;
+  scrollbar-width: thin;
+}
+.player-option-title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  min-height: 44px;
+  gap: 6px;
+  font-size: 1.125rem;
+  font-weight: 700;
+}
+.player-option-title .glass-button.button-icon {
+  width: 44px;
+  height: 44px;
+  min-width: 44px;
+  min-height: 44px;
+  flex: none;
+  border-radius: 50%;
+  background: var(--glass-bg-subtle);
+}
+@media (hover: hover) and (pointer: fine) {
+  .player-option-title .glass-button.button-icon:hover {
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+}
+.player-subpanel :is(.button-sm, .button-md, summary, .bookmark-jumps button) {
+  min-height: 44px;
+}
+.player-more > .player-option-title,
+.player-bookmark > .player-option-title {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--sheet-bg);
+  margin-bottom: 0.875rem;
+}
+.player-bookmark,
+.player-more {
+  scroll-padding-top: 52px;
+}
+.player-bookmark .bookmark-jumps button {
+  padding-block: 0.5rem;
+  border-radius: 8px;
+}
+.player-chapters {
+  --directory-height: min(74dvh, 44rem);
+  display: flex;
+  flex-direction: column;
+  /* Only the chapter rows scroll. Keep the header and filter in place. */
+  overflow: clip;
+  max-height: var(--directory-height);
+}
+.player-chapters:has(.chapter-filter) {
+  height: var(--directory-height);
+}
+.player-chapters .chapters {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 0.875rem;
+  min-height: 0;
+  flex: auto;
+}
+.player-chapters .player-option-title {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto 44px;
+}
+.player-chapters .player-option-title > h2 {
+  display: flex;
+  flex-wrap: wrap;
+  align-content: center;
+  align-items: center;
+  column-gap: 0.375rem;
+  min-height: 44px;
+  line-height: 1.3;
+  font-weight: 700;
+}
+.player-chapters .player-option-title h2 > span {
+  margin-left: 0;
+}
+.player-chapters .player-option-title > .button-icon {
+  grid-column: 3;
+  grid-row: 1;
+}
+@container chapters (width < 23rem) {
+  .player-chapters .chapter-jump {
+    padding-inline: 4px;
+    gap: 2px;
+  }
+  .player-chapters .player-option-title > h2 {
+    font-size: min(1.125rem, 5cqw);
+  }
+}
+@container chapters (width < 20rem) or (width < 320px) {
+  .player-chapters .player-option-title > h2 {
+    grid-column: 1 / 3;
+    font-size: 1.125rem;
+  }
+  .player-chapters .player-option-title > div {
+    grid-row: 2;
+    grid-column: 1 / -1;
+    justify-content: space-between;
+  }
+}
+.player-chapters .chapter-scroll {
+  flex: auto;
+  max-height: none;
+  min-height: 0;
+  /* ChapterList maintains the playback position across resizes. */
+  overflow-anchor: none;
+  overscroll-behavior-y: none;
+}
+.player-chapters .chapter {
+  min-height: max(50px, 3.25rem);
+}
+@media (height < 32rem) {
+  .player-sheet-layer {
+    padding-top: max(12px, env(safe-area-inset-top, 0px));
+  }
+  .player-sheet {
+    padding-bottom: max(6px, env(safe-area-inset-bottom, 0px));
+  }
+}
+@container sheet-viewport (height < 470px) {
+  .player-sheet-grip {
+    height: 18px;
+  }
+  .player-chapters .chapters {
+    gap: 6px;
+  }
+}
+@container sheet-viewport (height < 380px) {
+  .player-chapters {
+    --directory-height: 100cqh;
+  }
+}
+@container sheet-viewport (height < 280px) {
+  .player-chapters .chapter {
+    min-height: 44px;
+    padding-block: 6px;
+  }
+  .player-dialog .player-sheet input:not([type="range"], .minute-value input) {
+    min-height: 44px;
+    padding-block: 6px;
+  }
+  .player-more > .player-option-title,
+  .player-bookmark > .player-option-title {
+    margin-bottom: 6px;
+  }
+  .player-bookmark > form .button-tinted {
+    min-height: 44px;
+    padding-block: 6px;
+  }
+}
+/* The keyboard may shrink either the visual viewport or the page itself. */
+@container sheet-viewport (height < 260px) {
+  .player-chapters .chapter-filter > .button-icon {
+    min-width: 44px;
+    min-height: 44px;
+    width: 44px;
+    height: 44px;
+  }
+  .player-chapters .player-option-title > h2:has(+ div) {
+    display: none;
+  }
+  .player-chapters .player-option-title > div {
+    grid-column: 1 / 3;
+    grid-row: 1;
+    justify-content: space-between;
+  }
+}
+@container sheet-viewport (height < 184px) {
+  .player-chapters .chapters:has(.chapter-filter) {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-rows: auto minmax(0, 1fr);
+  }
+  .player-chapters .chapter-filter {
+    grid-area: 1 / 1;
+  }
+  .player-chapters .chapters:has(.chapter-filter) .player-option-title {
+    display: flex;
+    align-self: center;
+  }
+  .player-chapters .chapters:has(.chapter-filter) h2 {
+    display: none;
+  }
+  .player-chapters .chapters > :is(.chapter-scroll, p) {
+    grid-column: 1 / -1;
+  }
+}
+@container sheet-viewport (height < 184px) and (width < 480px) {
+  /* The group picker can replace both arrows. Clearing the search also
+     returns to the playing chapter, so keep just one reset control. */
+  .player-chapters .player-option-title > div > button,
+  .player-chapters .chapter-filter:has(.chapter-clear) > button {
+    display: none;
+  }
+  .player-chapters .chapter-jump {
+    min-width: 44px;
+    justify-content: center;
+    font-size: 14px;
+  }
+  .player-chapters .chapter-filter input {
+    padding-inline: 8px;
+    text-overflow: ellipsis;
+  }
+  .player-chapters .chapter-filter:has(.chapter-clear) input {
+    padding-right: 44px;
+  }
+}
+.player-dialog[data-keyboard] .player-sheet-layer {
+  padding-top: env(safe-area-inset-top, 0px);
+}
+.player-dialog[data-keyboard] .player-sheet {
+  padding-bottom: 6px;
+}
+
+.player-more-actions {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 0.5rem;
+}
+.player-more-actions button {
+  min-width: 0;
+  white-space: normal;
+  padding-inline: 0.5rem;
+  border-radius: 999px;
+}
+@container sheet (width < 35rem) {
+  .player-more-actions {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+@container sheet (width < 16rem) {
+  .player-more-actions {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+.time-jump[open] .lucide-chevron-down {
+  transform: rotate(180deg);
+}
+.time-jump summary::-webkit-details-marker {
+  display: none;
+}
+.time-jump form input {
+  text-align: center;
+  padding-inline: 0.25rem;
+}
+.player-dialog .time-jump form > div {
+  min-width: 52px;
+}
+.player-dialog .time-jump form .glass-button {
+  flex: 1 1 66px;
+  min-height: 44px;
+  padding: 6px;
+}
+.bookmark-jumps button:active {
+  background: var(--accent-soft);
+}

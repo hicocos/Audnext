@@ -2,6 +2,7 @@
 """Read the locked ABS 2.38.0 audiobook API into a credential-free migration bundle."""
 import argparse
 import http.client
+import itertools
 import json
 from pathlib import Path
 import sys
@@ -24,10 +25,11 @@ def request(origin, route, token=None, *, method="GET", body=None, expected=200)
     try:
         connection.request(method, route, json.dumps(body) if body is not None else None, headers)
         response = connection.getresponse()
-        data = response.read(16 * 1024**2 + 1)
-        if response.status != expected or len(data) > 16 * 1024**2:
-            raise ValueError(f"{method} {route}: status {response.status}, {len(data)} bytes")
-        return json.loads(data) if data and response.getheader("Content-Type", "").startswith("application/json") else None
+        if response.status != expected:
+            raise ValueError(f"{method} {route}: status {response.status}")
+        if not response.getheader("Content-Type", "").startswith("application/json"):
+            return None
+        return json.load(response)
     finally:
         connection.close()
 
@@ -42,18 +44,25 @@ def ident(value):
 
 def paged(get, route, key, *, limit="limit"):
     separator = "&" if "?" in route else "?"
-    result = []
-    for page in range(101):
+    total = None
+    seen = set()
+    for page in itertools.count():
         raw = get(f"{route}{separator}{limit}=100&page={page}")
         rows = raw[key]
-        result.extend(rows)
-        if len(result) >= raw["total"]:
-            if len(result) != raw["total"]:
+        if total is None:
+            total = raw["total"]
+        if not isinstance(total, int) or total < 0 or raw["total"] != total:
+            raise ValueError("source changed during pagination")
+        for row in rows:
+            value = row["id"]
+            if value in seen or len(seen) >= total:
                 raise ValueError("source changed during pagination")
-            return result
+            seen.add(value)
+            yield row
+        if len(seen) == total:
+            return
         if not rows:
-            break
-    raise ValueError("source pagination incomplete or above limit")
+            raise ValueError("source pagination incomplete")
 
 
 class Projection:
@@ -88,8 +97,8 @@ def book(raw, project):
     meta = media["metadata"]
     item["media"]["metadata"] = project.record(
         "bookMetadata", meta,
-        "title subtitle description narrators publisher language isbn asin publishedYear publishedDate explicit abridged authors series",
-        "subtitle publisher language isbn asin publishedYear publishedDate explicit abridged")
+        "title subtitle description narrators explicit authors series",
+        "subtitle explicit")
     for key in ("authors", "series"):
         item["media"]["metadata"][key] = [
             project.record(key, row, "id name sequence", "id sequence") for row in meta.get(key, [])]
@@ -125,8 +134,6 @@ def export(origin, token, instance, libraries=()):
             items.append(book(get(f"/api/items/{ident(item['id'])}?expanded=1"), project))
     if not catalog or (wanted and wanted != {row["id"] for row in catalog}):
         raise ValueError("selected audiobook library is absent")
-    if len(items) > 10000:
-        raise ValueError("too many books in one bundle")
     item_ids = {row["id"] for row in items}
     media_ids = {row["media"]["id"] for row in items}
     users = []

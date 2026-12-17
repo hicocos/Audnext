@@ -16,10 +16,10 @@ use uuid::Uuid;
 use crate::scan::files::Stamp;
 
 const MAX_ACTIVE: usize = 2;
-// A single archive can span 10,000 files. Allocate on demand, leaving room
-// for active streams without invalidating the front of a long manifest.
+// Baseline capacity for concurrent streams. A larger published archive
+// can reserve a working set for its own verification interval below.
 const MEMO_SLOTS: usize = 16_384;
-const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+const MAX_FILE_BYTES: u64 = crate::pg::catalog::MAX_SAFE as u64;
 const BUFFER_BYTES: usize = 128 * 1024;
 const WAIT: Duration = Duration::from_millis(750);
 const HASH_DEADLINE: Duration = Duration::from_secs(120);
@@ -55,6 +55,7 @@ struct State {
     memo: HashMap<Uuid, Memo>,
     checked: BTreeSet<(Instant, Uuid)>,
     active: HashMap<Uuid, Flight>,
+    archive: Option<(Instant, usize)>,
 }
 
 impl State {
@@ -83,9 +84,19 @@ impl State {
         }
         self.checked.insert((checked, file));
         // A hit never extends the verification interval.
-        if self.memo.len() > MEMO_SLOTS
-            && let Some((_, oldest)) = self.checked.pop_first()
+        let capacity = self
+            .archive
+            .filter(|(at, _)| at.elapsed() < RECHECK)
+            .map_or(MEMO_SLOTS, |(_, files)| MEMO_SLOTS.saturating_add(files));
+        while self.memo.len() > capacity
+            || self
+                .checked
+                .first()
+                .is_some_and(|(at, _)| at.elapsed() >= RECHECK)
         {
+            let Some((_, oldest)) = self.checked.pop_first() else {
+                break;
+            };
             self.memo.remove(&oldest);
         }
     }
@@ -106,6 +117,19 @@ struct Reservation {
 }
 
 impl Verifier {
+    /// A full pass must not evict the beginning of the same archive before
+    /// a retry can finish. This is a size hint, not a preallocation. Only
+    /// actual verification results consume slots, and hits never extend TTL.
+    pub(crate) fn note_archive(&self, files: usize) {
+        let mut state = self.0.lock().unwrap();
+        if state
+            .archive
+            .is_none_or(|(at, previous)| at.elapsed() >= RECHECK || previous <= files)
+        {
+            state.archive = Some((Instant::now(), files));
+        }
+    }
+
     /// Batch metadata reads and cold hashes on one blocking thread. Share the
     /// same reservations as playback. On contention, a slow page or any fault,
     /// the caller uses the per-file path to wait or report the affected file.
@@ -261,9 +285,10 @@ fn verify(path: &Path, key: &Key, size: u64) -> io::Result<Check> {
     let started = Instant::now();
     let mut digest = Sha256::new();
     let mut remaining = size;
+    let deadline = HASH_DEADLINE + Duration::from_secs(size / (8 * 1024 * 1024));
     let mut buffer = vec![0; size.min(BUFFER_BYTES as u64) as usize];
     while remaining != 0 {
-        if started.elapsed() >= HASH_DEADLINE {
+        if started.elapsed() >= deadline {
             return Ok(Check::Pending);
         }
         let len = remaining.min(BUFFER_BYTES as u64) as usize;

@@ -139,6 +139,9 @@ export function AdminOverviewPage() {
     report.reload();
     void refreshSite();
   };
+  useVisibleRefresh(!auto && !!data?.scan_roots.waiting && !detail && pause === null, () => {
+    if (!loading) operations.reload();
+  }, 6000);
   useVisibleRefresh(auto && !detail && pause === null, () => {
     if (!updating && !document.querySelector("dialog[open]")) reload();
   });

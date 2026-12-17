@@ -1,10 +1,11 @@
+import { TrailPager } from "@/components/Pager";
 import { useState } from "react";
 import { Link } from "react-router";
 import { ChevronRight } from "lucide-react";
 import { useAccountData } from "@/hooks/useAccountData";
 import { formatFullDateTime } from "@/lib/format";
 import type { Invite, InviteRedemption } from "@/lib/types";
-import { GlassButton, InfoCallout } from "@/components/glass";
+import { InfoCallout } from "@/components/glass";
 import { PageLoading } from "@/components/layout/PageOutlet";
 
 export function RedemptionLog({ invite }: { invite: Invite }) {
@@ -14,6 +15,7 @@ export function RedemptionLog({ invite }: { invite: Invite }) {
   const { data, loading, error, reload } = useAccountData<{
     items: InviteRedemption[];
     next_after: string | null;
+    total_pages?: number;
   }>(path);
   return (
     <div className="space-y-4 text-sm">
@@ -50,12 +52,14 @@ export function RedemptionLog({ invite }: { invite: Invite }) {
         ) : (
           <p className="text-[var(--ink-muted)]">近 180 天没有领取记录。</p>
         ))}
-      <div className="flex flex-wrap gap-2">
-        {trail.length > 0 && <GlassButton onClick={() => setTrail(trail.slice(0, -1))}>上一页</GlassButton>}
-        {data?.next_after && (
-          <GlassButton onClick={() => setTrail([...trail, data.next_after!])}>下一页</GlassButton>
-        )}
-      </div>
+      <TrailPager
+        label="领取记录翻页"
+        trail={trail}
+        setTrail={setTrail}
+        busy={loading}
+        next={data?.next_after}
+        total={data?.total_pages}
+      />
     </div>
   );
 }

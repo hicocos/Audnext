@@ -47,19 +47,19 @@ pub enum Task {
 }
 
 #[derive(Serialize, sqlx::FromRow)]
-struct Progress {
-    day: NaiveDate,
-    checked_in: bool,
-    streak: i32,
-    listened_ms: i64,
-    week: Vec<i32>,
-    listening_claimed: bool,
+pub(crate) struct Progress {
+    pub(crate) day: NaiveDate,
+    pub(crate) checked_in: bool,
+    pub(crate) streak: i32,
+    pub(crate) listened_ms: i64,
+    pub(crate) week: Vec<i32>,
+    pub(crate) listening_claimed: bool,
     listening_days: i64,
 }
 
 // A day is the same for every device. Offline intervals count when the server
 // accepts them. Seeking, imported progress and hiding history cannot earn points.
-async fn progress(
+pub(crate) async fn progress(
     conn: &mut PgConnection,
     user: Uuid,
     now: Option<DateTime<Utc>>,

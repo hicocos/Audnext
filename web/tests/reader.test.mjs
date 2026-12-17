@@ -14,7 +14,14 @@ import {
   normalizeInvite,
   QUEUE_COLLECTION_ID,
 } from "../src/lib/format.ts";
-import { bookLink, chapterIndexAt, chapterTargetAt, positionAt, sharedPosition } from "../src/lib/position.ts";
+import {
+  bookLink,
+  chapterIndexAt,
+  chapterProgressAt,
+  chapterTargetAt,
+  positionAt,
+  sharedPosition,
+} from "../src/lib/position.ts";
 import { seekAudio } from "../src/lib/mediaSeek.ts";
 
 const item = "00000000-0000-4000-8000-000000000001";
@@ -57,7 +64,7 @@ test("目录只传有效筛选字段，保留书库范围与不透明游标", ()
   );
 });
 
-test("书目卡片和收听状态、录音筛选只接受约定值", () => {
+test("书目卡片和收听状态、音频筛选只接受约定值", () => {
   const params = (q) => catalogQuery(new URLSearchParams(q), new URLSearchParams());
   const selection = params("listening=not_started&has_audio=false&cards=false");
   assert.equal(selection.params.get("cards"), "true");
@@ -65,8 +72,9 @@ test("书目卡片和收听状态、录音筛选只接受约定值", () => {
   assert.equal(selection.params.get("listening"), "not_started");
   assert.deepEqual(
     selection.filters.map((f) => f.label),
-    ["暂无录音", "未听"],
+    ["暂无音频", "未听"],
   );
+  assert.deepEqual(params("has_audio=true").filters, [{ field: "has_audio", label: "有音频" }]);
   for (const key of ["constructor", "all", "none", "falsey"]) {
     assert.equal(params({ listening: key, has_audio: key }).filters.length, 0);
   }
@@ -80,7 +88,7 @@ test("卷序需要系列，拼写容错只用于 6 到 32 个拉丁字母", () =
   for (const s of ["Aurora", "A".repeat(32)]) assert(availableSorts(s, false).includes("approximate"));
 });
 
-test("只有当前可收听版本提供播放入口，空录音和空音轨均可浏览", () => {
+test("只有当前可收听版本提供播放入口，没有音频版本或音轨的书也能浏览", () => {
   const book = {
     media_version_id: version,
     availability: "available",
@@ -90,9 +98,9 @@ test("只有当前可收听版本提供播放入口，空录音和空音轨均�
   assert.equal(playbackBlock(book, site), "");
   assert.match(playbackBlock(book, { ...site, maintenance: true }), /维护/);
   assert.match(playbackBlock(book, { ...site, web_playback: false }), /网页播放/);
-  assert.match(playbackBlock({ ...book, timeline: null, media_version_id: null }, site), /暂无录音/);
-  assert.match(playbackBlock({ ...book, timeline: { ...timeline, tracks: null } }, site), /暂无录音/);
-  assert.match(playbackBlock({ ...book, timeline: null, permissions: { play: false } }, site), /暂无录音/);
+  assert.match(playbackBlock({ ...book, timeline: null, media_version_id: null }, site), /暂无音频/);
+  assert.match(playbackBlock({ ...book, timeline: { ...timeline, tracks: null } }, site), /暂无音频/);
+  assert.match(playbackBlock({ ...book, timeline: null, permissions: { play: false } }, site), /暂无音频/);
   assert.match(playbackBlock({ ...book, permissions: { play: false } }, site), /权限/);
   assert.match(
     playbackBlock({ ...book, availability: "unavailable", status_reason: "root_offline" }, site),
@@ -102,7 +110,7 @@ test("只有当前可收听版本提供播放入口，空录音和空音轨均�
   assert(playbackBlock(book, null));
 });
 
-test("分享只携带书目、录音版本和准确位置，拒绝越界、重复和过期位置", () => {
+test("分享只携带书目、音频版本和准确位置，拒绝越界、重复和过期位置", () => {
   const page = new URL("https://example.invalid/app/?q=private#invite=private");
   assert.equal(bookLink(page, item), "https://example.invalid/app/#/reader/book/" + item);
   const link = bookLink(page, item, positionAt(timeline, 46_028));
@@ -211,7 +219,48 @@ test("无内嵌章节时使用音轨，新章节可以跨轨", () => {
   assert.deepEqual(sections({ ...timeline, tracks: null }), []);
 });
 
-test("书单保存携带可见旧成员与修订，追加冲突后仅重试一次", async () => {
+test("长书的单集进度保留毫秒精度，拖动仅在选中章节内定位", () => {
+  const chapters = [
+    { start_ms: 54_693_960, end_ms: 55_294_848 },
+    { start_ms: 55_294_848, end_ms: 55_804_680 },
+    { start_ms: 55_804_680, end_ms: 56_334_120 },
+  ];
+  const at = (ms) => chapterProgressAt(chapters, ms, 1_022_793_120);
+  const current = at(55_676_848);
+  assert.equal(current.chapter, chapters[1]);
+  assert.equal(current.elapsedMs, 382_000);
+  assert.equal(current.durationMs, 509_832);
+  assert.equal(current.toBookMs(current.elapsedMs), 55_676_848);
+  assert.equal(current.toBookMs(-5000), 55_294_848);
+  assert.equal(current.toBookMs(current.durationMs), 55_804_679);
+  assert.equal(at(55_804_680).chapter, chapters[2]);
+  assert.equal(at(55_804_680).elapsedMs, 0);
+});
+
+test("章节可跨音轨，空白区沿用全书进度，书尾保留末章时长", () => {
+  const chapters = [
+    { start_ms: 1000, end_ms: 60_000 },
+    { start_ms: 61_000, end_ms: timeline.duration_ms },
+  ];
+  const at = (ms) => chapterProgressAt(chapters, ms, timeline.duration_ms);
+  const crossTrack = at(46_028);
+  assert.equal(crossTrack.elapsedMs, 45_028);
+  assert.equal(crossTrack.durationMs, 59_000);
+  assert.equal(positionAt(timeline, crossTrack.toBookMs(50_000)).track_ms, 4972);
+  for (const ms of [0, 60_999]) {
+    assert.equal(at(ms).chapter, undefined);
+    assert.equal(at(ms).elapsedMs, ms);
+    assert.equal(at(ms).durationMs, timeline.duration_ms);
+    assert.equal(at(ms).toBookMs(5000), 5000);
+  }
+  const end = at(timeline.duration_ms);
+  assert.equal(end.chapter, chapters[1]);
+  assert.equal(end.elapsedMs, 31_056);
+  assert.equal(end.durationMs, end.elapsedMs);
+  assert.equal(end.toBookMs(50_000), timeline.duration_ms);
+});
+
+test("书单追加只提交变更与修订，冲突后仅重试一次", async () => {
   const original = { collection_id: QUEUE_COLLECTION_ID, name: null, revision: 1, items: [{ item_id: "a" }] };
   const writes = [];
   const request = async (path, method, body, key) => {
@@ -231,8 +280,8 @@ test("书单保存携带可见旧成员与修订，追加冲突后仅重试一�
   assert.deepEqual(writes[1].body, {
     name: null,
     expected_revision: 2,
-    base_item_ids: ["a", "b"],
-    item_ids: ["a", "b", item],
+    base_item_ids: [],
+    item_ids: [item],
   });
   assert.notEqual(writes[0].key, writes[1].key);
   assert.equal(await appendBook(request, QUEUE_COLLECTION_ID, "b"), false);
@@ -255,14 +304,13 @@ test("书单保存携带可见旧成员与修订，追加冲突后仅重试一�
     appendBook(async () => ({ items: [] }), item, track),
     /已删除/,
   );
-  await assert.rejects(
-    appendBook(
-      async () => ({ items: [{ ...original, items: Array(100).fill({ item_id: "a" }) }] }),
-      QUEUE_COLLECTION_ID,
-      item,
-    ),
-    /100/,
-  );
+  const many = Array.from({ length: 100 }, (_, n) => ({ item_id: "b" + n }));
+  assert.equal(await appendBook(async (_, method, body) => {
+    if (!method) return { items: [{ ...original, items: many }] };
+    assert.deepEqual(body.item_ids, [item]);
+    assert.deepEqual(body.base_item_ids, []);
+    return { revision: 2 };
+  }, QUEUE_COLLECTION_ID, item), true);
   await saveCollection(request, original, [], "重命名");
   assert.deepEqual(writes.at(-1).body.item_ids, []);
 });
@@ -392,21 +440,47 @@ test("批量选书保留点击顺序，去掉已有和重复项，冲突后与�
   };
   assert.equal(await appendBooks(request, "list", ["A", "X", "D", "B", "A"]), 2);
   assert.deepEqual(written, [
-    ["X", "A", "D", "B"],
-    ["X", "D", "A", "B"],
+    ["A", "D", "B"],
+    ["A", "B"],
   ]);
   assert.equal(await appendBooks(request, "list", ["D"]), 0);
   assert.equal(written.length, 2);
-  await assert.rejects(
-    appendBooks(
-      request,
-      "list",
-      Array.from({ length: 99 }, (_, i) => String(i)),
-    ),
-    /最多/,
-  );
+  const books = Array.from({ length: 199 }, (_, i) => String(i));
+  assert.equal(await appendBooks(request, "list", books), 199);
+  assert.deepEqual(written.at(-1), books);
 });
-test("队列跳过无录音或无权播放的书，列表删除正在播放的书后不擅自续播", () => {
+
+test("长书单分批追加，过大的请求自动拆分，改名、移除与交换只提交变化项", async () => {
+  const ids = Array.from({ length: 6416 }, (_, i) => "id" + i);
+  const source = { collection_id: "list", name: "读书", revision: 4, items: ids.map(item_id => ({ item_id })) };
+  let rev = source.revision;
+  const saved = [];
+  const request = async (path, method, body) => {
+    if (!method) return { items: [source] };
+    if (body.item_ids.length > 250) throw new ApiError(413, "BODY_TOO_LARGE", "请求过大");
+    assert.equal(body.expected_revision, rev);
+    assert.deepEqual(body.base_item_ids, []);
+    saved.push(...body.item_ids);
+    return { revision: ++rev };
+  };
+  const more = ids.map(id => "more-" + id);
+  assert.equal(await appendBooks(request, "list", [ids[0], ...more, ids[1]]), more.length);
+  assert.deepEqual(saved, more);
+  const changes = [];
+  const submit = async (_, method, body) => changes.push([body.base_item_ids, body.item_ids]);
+  await saveCollection(submit, source, ids, "重命名");
+  await saveCollection(submit, source, ids.filter((_, i) => i !== 50));
+  const swapped = ids.slice();
+  [swapped[49], swapped[50]] = [swapped[50], swapped[49]];
+  await saveCollection(submit, source, swapped);
+  assert.deepEqual(changes, [
+    [[], []],
+    [[ids[50]], []],
+    [[ids[49], ids[50]], [ids[50], ids[49]]],
+  ]);
+});
+
+test("队列跳过无音频或无权播放的书，列表删除正在播放的书后不擅自续播", () => {
   const items = [false, true, false, true].map((playable, i) => ({
     item_id: "book" + i,
     preview: { playable },

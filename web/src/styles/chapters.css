@@ -6,6 +6,9 @@
   gap: 0.875rem;
 }
 .chapter-scroll {
+  /* Keep the absolutely positioned screen-reader labels inside the list's
+     scroll area. Otherwise the last row also expands the enclosing sheet. */
+  position: relative;
   overflow-y: auto;
   overscroll-behavior: contain;
   max-height: min(45dvh, 30rem);

@@ -13,6 +13,7 @@ import {
   MessageSquare,
   RefreshCw,
   ShieldAlert,
+  Timer,
   Unplug,
   type LucideIcon,
 } from "lucide-react";
@@ -27,11 +28,12 @@ export const issueNames = {
   playback: "播放故障",
   invalid: "无效条目",
   missing: "文件缺失",
-  unrecorded: "暂无录音",
+  unrecorded: "暂无音频",
   ready: "待审核书目",
   unbound: "未绑定入库目录",
   offline: "目录离线",
   interrupted: "扫描中断",
+  waiting: "等待扫描的目录",
 };
 export type Issue = keyof typeof issueNames;
 export type Detail = Issue | Diagnostic | "queue" | "live";
@@ -109,6 +111,9 @@ function attentionRows(data: AdminOverview) {
     });
   add(content.ready, BookOpenCheck, "本新书待审核", "去审核", "ready", false);
   add(roots.unbound ?? 0, FolderPlus, "座书库未绑定目录", "去绑定", "unbound", false);
+  const scanner = data.scan_automation;
+  const paused = data.paused || !data.worker_claiming || scanner?.enabled === false || scanner?.worker_interval_seconds === 0;
+  add(roots.waiting ?? 0, Timer, paused ? "个目录保留待扫变动" : "个目录等待文件稳定", "查看进度", "waiting", false);
   return rows;
 }
 
@@ -117,7 +122,7 @@ export function Attention({ data, open }: { data: AdminOverview; open: (key: Det
   const rows = attentionRows(data);
   if (!rows.length) return null;
   return (
-    <section className="desk-attention" aria-label="待处理事项">
+    <section className="desk-attention" data-waiting={rows.every((row) => row.detail === "waiting") || undefined} aria-label="待处理事项">
       <div>
         {rows
           .slice(0, expanded ? rows.length : 2)

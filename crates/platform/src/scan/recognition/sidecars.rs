@@ -6,6 +6,7 @@ mod opf;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File},
+    io::{self, BufRead, BufReader, Read},
     os::fd::AsRawFd,
     path::{Path, PathBuf},
 };
@@ -38,6 +39,45 @@ struct Source {
     data: Metadata,
     chapters: Option<Vec<Chapter>>,
     invalid_chapters: bool,
+}
+
+// The directory credits are explicit roles. Artist / AlbumArtist and
+// Composer are only fallbacks, even when the album title comes from tags.
+// Resolve them after reading the probe cache so a rescan or move suffices.
+fn resolve_audio_credits(tags: &mut Fields, folder: &Fields, layers: &[(&str, Source)]) {
+    if folder.narrators.is_some() {
+        tags.narrators = None;
+    }
+    if folder.authors.is_some() {
+        tags.authors = None;
+        return;
+    }
+
+    // Without an author directory, exclude known cast members from a mixed
+    // Artist list. Keep explicit double credits and uncorroborated tags intact.
+    let Some(artists) = &mut tags.authors else {
+        return;
+    };
+    let cast: BTreeSet<_> = layers
+        .iter()
+        .flat_map(|(_, s)| s.data.fields.narrators.iter().flatten())
+        .map(|name| catalog::normalized(name))
+        .collect();
+    if cast.is_empty() {
+        return;
+    }
+    artists.retain(|name| {
+        let key = catalog::normalized(name);
+        // Compare whole names, including the last name in "甲、乙等".
+        !cast.contains(&key)
+            && !key
+                .strip_suffix("等人")
+                .or_else(|| key.strip_suffix('等'))
+                .is_some_and(|base| cast.contains(base.trim_end()))
+    });
+    if artists.is_empty() {
+        tags.authors = None;
+    }
 }
 
 #[derive(Default)]
@@ -139,19 +179,27 @@ impl Sidecars {
     }
 
     fn load(&mut self, root: &File, path: &Path, source: &'static str, limit: usize) -> Result<()> {
-        let max_bytes = match source {
-            "abs_metadata" => 4 * 1024 * 1024,
-            "opf" => 1024 * 1024,
-            _ => 65_536,
+        let file = match files::relative(root, path, false) {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                self.stamps.push((path.to_owned(), None));
+                return Ok(());
+            }
+            Err(e) => return Err(e.into()),
         };
-        let file = files::read_small(root, path, max_bytes)?;
-        self.stamps
-            .push((path.to_owned(), file.as_ref().map(|f| f.stamp.clone())));
-        let Some(file) = file else { return Ok(()) };
-        let parsed = std::str::from_utf8(&file.bytes)
-            .ok()
-            .map(|s| s.trim_start_matches('\u{feff}'))
-            .and_then(|s| parse(source, s, limit));
+        // A chapter file scales with book length. Decode directly from the
+        // pinned file, never from a second copy of the whole JSON document.
+        let stamp = Stamp::from(file.metadata()?);
+        let mut reader = BufReader::new((&file).take(stamp.size()));
+        if reader.fill_buf()?.starts_with(b"\xef\xbb\xbf") {
+            reader.consume(3);
+        }
+        let parsed = parse(source, reader, limit)?;
+        ensure!(
+            stamp == Stamp::from(file.metadata()?),
+            "sidecar changed while reading"
+        );
+        self.stamps.push((path.to_owned(), Some(stamp)));
         if let Some(layer) = parsed.filter(|l| l.data.fields.valid()) {
             self.layers.push((source, layer));
         } else {
@@ -204,7 +252,8 @@ impl Sidecars {
             .iter()
             .rev()
             .find_map(|(_, layer)| layer.data.fields.title.as_deref());
-        let (tags, duration) = super::audio::timeline(prior_title, known, prepared, limit)?;
+        let (mut tags, duration) = super::audio::timeline(prior_title, known, prepared, limit)?;
+        resolve_audio_credits(&mut tags.fields, &prepared.metadata.fields, &self.layers);
         self.layers.insert(
             at,
             (
@@ -250,33 +299,91 @@ impl Sidecars {
     }
 }
 
-fn parse(source: &str, value: &str, limit: usize) -> Option<Source> {
+fn parse(source: &str, mut reader: impl BufRead, limit: usize) -> Result<Option<Source>> {
     let mut layer = Source::default();
-    match source {
-        "sidecar" => {
-            let native: Native = serde_json::from_str(value).ok()?;
-            layer.data.fields = native.metadata;
-            layer.chapters = native.chapters;
-        }
-        "abs_metadata" => return abs_json::parse(value, limit),
-        "desc_txt" => layer.data.fields.description = text(value, 8192).map(Some),
-        "reader_txt" => layer.data.fields.narrators = value.lines().next().and_then(names),
-        "nfo" => layer.data = nfo(value),
-        "opf" => layer.data = opf::parse(value)?,
-        _ => return None,
+    if matches!(source, "sidecar" | "abs_metadata") {
+        let decoded = if source == "sidecar" {
+            serde_json::from_reader::<_, Native>(reader).map(|native| {
+                layer.data.fields = native.metadata;
+                layer.chapters = native.chapters;
+                layer
+            })
+        } else {
+            abs_json::read(reader, limit)
+        };
+        return match decoded {
+            Ok(value) => Ok(Some(value)),
+            Err(error) if error.is_io() => Err(error.into()),
+            Err(_) => Ok(None),
+        };
     }
-    Some(layer)
+    match source {
+        "desc_txt" | "reader_txt" => {
+            let Some(value) = text_prefix(&mut reader, source == "reader_txt")? else {
+                return Ok(None);
+            };
+            if source == "desc_txt" {
+                layer.data.fields.description = text(&value, 8192).map(Some);
+            } else {
+                layer.data.fields.narrators = names(&value);
+            }
+        }
+        "nfo" => {
+            let Some(data) = nfo(reader)? else {
+                return Ok(None);
+            };
+            layer.data = data;
+        }
+        "opf" => {
+            let Some(opf) = opf::read(reader)? else {
+                return Ok(None);
+            };
+            layer.data = opf;
+        }
+        _ => return Ok(None),
+    }
+    Ok(Some(layer))
 }
 
-fn nfo(value: &str) -> Metadata {
+// Only a field prefix can reach the catalog (8192 characters for descriptions).
+// Skip the tail of an unusually long NFO line before reading the next field.
+fn text_prefix(reader: &mut impl BufRead, line: bool) -> io::Result<Option<String>> {
+    const PREFIX: u64 = 64 * 1024;
+    let mut bytes = Vec::new();
+    let mut bounded = reader.take(PREFIX);
+    if line {
+        bounded.read_until(b'\n', &mut bytes)?;
+    } else {
+        bounded.read_to_end(&mut bytes)?;
+    }
+    let clipped = bounded.limit() == 0 && !reader.fill_buf()?.is_empty();
+    if clipped && line && !bytes.ends_with(b"\n") {
+        reader.skip_until(b'\n')?;
+    }
+    if let Err(error) = std::str::from_utf8(&bytes) {
+        if !clipped || error.error_len().is_some() {
+            return Ok(None);
+        }
+        bytes.truncate(error.valid_up_to());
+    }
+    Ok(String::from_utf8(bytes).ok())
+}
+
+fn nfo(mut reader: impl BufRead) -> Result<Option<Metadata>> {
     let mut data = Metadata::default();
-    let mut lines = value.lines();
     let mut collection = None;
     let mut number = None;
     let mut tags = None;
-    while let Some(line) = lines.next() {
+    while !reader.fill_buf()?.is_empty() {
+        let Some(line) = text_prefix(&mut reader, true)? else {
+            return Ok(None);
+        };
         if line.trim().eq_ignore_ascii_case("book description") {
-            let description = lines
+            let Some(raw) = text_prefix(&mut reader, false)? else {
+                return Ok(None);
+            };
+            let description = raw
+                .lines()
                 .filter(|line| !line.trim().chars().all(|c| c == '=') || line.is_empty())
                 .collect::<Vec<_>>()
                 .join("\n");
@@ -298,36 +405,18 @@ fn nfo(value: &str) -> Metadata {
             }
             "author" => data.fields.authors = nonempty(list(value.split(','), 256)),
             "narrator" | "read by" => data.fields.narrators = nonempty(list(value.split(','), 256)),
-            "series name" => collection = Some(value),
-            "position in series" => number = Some(value),
+            "series name" => collection = Some(value.to_owned()),
+            "position in series" => number = Some(value.to_owned()),
             "genre" => genres(&mut data, list(value.split(','), 128)),
             "tags" => tags = nonempty(list(value.split(','), 128)),
-            "publisher" => data.bibliography.publisher = text(value, 256),
-            "isbn" | "isbn-10" | "isbn-13" => data.bibliography.isbn = text(value, 64),
-            "asin" => data.bibliography.asin = text(value, 64),
-            "language" | "lang" => data.bibliography.language = text(value, 64),
-            "unabridged" => data.bibliography.abridged = Some(!value.eq_ignore_ascii_case("yes")),
-            "abridged" => data.bibliography.abridged = Some(!value.eq_ignore_ascii_case("no")),
-            "copyright"
-            | "audible.com release"
-            | "audiobook copyright"
-            | "recording copyright"
-            | "book copyright"
-            | "release date"
-            | "date" => {
-                data.bibliography.published_year = value
-                    .split(|c: char| !c.is_ascii_digit())
-                    .rfind(|s| s.len() == 4)
-                    .map(str::to_owned)
-            }
             _ => {}
         }
     }
     if let Some(name) = collection {
-        series(&mut data, name, number);
+        series(&mut data, &name, number.as_deref());
     }
     if tags.is_some() {
         data.fields.tags = tags;
     }
-    data
+    Ok(Some(data))
 }

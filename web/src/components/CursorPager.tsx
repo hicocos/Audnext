@@ -1,48 +1,52 @@
-import { useLocation, useSearchParams } from "react-router";
-import { ArrowLeft, ArrowRight } from "lucide-react";
-import { GlassButton } from "./glass";
+import { Navigate, useLocation, useSearchParams } from "react-router";
+import type { Page } from "@/lib/types";
+import { Pager } from "./Pager";
 
 /** Cursors are opaque and tied to the entire query. Keep their trail only
  * in this navigation entry, never in the query sent to the server. */
-export function CursorPager({ next, busy = false }: { next?: string | null; busy?: boolean }) {
+export function CursorPager({ data, busy }: { data?: Page<unknown>; busy: boolean }) {
   const { state } = useLocation();
   const [search, setSearch] = useSearchParams();
   const cursor = search.get("page");
-  if (!cursor && !next) return null;
+  const next = data?.next_cursor;
   const trail: string[] = cursor && Array.isArray(state?.trail) ? state.trail : [];
   const repeated = !!next && (next === cursor || trail.includes(next));
-  function go(page: string, previous: string[]) {
+  function paramsFor(page: string) {
     const params = new URLSearchParams(search);
     if (page) params.set("page", page);
     else params.delete("page");
-    setSearch(params, { state: { trail: previous } });
+    return params;
   }
+  function go(page: string, previous: string[]) {
+    setSearch(paramsFor(page), { state: { trail: previous } });
+  }
+  // Deleting the last row can remove a page. Recover the last valid
+  // cursor from this navigation entry, or restart a shared link.
+  if (cursor && !busy && data?.items.length === 0 && data.total_pages != null && !next) {
+    const index = Math.max(0, data.total_pages - 1);
+    const previous = trail[0] === "" && index < trail.length ? index : 0;
+    return (
+      <Navigate
+        replace
+        to={{ search: paramsFor(previous ? trail[previous] : "").toString() }}
+        state={{ trail: trail.slice(0, previous) }}
+      />
+    );
+  }
+  // An external link has no history. Use the server's position and let
+  // the reader return directly to the start instead of guessing a cursor.
+  const home = !!cursor && !trail.length;
   return (
-    <nav aria-label="结果翻页" className="flex flex-wrap items-center justify-center gap-2 sm:gap-4">
-      {trail.length > 1 && (
-        <GlassButton variant="ghost" size="sm" onClick={() => go("", [])}>
-          首页
-        </GlassButton>
-      )}
-      <GlassButton disabled={!cursor || busy} onClick={() => go(trail.at(-1) || "", trail.slice(0, -1))}>
-        <ArrowLeft size={15} />
-        {cursor && !trail.length ? "回到首页" : "上一页"}
-      </GlassButton>
-      {(!cursor || trail.length > 0) && (
-        <span className="text-sm tabular-nums text-[var(--ink-muted)]">第 {trail.length + 1} 页</span>
-      )}
-      <GlassButton
-        disabled={!next || busy || repeated}
-        onClick={() => next && go(next, [...trail, cursor || ""])}
-      >
-        下一页
-        <ArrowRight size={15} />
-      </GlassButton>
-      {repeated && (
-        <span role="alert" className="text-sm text-[var(--danger)]">
-          分页未更新，请刷新重试
-        </span>
-      )}
-    </nav>
+    <Pager
+      label="结果翻页"
+      busy={busy}
+      current={data?.current_page ?? (data?.items.length && !home ? trail.length + 1 : undefined)}
+      total={data?.total_pages}
+      first={trail.length > 1 ? () => go("", []) : undefined}
+      previousLabel={home ? "回到首页" : "上一页"}
+      previous={cursor ? () => go(trail.at(-1) || "", trail.slice(0, -1)) : undefined}
+      next={next ? () => go(next, [...trail, cursor || ""]) : undefined}
+      repeated={repeated}
+    />
   );
 }

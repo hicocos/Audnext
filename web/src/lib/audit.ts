@@ -33,19 +33,35 @@ export const eventLabels: Record<string, string> = {
   job_submitted: "提交任务",
   job_cancelled: "取消任务",
   job_retried: "重试任务",
+  scan_automation_changed: "修改自动扫描设置",
   operations_queue_changed: "调整任务队列",
   library_review_policy: "修改入库审核规则",
   metadata_updated: "编辑书目",
+  entity_avatar_updated: "更新作者或演播者头像",
+  entity_avatar_reset: "恢复作者或演播者默认头像",
   publication_changed: "更新发布状态",
   catalog_batch_item_saved: "替换书目标签",
   catalog_batch_submitted: "提交批量标签任务",
   feedback_reviewed: "处理反馈",
   feedback_history_removed: "移除已解决反馈",
   site_rules_updated: "修改站点规则",
+  telegram_community_configured: "修改 Telegram 加入规则",
+  telegram_community_frozen: "未满足 Telegram 加入要求，账号冻结",
+  telegram_community_restored: "通过 Telegram 加入验证，账号解冻",
+  telegram_departure_erased: "离开 Telegram 社群超期，已清理账号",
+  telegram_menu_updated: "修改 Telegram 菜单与提醒",
+  telegram_expiry_subscription: "变更 Telegram 到期提醒订阅",
+  telegram_configured: "修改 Telegram 机器人配置",
+  telegram_removed: "清除 Telegram 机器人配置",
+  telegram_test: "验证 Telegram 连接",
+  telegram_bound: "绑定 Telegram",
+  telegram_unbound: "解除 Telegram 绑定",
   plugin_changed: "切换内置插件",
   plugin_package_installed: "安装插件",
   plugin_package_updated: "更新插件",
   plugin_package_uninstalled: "卸载插件",
+  plugin_package_configured: "修改插件配置",
+  plugin_package_downloads_changed: "调整插件下载限制",
   plugin_package_enabled: "启用插件",
   plugin_package_disabled: "停用插件",
   geetest_settings_updated: "修改极验人机验证",
@@ -67,6 +83,7 @@ export const eventLabels: Record<string, string> = {
 
 export const objectLabels: Record<string, string> = {
   item_id: "书目",
+  entity_id: "作者或演播者",
   job_id: "任务",
   feedback_id: "反馈",
   library_id: "书库",
@@ -100,6 +117,21 @@ export interface AuditPolicy {
 
 export function auditTitle({ action, details }: Pick<AuditEvent, "action" | "details">) {
   const count = details.count;
+  if (action.startsWith("plugin_package_") && eventLabels[action]) {
+    const label =
+      action === "plugin_package_downloads_changed"
+        ? details.downloads_disabled
+          ? "设置暂停音频下载"
+          : "恢复插件下载规则"
+        : eventLabels[action];
+    const name = typeof details.plugin_id === "string" ? " · " + details.plugin_id : "";
+    return (
+      label +
+      name +
+      (details.confirmed_access_risk === true ? " · 已确认播放风险" : "") +
+      (details.confirmed_expansion === true ? " · 已确认扩大音频权限" : "")
+    );
+  }
   if (action === "membership_reward_claimed" && typeof details.delta === "number")
     return (details.task === "checkin" ? "每日签到" : "听书达标") + " · +" + details.delta + " 分";
   if (action === "invite_created" && typeof details.quantity === "number" && details.quantity > 1) {

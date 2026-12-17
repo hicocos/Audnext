@@ -17,12 +17,23 @@ GRANT SELECT ON library_roots TO :"api_role";
 GRANT SELECT ON scan_locations TO :"api_role";
 GRANT SELECT ON media_versions TO :"api_role";
 GRANT SELECT ON media_tracks TO :"api_role";
+SELECT to_regclass('public.media_source_versions') IS NOT NULL AS source_audio \gset
+\if :source_audio
+GRANT SELECT ON media_track_access,media_source_versions,media_source_tracks TO :"api_role", :"worker_role";
+GRANT UPDATE (unavailable) ON media_source_versions TO :"api_role";
+GRANT INSERT, UPDATE, DELETE ON media_source_versions,media_source_tracks TO :"worker_role";
+\endif
 GRANT SELECT ON media_chapters TO :"api_role";
 GRANT SELECT ON media_covers TO :"api_role";
 GRANT SELECT ON scan_workers TO :"api_role";
 GRANT SELECT, UPDATE (title,title_key,search_fields,overrides,revision) ON catalog_items TO :"api_role";
 GRANT SELECT, INSERT, UPDATE (name) ON named_entities TO :"api_role";
 GRANT SELECT, INSERT, DELETE ON item_entities TO :"api_role";
+SELECT to_regclass('public.entity_avatars') IS NOT NULL AS have_entity_avatars \gset
+\if :have_entity_avatars
+GRANT SELECT, INSERT (entity_id,jpeg,image_url), UPDATE (avatar_id,jpeg,image_url), DELETE
+    ON entity_avatars TO :"api_role";
+\endif
 GRANT SELECT, INSERT, UPDATE (state,ended_at) ON scan_jobs TO :"api_role";
 GRANT SELECT, INSERT ON catalog_receipts TO :"api_role";
 GRANT SELECT, INSERT, UPDATE (added_at), DELETE ON user_shelf TO :"api_role";
@@ -125,8 +136,18 @@ GRANT UPDATE (device_limit,playback_limit,download_limit,download_seconds,scan_q
 \endif
 GRANT SELECT, INSERT ON account_events, feedback TO :"api_role";
 GRANT SELECT, INSERT, UPDATE (uses,revoked_at) ON invitations TO :"api_role";
+SELECT to_regclass('public.abs_local_sessions') IS NOT NULL AS have_abs_listening \gset
+\if :have_abs_listening
+GRANT SELECT, INSERT, DELETE ON abs_hidden_series TO :"api_role";
+GRANT SELECT, INSERT, UPDATE (book_ms,listened_ms,updated_at) ON abs_local_sessions TO :"api_role";
+\endif
 GRANT SELECT, INSERT, DELETE ON account_tokens, download_leases TO :"api_role";
 GRANT UPDATE (expires_at) ON download_leases TO :"api_role";
+SELECT EXISTS (SELECT FROM information_schema.columns WHERE table_schema='public'
+    AND table_name='download_leases' AND column_name='media_channel') AS have_download_channel \gset
+\if :have_download_channel
+GRANT UPDATE (media_channel) ON download_leases TO :"api_role";
+\endif
 GRANT SELECT ON metrics_credentials TO :"api_role";
 GRANT SELECT, INSERT, UPDATE (window_start,attempts) ON auth_budgets TO :"api_role";
 GRANT SELECT, INSERT, DELETE ON account_exports TO :"api_role";
@@ -168,6 +189,11 @@ GRANT EXECUTE ON FUNCTION maintain_reader_email_outbox() TO :"worker_role";
 SELECT to_regclass('public.user_collections') IS NOT NULL AS listening_catalog \gset
 \if :listening_catalog
 GRANT SELECT, INSERT, DELETE, UPDATE (name,item_ids,revision) ON user_collections TO :"api_role";
+SELECT EXISTS (SELECT FROM information_schema.columns WHERE table_schema='public'
+    AND table_name='user_collections' AND column_name='description') AS have_playlist_description \gset
+\if :have_playlist_description
+GRANT UPDATE (description) ON user_collections TO :"api_role";
+\endif
 GRANT UPDATE (work_id) ON catalog_items TO :"api_role";
 GRANT UPDATE (volume) ON item_entities TO :"api_role";
 \endif
@@ -256,10 +282,49 @@ SELECT to_regclass('public.builtin_plugins') IS NOT NULL AS have_builtin_plugins
 \if :have_builtin_plugins
 GRANT SELECT, UPDATE (enabled) ON builtin_plugins TO :"api_role";
 \endif
+SELECT to_regclass('public.telegram_settings') IS NOT NULL AS have_telegram_settings \gset
+\if :have_telegram_settings
+SELECT to_regclass('public.telegram_registrations') IS NOT NULL AS have_tg_signup \gset
+\if :have_tg_signup
+REVOKE ALL ON FUNCTION telegram_access_allowed(uuid) FROM PUBLIC, :"worker_role";
+REVOKE ALL ON FUNCTION erase_telegram_registration() FROM PUBLIC, :"api_role", :"worker_role";
+GRANT EXECUTE ON FUNCTION telegram_access_allowed(uuid) TO :"api_role";
+GRANT SELECT, UPDATE (enabled,revision,owner_id,chat_id,bot_id,username,token_ciphertext,
+    enabled_at,test_after,poller,lease_until,next_update,last_poll_at,last_update_at,last_command_at,
+    last_sent_at,last_failure_at,last_error,retry_at,commands,sent) ON telegram_settings TO :"api_role";
+GRANT SELECT,INSERT,DELETE,UPDATE (flow_id,stage,invite_hash,username,ticket_hash,code_hash,
+    expires_at,user_id,registered_at,created_here,notify_after,notify_attempts) ON telegram_registrations TO :"api_role";
+SELECT to_regclass('public.telegram_renewals') IS NOT NULL AS have_tg_menu \gset
+\if :have_tg_menu
+GRANT UPDATE (menu) ON telegram_settings TO :"api_role";
+GRANT UPDATE (expiry_opt_in,reminded_for) ON telegram_registrations TO :"api_role";
+GRANT SELECT,INSERT,DELETE ON telegram_renewals,telegram_quizzes TO :"api_role";
+SELECT to_regprocedure('public.erase_departed_telegram_reader(uuid,bigint,timestamptz)') IS NOT NULL AS have_community \gset
+\if :have_community
+GRANT UPDATE (community) ON telegram_settings TO :"api_role";
+GRANT UPDATE (community_verified_at,community_checked_at,community_next_at,community_failed_at,
+    community_missing,community_frozen_at,community_delete_at) ON telegram_registrations TO :"api_role";
+REVOKE ALL ON FUNCTION erase_departed_telegram_reader(uuid,bigint,timestamptz) FROM PUBLIC, :"worker_role";
+GRANT EXECUTE ON FUNCTION erase_departed_telegram_reader(uuid,bigint,timestamptz) TO :"api_role";
+\endif
+\endif
+\else
+GRANT SELECT, UPDATE (revision,owner_id,chat_id,bot_id,username,token_ciphertext,allow_writes,
+    time_zone,digest_minute,notify_new,notify_updates,notify_failures,enabled_at,digest_after,notice_since,test_after,
+    poller,lease_until,next_update,last_poll_at,last_update_at,last_command_at,last_sent_at,
+    last_failure_at,last_error,retry_at,commands,sent,quiz_round,quiz_played,quiz_won,quiz_streak)
+    ON telegram_settings TO :"api_role";
+\endif
+\endif
 SELECT to_regclass('public.plugin_packages') IS NOT NULL AS have_plugin_packages \gset
 \if :have_plugin_packages
 GRANT SELECT, INSERT (id,manifest,digest,revision),
     UPDATE (manifest,digest,revision,enabled,updated_at), DELETE ON plugin_packages TO :"api_role";
+SELECT EXISTS (SELECT FROM information_schema.columns WHERE table_schema='public'
+    AND table_name='plugin_packages' AND column_name='settings') AS have_package_settings \gset
+\if :have_package_settings
+GRANT UPDATE (settings) ON plugin_packages TO :"api_role";
+\endif
 \endif
 SELECT to_regclass('public.access_groups') IS NOT NULL AS library_administration \gset
 \if :library_administration
@@ -327,5 +392,15 @@ SELECT to_regclass('public.geetest_settings') IS NOT NULL AS have_geetest \gset
 \if :have_geetest
 GRANT SELECT, UPDATE (revision,enabled,policy,profiles) ON geetest_settings TO :"api_role";
 GRANT SELECT, INSERT (digest,upload_hash,upload_until), UPDATE (upload_hash), DELETE ON geetest_receipts TO :"api_role";
+\endif
+SELECT to_regclass('public.scan_automation') IS NOT NULL AS scan_automation \gset
+\if :scan_automation
+GRANT SELECT, UPDATE (revision,enabled,debounce_seconds,reconcile_seconds,local_scans)
+    ON scan_automation TO :"api_role";
+GRANT SELECT ON scan_change_status,scan_cleanup_status TO :"api_role";
+GRANT SELECT ON scan_automation,scan_cleanup_status TO :"worker_role";
+GRANT SELECT, INSERT, UPDATE, DELETE ON scan_changes TO :"worker_role";
+GRANT UPDATE (reconciled_by) ON scan_jobs TO :"worker_role";
+GRANT UPDATE (reconcile_seconds) ON scan_workers TO :"worker_role";
 \endif
 COMMIT;

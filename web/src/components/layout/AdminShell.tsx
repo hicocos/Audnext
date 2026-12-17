@@ -18,6 +18,7 @@ import {
   PanelLeftOpen,
   Puzzle,
   ScrollText,
+  Send,
   Settings,
   ShieldCheck,
   Ticket,
@@ -63,6 +64,7 @@ const sections: { title: string; links: Entry[] }[] = [
     title: "站点管理",
     links: [
       { key: "settings", label: "站点规则与配额", Icon: Settings },
+      { key: "telegram", label: "Telegram 绑定", Icon: Send },
       { key: "geetest", label: "人机验证", Icon: ShieldCheck },
       { key: "mail", label: "邮件与模板", Icon: Mail },
       { key: "plugins", label: "插件中心", Icon: Puzzle },

@@ -39,6 +39,10 @@ struct DirectResource {
 struct LayoutReference {
     tracks: usize,
     chapters: usize,
+    // All originals in a version share one validator. Store it once rather
+    // than writing thousands of identical keys to every playback receipt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source_key: Option<Uuid>,
     // Snapshot repair can rotate a source validator. Preserve the sparse
     // set of non-default keys, including the absence of a key at commit.
     cache_keys: BTreeMap<Uuid, Uuid>,
@@ -68,6 +72,7 @@ pub(super) async fn save(
         layout
             .tracks
             .iter()
+            .filter(|t| t.source_key.is_none())
             .filter_map(|t| t.snapshot_cache_key.map(|key| (t.track_id, key)))
             .collect()
     } else {
@@ -78,6 +83,7 @@ pub(super) async fn save(
         layout_v1: LayoutReference {
             tracks: layout.tracks.len(),
             chapters: layout.chapters.len(),
+            source_key: layout.tracks.first().and_then(|t| t.source_key),
             cache_keys,
         },
     };
@@ -108,7 +114,7 @@ impl Description {
         });
         Self {
             fields,
-            timeline: Some(timeline),
+            timeline: Some(timeline.display_names()),
             resources,
         }
     }
@@ -147,7 +153,9 @@ impl Description {
             return Err(invalid);
         }
         for track in &mut layout.tracks {
-            track.snapshot_cache_key = reference.cache_keys.remove(&track.track_id);
+            track.snapshot_cache_key = reference
+                .source_key
+                .or_else(|| reference.cache_keys.remove(&track.track_id));
         }
         if !reference.cache_keys.is_empty() {
             return Err(invalid);

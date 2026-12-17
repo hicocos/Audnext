@@ -3,7 +3,7 @@ use axum::{
     extract::{Extension, Path, Query, State, rejection::QueryRejection},
     http::{HeaderMap, Method},
     response::Response,
-    routing::get,
+    routing::{get, post},
 };
 use base64::{Engine as _, engine::general_purpose};
 use serde::{Deserialize, Serialize};
@@ -20,17 +20,21 @@ use crate::http::{
 use crate::pg::{self, catalog, identity::Principal};
 
 mod queries;
-pub(super) use queries::book_details;
+pub(super) use queries::{book_details, cards};
 
 pub(super) fn routes() -> Router<Api> {
     Router::new()
         .route("/api/libraries", get(libraries))
         .route("/api/libraries/{id}", get(library))
         .route("/api/libraries/{id}/items", get(items))
+        .route("/api/libraries/{id}/stats", get(stats))
+        .route("/api/items/batch/get", post(batch_get))
         .route("/api/libraries/{id}/filterdata", get(filters))
         .route("/api/libraries/{id}/search", get(search))
         .route("/api/libraries/{id}/personalized", get(personalized))
         .route("/api/libraries/{id}/authors", get(authors))
+        .route("/api/authors/{id}", get(author))
+        .route("/api/authors/{id}/image", get(author_image))
         .route("/api/libraries/{id}/narrators", get(narrators))
         .route("/api/libraries/{id}/series", get(series))
         .route(
@@ -137,7 +141,8 @@ async fn library(
     let library = library.value(index);
     let response = if query.has("filterdata") {
         let data = queries::filter_data(&mut tx, user.user_id, id).await?;
-        json!({"library": library, "issues": data["numIssues"], "filterdata": data, "numUserPlaylists": 0})
+        let playlists = super::playlists::count(&mut tx, user.user_id, id).await?;
+        json!({"library": library, "issues": data["numIssues"], "filterdata": data, "numUserPlaylists": playlists})
     } else {
         library
     };
@@ -160,21 +165,22 @@ async fn filters(
 }
 
 #[derive(Default, Deserialize)]
-struct PageQuery {
+pub(super) struct PageQuery {
     #[serde(default)]
-    limit: u32,
+    pub(super) limit: u32,
     #[serde(default)]
-    page: Option<u32>,
+    pub(super) page: Option<u32>,
     sort: Option<String>,
     desc: Option<String>,
     filter: Option<String>,
     minified: Option<String>,
+    collapseseries: Option<String>,
     #[serde(flatten)]
     includes: Includes,
 }
 
 impl PageQuery {
-    fn bounds(&self) -> Result<(Option<i64>, i64), Problem> {
+    pub(super) fn bounds(&self) -> Result<(Option<i64>, i64), Problem> {
         // ABS treats zero (including an omitted limit) as an unpaginated listing.
         let limit = (self.limit != 0).then_some(i64::from(self.limit));
         let offset = i64::from(self.limit)
@@ -183,7 +189,10 @@ impl PageQuery {
         Ok((limit, offset))
     }
 
-    fn envelope(&self, results: Vec<Value>, total: i64) -> Value {
+    pub(super) fn includes_feed(&self) -> bool {
+        self.includes.has("rssfeed")
+    }
+    pub(super) fn envelope(&self, results: Vec<Value>, total: i64) -> Value {
         let mut envelope = json!({
             "total": total, "limit": self.limit, "page": self.page.unwrap_or_default(),
             "offset": u64::from(self.limit) * u64::from(self.page.unwrap_or_default()),
@@ -245,23 +254,29 @@ async fn items(
     let mut conn = api.runtime.pg().acquire().await?;
     let mut tx = catalog::read_snapshot(&mut conn).await?;
     catalog::authorized_library(&mut tx, user.user_id, id, false).await?;
-    let (total, results) = queries::book_page(
+    let collapse = query.collapseseries.as_deref() == Some("1");
+    let (total, mut results) = queries::book_page(
         &mut tx,
         user.user_id,
         id,
         queries::BookPage {
             limit,
             offset,
+            collapse,
             filter: &filter,
             order: &order,
         },
     )
     .await?;
     tx.commit().await.map_err(pg::Error::from)?;
+    if query.includes.has("rssfeed") {
+        for item in &mut results {
+            item["rssFeed"] = Value::Null;
+        }
+    }
     let mut envelope = query.envelope(results, total);
     envelope["mediaType"] = json!("book");
-    // All results represent individual books.
-    envelope["collapseseries"] = json!(false);
+    envelope["collapseseries"] = json!(collapse);
     Ok(Json(envelope))
 }
 
@@ -343,15 +358,23 @@ async fn personalized(
             "Continue Listening",
             "LabelContinueListening",
         ),
+        ("continue-series", "Continue Series", "LabelContinueSeries"),
         ("recently-added", "Recently Added", "LabelRecentlyAdded"),
+        ("recent-series", "Recent Series", "LabelRecentSeries"),
+        ("discover", "Discover", "LabelDiscover"),
         ("listen-again", "Listen Again", "LabelListenAgain"),
+        ("newest-authors", "Newest Authors", "LabelNewestAuthors"),
     ] {
         if let Some((total, entities)) = pages.remove(id) {
             shelves.push(Shelf {
                 id,
                 label,
                 label_string_key,
-                kind: "book",
+                kind: match id {
+                    "recent-series" => "series",
+                    "newest-authors" => "authors",
+                    _ => "book",
+                },
                 entities,
                 total,
             });
@@ -367,6 +390,60 @@ async fn authors(
     query: Result<Query<PageQuery>, QueryRejection>,
 ) -> Result<Json<Value>, Problem> {
     entities_page(api, user.user_id, resource_id(&id)?, "authors", query).await
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AuthorQuery {
+    library_id: Option<Uuid>,
+    #[serde(flatten)]
+    includes: Includes,
+}
+
+async fn author(
+    State(api): State<Api>,
+    Extension(user): Extension<Principal>,
+    Path(id): Path<String>,
+    query: Result<Query<AuthorQuery>, QueryRejection>,
+) -> Result<Json<Value>, Problem> {
+    let Query(query) = query.map_err(|_| Problem::Invalid)?;
+    let id = resource_id(&id)?;
+    let mut conn = api.runtime.pg().acquire().await?;
+    let result = queries::author_detail(
+        &mut conn,
+        user.user_id,
+        id,
+        query.library_id,
+        query.includes.has("items"),
+        query.includes.has("series"),
+    )
+    .await?;
+    Ok(Json(result))
+}
+
+async fn author_image(
+    State(api): State<Api>,
+    Extension(user): Extension<Principal>,
+    Path(id): Path<String>,
+) -> Result<Response, Problem> {
+    let id = resource_id(&id)?;
+    let mut conn = api.runtime.pg().acquire().await?;
+    // Never redirect an authenticated player to an external avatar URL.
+    let jpeg = sqlx::query_scalar(
+        "SELECT p.jpeg FROM entity_avatars p JOIN named_entities e USING(entity_id)
+         WHERE e.kind='authors' AND p.entity_id=$2 AND p.jpeg IS NOT NULL AND EXISTS (
+            SELECT FROM item_entities a JOIN catalog_items i USING(item_id)
+            JOIN library_grants g USING(library_id)
+            WHERE a.entity_id=p.entity_id AND g.user_id=$1 AND g.can_read AND NOT i.hidden
+         )",
+    )
+    .bind(user.user_id)
+    .bind(id)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(pg::Error::from)?
+    .ok_or(Problem::Missing)?;
+    Ok(crate::http::accounts::jpeg_response(jpeg))
 }
 
 async fn series(
@@ -396,8 +473,26 @@ async fn entities_page(
     let mut conn = api.runtime.pg().acquire().await?;
     let mut tx = catalog::read_snapshot(&mut conn).await?;
     catalog::authorized_library(&mut tx, user, id, false).await?;
-    let (total, results) =
-        queries::entity_page(&mut tx, user, id, kind, &order, limit, offset).await?;
+    let filter = Filter::parse(query.filter.as_deref())?;
+    let (total, mut results) = queries::entity_page(
+        &mut tx,
+        user,
+        id,
+        queries::EntityPage {
+            kind,
+            order: &order,
+            limit,
+            offset,
+            filter: Some(&filter),
+            recent: false,
+        },
+    )
+    .await?;
+    if query.includes_feed() && kind == "series" {
+        for row in &mut results {
+            row["rssFeed"] = Value::Null;
+        }
+    }
     tx.commit().await.map_err(pg::Error::from)?;
     if authors_envelope {
         let mut envelope = json!({});
@@ -416,8 +511,20 @@ async fn narrators(
     let mut conn = api.runtime.pg().acquire().await?;
     let mut tx = catalog::read_snapshot(&mut conn).await?;
     catalog::authorized_library(&mut tx, user.user_id, id, false).await?;
-    let (_, narrators) =
-        queries::entity_page(&mut tx, user.user_id, id, "narrators", "e.name", None, 0).await?;
+    let (_, narrators) = queries::entity_page(
+        &mut tx,
+        user.user_id,
+        id,
+        queries::EntityPage {
+            kind: "narrators",
+            order: "e.name",
+            limit: None,
+            offset: 0,
+            filter: None,
+            recent: false,
+        },
+    )
+    .await?;
     tx.commit().await.map_err(pg::Error::from)?;
     let mut narrators = narrators;
     for narrator in &mut narrators {
@@ -533,6 +640,58 @@ async fn cover(
     }
 }
 
-fn resource_id(raw: &str) -> Result<Uuid, Problem> {
+pub(super) fn resource_id(raw: &str) -> Result<Uuid, Problem> {
     uuid(raw).map_err(|_| Problem::Missing)
+}
+
+async fn stats(
+    State(api): State<Api>,
+    Extension(user): Extension<Principal>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, Problem> {
+    let library = resource_id(&id)?;
+    let mut conn = api.runtime.pg().acquire().await?;
+    let mut tx = catalog::read_snapshot(&mut conn).await?;
+    catalog::authorized_library(&mut tx, user.user_id, library, false).await?;
+    let result = queries::stats(&mut tx, user.user_id, library).await?;
+    tx.commit().await.map_err(pg::Error::from)?;
+    Ok(Json(result))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BatchGet {
+    library_item_ids: Vec<Uuid>,
+}
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Books {
+    library_items: Vec<Detail>,
+}
+
+async fn batch_get(
+    State(api): State<Api>,
+    Extension(user): Extension<Principal>,
+    request: axum::extract::Request,
+) -> Result<Response, Problem> {
+    let BatchGet {
+        mut library_item_ids,
+    } = crate::http::input::typed_input(request).await?;
+    if library_item_ids.is_empty() {
+        return Err(Problem::Invalid);
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    library_item_ids.retain(|id| seen.insert(*id));
+    let mut conn = api.runtime.pg().acquire().await?;
+    let mut tx = catalog::read_snapshot(&mut conn).await?;
+    let mut items = book_details(&mut tx, user.user_id, &library_item_ids, true, None).await?;
+    if items.len() != library_item_ids.len() {
+        return Err(Problem::Missing);
+    }
+    tx.commit().await.map_err(pg::Error::from)?;
+    let library_items = library_item_ids
+        .iter()
+        .filter_map(|id| items.remove(id))
+        .collect();
+    Ok(super::playlists::reply(Books { library_items }))
 }

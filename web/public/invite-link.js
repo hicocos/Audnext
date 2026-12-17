@@ -1,13 +1,39 @@
-// Same-origin script loaded before the React app boots to capture & scrub #invite= codes.
+// Same-origin script loaded before the React app boots to capture & scrub one-use links.
 const takeInviteLink = (() => {
-  let pending;
+  let pending, telegram;
+  window.__audnextTakeTelegram = () => {
+    const value = telegram;
+    telegram = undefined;
+    return value;
+  };
 
   function capture() {
     const hash = location.hash;
-    if (!/^#invite(?:[=&?]|$)/i.test(hash)) return;
+    const bot = /^#tg-(?:bind|register)(?:[=&?]|$)/i.test(hash);
+    if (!bot && !/^#invite(?:[=&?]|$)/i.test(hash)) return;
     const url = new URL(location.href);
     url.hash = "";
     history.replaceState(history.state, "", url);
+    telegram = pending = undefined;
+    if (bot) {
+      // Telegram attaches its signed Mini App launch data to the fragment.
+      // Keep both secrets in memory only until the auth form takes them.
+      if (hash === "#tg-bind") {
+        telegram = { kind: "bind" };
+      } else {
+        telegram = { kind: "register" };
+        const args = new URLSearchParams(hash.slice(1));
+        const ticket = args.get("tg-register");
+        const init = args.get("tgWebAppData");
+        if (ticket && /^[a-zA-Z0-9_-]{43}$/.test(ticket) &&
+            args.getAll("tg-register").length === 1 && args.getAll("tgWebAppData").length <= 1 &&
+            (init === null || (init.length > 0 && init.length <= 8192))) {
+          telegram.proof = init === null ? { ticket } : { ticket, init_data: init };
+        }
+      }
+      window.dispatchEvent(new Event("audiobook-invite-link"));
+      return;
+    }
     let code = "";
     try {
       code = hash.startsWith("#invite=") ? decodeURIComponent(hash.slice(8)).trim() : "";
@@ -23,7 +49,7 @@ const takeInviteLink = (() => {
   window.addEventListener("hashchange", capture);
   window.addEventListener("pageshow", capture);
   window.addEventListener("pagehide", () => {
-    pending = undefined;
+    telegram = pending = undefined;
   });
 
   return () => {

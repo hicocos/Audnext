@@ -82,12 +82,18 @@ export function interactionTests(id, book) {
     if (path === "/items" && url.searchParams.get("q") === "封面墙") {
       const cursor = url.searchParams.get("cursor");
       assert(!cursor || cursor === "wall+/=");
+      if (cursor) assert(!url.searchParams.has("include_total"));
       const first = cursor ? 35 : 0;
       const items = Array.from({ length: cursor ? 37 : 36 }, (_, i) => ({
         ...book,
         title: "藏书 " + (first + i + 1),
         item_id: id(2800 + first + i),
-        card: { authors: ["作者"], narrators: [], has_audio: true, favorite: false },
+        card: {
+          authors: first + i ? ["作者"] : [],
+          narrators: ["云杉"],
+          has_audio: true,
+          favorite: false,
+        },
       }));
       wallPages++;
       // The next page can take longer than the old 2.5s restoration deadline.
@@ -125,10 +131,13 @@ export function interactionTests(id, book) {
       "/me/notifications/" + id(2401) + "/read-through",
     ]);
     await button("关闭消息").click();
-    await button("关闭提示").first().click();
+    const receipt = page.locator('.toast-note[data-type="success"]');
+    await receipt.getByText(/条消息标为已读/).waitFor();
+    assert.equal(await receipt.getByRole("button").count(), 0);
     const refresh = button("刷新书库");
     await refresh.click();
     await page.locator('.refresh-action[data-action="success"]').waitFor();
+    await receipt.waitFor({ state: "detached", timeout: 3500 });
     console.log("✓ 账户菜单方向键和焦点恢复、消息已读联动、主动刷新回执");
   }
 
@@ -176,6 +185,8 @@ export function interactionTests(id, book) {
     await page.getByRole("button", { name: /切换布局/ }).click();
     await page.getByRole("menuitemradio", { name: "封面墙" }).click();
     await page.locator(".wall-tile").first().waitFor();
+    await page.locator('[aria-posinset="1"] .wall-caption').getByText("演播 · 云杉").waitFor();
+    await page.locator('[aria-posinset="2"] .wall-caption').getByText("作者", { exact: true }).waitFor();
     await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
     await text("共 72 本");
     await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));

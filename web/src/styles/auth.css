@@ -535,3 +535,13 @@
     background: var(--auth-tray);
   }
 }
+
+.auth-options[data-telegram] {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 0.25rem 0.5rem;
+}
+.auth-tail > a.auth-link + .auth-link {
+  margin-inline-start: 1.25rem;
+}

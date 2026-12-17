@@ -15,8 +15,7 @@
   --ambient-c: #ffdaaa24;
   --shine: #fff9;
 }
-:root[data-theme="dark"],
-.reader-shell[data-page="book"] {
+:root[data-theme="dark"] {
   --rim: rgb(218 255 248 / 22%);
   --sheen: rgb(216 255 253 / 12%);
   --surface-track: rgb(3 14 18 / 40%);

@@ -4,6 +4,7 @@ use sqlx::{PgConnection, Postgres, Transaction};
 use super::Error;
 
 pub const AUDIOBOOKSHELF: &str = "audiobookshelf";
+pub const AVATAR_SEARCH: &str = "avatar-search";
 
 #[derive(Serialize, sqlx::FromRow)]
 pub struct Plugin {
@@ -21,8 +22,9 @@ pub async fn list(conn: &mut PgConnection) -> Result<Vec<Plugin>, Error> {
 
 pub async fn registered(conn: &mut PgConnection) -> Result<bool, Error> {
     Ok(
-        sqlx::query_scalar("SELECT EXISTS (SELECT FROM builtin_plugins WHERE id=$1)")
+        sqlx::query_scalar("SELECT count(*)=2 FROM builtin_plugins WHERE id IN ($1,$2)")
             .bind(AUDIOBOOKSHELF)
+            .bind(AVATAR_SEARCH)
             .fetch_one(conn)
             .await?,
     )
@@ -59,7 +61,7 @@ pub async fn set_enabled(
             .fetch_optional(&mut **tx)
             .await?
             .ok_or(Error::Missing)?;
-    if !enabled {
+    if !enabled && id == AUDIOBOOKSHELF {
         sqlx::query(
             "WITH revoked AS (
                 UPDATE devices SET revoked_at=clock_timestamp()

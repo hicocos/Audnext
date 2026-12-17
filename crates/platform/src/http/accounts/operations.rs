@@ -30,6 +30,10 @@ pub(super) fn routes() -> Router<Api> {
             get(scan_anomalies),
         )
         .route("/api/v1/admin/operations/queue", put(pause))
+        .route(
+            "/api/v1/admin/operations/scan-automation",
+            get(scan_automation).put(update_scan_automation),
+        )
         .route("/api/v1/operations/libraries", get(libraries))
         .route(
             "/api/v1/operations/libraries/{library_id}/review",
@@ -73,8 +77,8 @@ async fn presence(State(api): State<Api>, headers: HeaderMap) -> Result<StatusCo
 
 async fn overview(State(api): State<Api>, headers: HeaderMap) -> Result<Json<Value>, Problem> {
     let (mut conn, principal) = admin(&api, &headers, false).await?;
-    let mut value: Value = sqlx::query_scalar(
-        "WITH tick AS (SELECT statement_timestamp() AS ts), scoped AS (
+    let mut value: Value = sqlx::query_scalar(&format!(
+        "{}, tick AS (SELECT statement_timestamp() AS ts), scoped AS (
             SELECT i.hidden,i.publication,i.snapshot_only,i.version_id,l.state,r.availability,
                    snapshot.state AS snapshot_state,audio.present AS has_audio
             FROM catalog_items i
@@ -106,7 +110,8 @@ async fn overview(State(api): State<Api>, headers: HeaderMap) -> Result<Json<Val
             SELECT j.job_id,j.kind,j.state,j.library_id,j.processed,j.total,j.available_at,j.started_at,
               CASE WHEN j.kind='catalog_batch' THEN 'items' WHEN j.version_id IS NOT NULL THEN 'milliseconds'
                    ELSE 'files' END AS unit
-            FROM scan_jobs j WHERE j.state IN ('queued','retry_wait','running','cancel_requested','failed')
+            FROM current_jobs j
+            WHERE NOT j.quiet AND j.state IN ('queued','retry_wait','running','cancel_requested','failed')
               AND NOT EXISTS (SELECT FROM hidden_job_records h WHERE h.user_id=$1 AND h.job_id=j.job_id)
               AND (j.kind='cleanup' OR EXISTS (
                 SELECT FROM library_grants g WHERE g.library_id=j.library_id AND g.user_id=$1 AND g.can_manage))
@@ -129,12 +134,14 @@ async fn overview(State(api): State<Api>, headers: HeaderMap) -> Result<Json<Val
                 'total',count(*),
                 'unbound',(SELECT count(*) FROM library_grants m WHERE m.user_id=$1 AND m.can_manage
                     AND NOT EXISTS(SELECT FROM library_roots b WHERE b.library_id=m.library_id AND b.detached_at IS NULL)),
+                'waiting',count(*) FILTER (WHERE EXISTS(SELECT FROM scan_change_status c WHERE c.root_id=r.root_id)),
                 'offline',count(*) FILTER (WHERE availability='offline'),
                 'interrupted',count(*) FILTER (WHERE scan_coverage='interrupted'))
                 FROM library_roots r JOIN library_grants g USING(library_id) WHERE r.detached_at IS NULL AND g.user_id=$1 AND g.can_manage),
             'feedback_pending',(SELECT count(*) FROM feedback WHERE status=ANY($2::text[])),
             'queues',coalesce((SELECT jsonb_agg(to_jsonb(backlog) ORDER BY kind,state) FROM backlog),'[]'),
             'running',coalesce((SELECT jsonb_agg(to_jsonb(running)) FROM running),'[]'),
+            'scan_automation',({AUTOMATION_STATUS}),
             'paused',(SELECT paused FROM operations_queue),
             'worker_claiming',EXISTS(SELECT FROM scan_workers WHERE claiming_until>ts),
             'activity',to_jsonb(activity) || jsonb_build_object('window_seconds',900,
@@ -144,8 +151,8 @@ async fn overview(State(api): State<Api>, headers: HeaderMap) -> Result<Json<Val
                     WHERE p.seen_at>=ts-interval '150 seconds' AND u.disabled_at IS NULL AND d.revoked_at IS NULL),
                 'online_window_seconds',150,'basis','acknowledged listened events by committed_at (UTC); per-user distinct; sum includes overlapping devices'),
             'schema',(SELECT max(version) FROM _sqlx_migrations WHERE success))
-         FROM tick,content,activity",
-    ).bind(principal.user_id).bind(feedback::UNRESOLVED).fetch_one(&mut *conn).await.map_err(pg::Error::from)?;
+         FROM tick,content,activity", jobs::HISTORY,
+    )).bind(principal.user_id).bind(feedback::UNRESOLVED).fetch_one(&mut *conn).await.map_err(pg::Error::from)?;
     drop(conn);
     value["release"] = std::env::var("AB_RELEASE_ID")
         .ok()
@@ -244,7 +251,7 @@ async fn attention(
     let Query(page) = query.map_err(|_| Problem::Invalid)?;
     if !matches!(
         page.kind.as_str(),
-        "unbound" | "offline" | "interrupted" | "ready" | "unrecorded"
+        "unbound" | "offline" | "interrupted" | "waiting" | "ready" | "unrecorded"
     ) {
         return Err(Problem::Invalid);
     }
@@ -364,6 +371,78 @@ async fn pause(State(api): State<Api>, request: Request) -> Result<Json<Value>, 
     Ok(Json(json!({"paused":input.paused})))
 }
 
+const AUTOMATION_STATUS:&str="SELECT (to_jsonb(a)-'singleton')||jsonb_build_object(
+    'worker_interval_seconds',(SELECT max(reconcile_seconds) FROM scan_workers WHERE claiming_until>statement_timestamp()),
+    'cleanup',(SELECT to_jsonb(c) FROM scan_cleanup_status c),
+    'paused',(SELECT paused FROM operations_queue)) FROM scan_automation a";
+
+async fn scan_automation(
+    State(api): State<Api>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, Problem> {
+    let (mut conn, _) = admin(&api, &headers, false).await?;
+    Ok(Json(
+        sqlx::query_scalar(AUTOMATION_STATUS)
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(pg::Error::from)?,
+    ))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AutomationPolicy {
+    revision: i64,
+    enabled: bool,
+    debounce_seconds: i32,
+    reconcile_seconds: Option<i32>,
+    local_scans: bool,
+}
+
+async fn update_scan_automation(
+    State(api): State<Api>,
+    request: Request,
+) -> Result<Json<Value>, Problem> {
+    let headers = request.headers().clone();
+    let request_id = request.extensions().get::<RequestId>().map(|r| r.0);
+    let policy = typed_input::<AutomationPolicy>(request).await?;
+    if !(1..=3600).contains(&policy.debounce_seconds)
+        || policy
+            .reconcile_seconds
+            .is_some_and(|s| !(5..=86400).contains(&s))
+    {
+        return Err(Problem::InvalidFields);
+    }
+    let (mut conn, principal) = admin(&api, &headers, true).await?;
+    let mut tx = conn.begin().await.map_err(pg::Error::from)?;
+    super::lock_admin_write(&api, &mut tx, &headers, &principal).await?;
+    jobs::queue_lock(&mut tx).await?;
+    let current: i64 =
+        sqlx::query_scalar("SELECT revision FROM scan_automation WHERE singleton FOR UPDATE")
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(pg::Error::from)?;
+    if policy.revision != current {
+        return Err(Problem::Revision(current));
+    }
+    let changed=sqlx::query("UPDATE scan_automation SET enabled=$1,debounce_seconds=$2,reconcile_seconds=$3,
+        local_scans=$4,revision=revision+1
+        WHERE (enabled,debounce_seconds,reconcile_seconds,local_scans) IS DISTINCT FROM ($1,$2,$3,$4)")
+        .bind(policy.enabled).bind(policy.debounce_seconds).bind(policy.reconcile_seconds).bind(policy.local_scans)
+        .execute(&mut *tx).await.map_err(pg::Error::from)?.rows_affected();
+    if changed > 0 {
+        store::audit(&mut tx,None,Some(principal.user_id),"scan_automation_changed",
+            json!({"enabled":policy.enabled,"debounce_seconds":policy.debounce_seconds,
+                "reconcile_seconds":policy.reconcile_seconds,"local_scans":policy.local_scans,"request_id":request_id})).await?;
+    }
+    let status = sqlx::query_scalar(AUTOMATION_STATUS)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(pg::Error::from)?;
+    tx.commit().await.map_err(pg::Error::from)?;
+    Ok(Json(status))
+}
+
 async fn libraries(
     State(api): State<Api>,
     headers: HeaderMap,
@@ -465,7 +544,8 @@ struct ItemOptions {
     include_cover: bool,
 }
 
-const ITEM_VIEW: &str = "
+const ITEM_VIEW: &str = concat!(
+    "
     SELECT i.item_id,i.library_id,i.revision,i.title,i.publication,i.version_id AS media_version_id,
         CASE WHEN snapshot.state='faulted' THEN 'playback_unavailable'
              WHEN r.availability='offline' THEN 'root_offline' WHEN l.state='missing' THEN 'missing'
@@ -476,7 +556,9 @@ const ITEM_VIEW: &str = "
         CASE WHEN i.publication='draft' THEN CASE WHEN (i.snapshot_only OR (l.state='available' AND r.availability='online'))
                   AND snapshot.state='installed'
                   THEN 'ready' ELSE 'pending' END ELSE i.publication END AS status,
-        l.state AS scan_state,l.diagnostic AS error_code,fault.playback_fault,
+        l.state AS scan_state,
+        CASE WHEN original.unavailable THEN 'SOURCE_AUDIO_UNAVAILABLE' ELSE l.diagnostic END AS error_code,
+        fault.playback_fault,
         coalesce(r.availability,'unknown') AS source_reachability,
         coalesce(r.scan_coverage,'unknown') AS scan_coverage,
         i.version_id IS NOT NULL AS media_verified,
@@ -484,7 +566,9 @@ const ITEM_VIEW: &str = "
         CASE WHEN g.can_read AND NOT i.hidden AND i.cover_id IS NOT NULL AND i.version_id IS NOT NULL
              THEN format('/api/v1/media/%s/covers/%s',i.version_id,i.cover_id) END AS cover_url,
         coalesce((i.metadata->'fields') || i.overrides,'{}') AS fields,
-        i.metadata->'fields' AS base_fields,i.metadata->'sources' AS base_sources,i.overrides,
+        i.metadata->'fields' AS base_fields,",
+    include_str!("../../../queries/scan_sources.sql"),
+    " AS base_sources,i.overrides,
         ARRAY(SELECT field FROM unnest(ARRAY['authors','narrators','description']) AS field
             WHERE coalesce((i.overrides->field),i.metadata->'fields'->field,'null') IN ('null','[]','\"\"')) AS missing_fields,
         EXISTS(SELECT FROM catalog_items peer WHERE peer.library_id=i.library_id AND peer.title_key=i.title_key
@@ -494,16 +578,18 @@ const ITEM_VIEW: &str = "
     FROM catalog_items i JOIN library_grants g USING(library_id) LEFT JOIN scan_locations l USING(item_id)
     LEFT JOIN library_roots r USING(root_id)
     LEFT JOIN media_version_snapshot_states snapshot ON snapshot.version_id=i.version_id
+    LEFT JOIN media_source_versions original ON original.version_id=i.version_id
     LEFT JOIN LATERAL (
         SELECT jsonb_build_object('error_code',p.error_code,
                                   'request_id',CASE WHEN p.version_id=i.version_id THEN p.request_id END,
                                   'observed_at',p.observed_at) AS playback_fault
-        FROM version_snapshot_faults p WHERE snapshot.state='faulted' AND EXISTS (
+        FROM version_snapshot_faults p WHERE original.version_id IS NULL AND snapshot.state='faulted' AND EXISTS (
             SELECT FROM media_tracks t WHERE t.version_id=i.version_id
                 AND t.sha256=p.sha256 AND t.size_bytes=p.size_bytes)
         ORDER BY (p.version_id=i.version_id) DESC,p.observed_at,p.sha256,p.size_bytes LIMIT 1
     ) fault ON true
-    WHERE g.user_id=$1 AND (g.can_manage OR coalesce(g.can_edit,false) OR coalesce(g.can_publish,false))";
+    WHERE g.user_id=$1 AND (g.can_manage OR coalesce(g.can_edit,false) OR coalesce(g.can_publish,false))"
+);
 
 async fn items(
     State(api): State<Api>,
@@ -659,7 +745,7 @@ async fn diagnostics(
         || page.file_after.is_some_and(|file_after| {
             page.generation.is_none()
                 || page.root_id.is_none()
-                || !(1..=200_000).contains(&file_after)
+                || !(1..=crate::pg::catalog::MAX_SAFE).contains(&file_after)
         })
     {
         return Err(Problem::Invalid);
@@ -668,22 +754,25 @@ async fn diagnostics(
         "SELECT jsonb_build_object('root_id',r.root_id,'coverage',r.state,'generation',r.execution_generation,
              'walked_entries',r.walked_entries,'inventory_slices',r.inventory_slices,
              'reused_entries',r.reused_entries,'enumeration_buffer_peak',r.enumeration_buffer_peak,
-             'files',d.files,'next_file_after',d.next_file_after,
+             'files',d.files,'next_file_after',d.next_file_after,'file_pages',d.file_pages,
+             'root_pages',(SELECT (count(*)+19)/20 FROM scan_runs
+                           WHERE job_id=$1 AND execution_generation=$3),
              'more_roots',$4::uuid IS NULL AND EXISTS (SELECT FROM scan_runs next
                WHERE next.job_id=$1 AND next.execution_generation=$3 AND next.root_id>r.root_id))
          FROM scan_runs r
          CROSS JOIN LATERAL (
-           WITH page AS (
-             SELECT key,value FROM (
+           WITH files AS NOT MATERIALIZED (
                SELECT key,value FROM jsonb_each(r.file_diagnostics)
                UNION ALL
                SELECT f.path,jsonb_build_object('state',f.state,'code',f.code) FROM scan_run_files f
                WHERE f.job_id=r.job_id AND f.root_id=r.root_id AND f.execution_generation=r.execution_generation
-             ) files
+           ), page AS (
+             SELECT key,value FROM files
              ORDER BY key COLLATE \"C\" OFFSET $5 LIMIT 51
            ), head AS (SELECT * FROM page ORDER BY key COLLATE \"C\" LIMIT 50)
            SELECT coalesce((SELECT jsonb_agg(jsonb_build_object(
                   'path',key,'state',value->'state','code',value->'code') ORDER BY key COLLATE \"C\") FROM head),'[]') AS files,
+                  (SELECT (count(*)+49)/50 FROM files) AS file_pages,
                   CASE WHEN (SELECT count(*) FROM page)>50 THEN $5::bigint+50 END AS next_file_after
          ) d
          WHERE r.job_id=$1 AND r.execution_generation=$3 AND ($2::uuid IS NULL OR r.root_id>$2)

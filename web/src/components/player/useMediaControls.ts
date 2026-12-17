@@ -11,8 +11,9 @@ export function chapterTarget(player: Player, direction: -1 | 1) {
 export function useMediaControls(player: Player) {
   const latest = useRef(player);
   latest.current = player;
-  const { book, durationMs, rate, isPlaying } = player;
-  const seconds = Math.floor((player.position?.book_ms || 0) / 1000);
+  const { book, rate, isPlaying, chapterProgress } = player;
+  const { chapter, elapsedMs, durationMs } = chapterProgress;
+  const seconds = Math.floor(elapsedMs / 1000);
 
   useEffect(() => {
     if (!book) return;
@@ -30,9 +31,13 @@ export function useMediaControls(player: Player) {
         event.shiftKey
       )
         return;
-      if (document.querySelector("dialog[open]:not(.player-dialog)")) return;
+      if (document.querySelector("dialog[open]:not(.player-dialog), .player-sheet")) return;
       const el = event.target as Element;
-      if (el.closest?.('input,textarea,select,button,a,summary,[contenteditable="true"],[role="textbox"]'))
+      if (
+        el.closest?.(
+          'input,textarea,select,button,a,summary,[contenteditable="true"],[role="textbox"],[role="slider"]',
+        )
+      )
         return;
       if (event.code === "Space" && !event.repeat) latest.current.togglePlay();
       else if (event.code === "ArrowLeft") latest.current.skip(-15_000);
@@ -72,7 +77,8 @@ export function useMediaControls(player: Player) {
       [
         "seekto",
         ({ seekTime }) => {
-          if (seekTime != null) latest.current.seekTo(seekTime * 1000);
+          const current = latest.current;
+          if (seekTime != null) current.seekTo(current.chapterProgress.toBookMs(seekTime * 1000));
         },
       ],
       ["previoustrack", () => skipChapter(-1)],
@@ -116,5 +122,5 @@ export function useMediaControls(player: Player) {
     } catch {
       /* Browser does not expose a seekable lock screen. */
     }
-  }, [book, durationMs, isPlaying, rate, seconds]);
+  }, [book, chapter?.chapter_id, durationMs, isPlaying, rate, seconds]);
 }

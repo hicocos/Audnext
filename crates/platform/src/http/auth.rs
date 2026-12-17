@@ -81,8 +81,9 @@ pub(super) fn routes(runtime: Runtime, origin: String) -> anyhow::Result<Router>
         .merge(playback::routes())
         .merge(listening::routes())
         .merge(super::plugin_packages::routes())
+        .merge(super::telegram::routes())
         .method_not_allowed_fallback(|| async { Problem::Invalid })
-        .nest("/abs", abs::routes(api.clone()))
+        .merge(abs::routes(api.clone()))
         .layer(axum::Extension(super::input::BodyBudget(config.body_limit)))
         .layer(DefaultBodyLimit::max(config.body_limit))
         .with_state(api))
@@ -91,6 +92,7 @@ pub(super) fn routes(runtime: Runtime, origin: String) -> anyhow::Result<Router>
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Login {
+    telegram: Option<super::telegram::Proof>,
     geetest: Option<crate::http::geetest::Proof>,
     username: String,
     password: String,
@@ -134,12 +136,14 @@ async fn login(State(api): State<Api>, request: Request) -> Result<Response, Pro
     let account = api
         .guarded_password("login", &input.username, input.password, input.geetest)
         .await?;
+    let telegram = super::telegram::verify(&api.runtime, input.telegram).await?;
     issue_session(
         &api,
         &account,
         device_id,
         &input.device_name,
         input.transport,
+        telegram,
     )
     .await
 }
@@ -150,6 +154,7 @@ pub(super) async fn issue_session(
     device_id: Option<Uuid>,
     device_name: &str,
     transport: Transport,
+    telegram: Option<pg::telegram::Proof>,
 ) -> Result<Response, Problem> {
     let pg = api.runtime.pg();
     let ttl = api.runtime.config();
@@ -164,6 +169,7 @@ pub(super) async fn issue_session(
                     device_id,
                     device_name,
                     channel: identity::SignInChannel::Native(transport),
+                    telegram,
                     access_ttl: ttl.access_ttl,
                     family_ttl: ttl.refresh_ttl,
                 },
@@ -286,6 +292,10 @@ async fn metrics(State(api): State<Api>, headers: HeaderMap) -> Result<Response,
 }
 
 impl Api {
+    pub(super) fn is_audiobookshelf(&self) -> bool {
+        self.audiobookshelf
+    }
+
     pub(super) fn for_audiobookshelf(mut self) -> Self {
         self.audiobookshelf = true;
         self

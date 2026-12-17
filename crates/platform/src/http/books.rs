@@ -12,13 +12,14 @@ use axum::{
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sqlx::{Connection, PgConnection, types::Json as SqlJson};
+use sqlx::{Connection, FromRow, PgConnection, types::Json as SqlJson};
 use uuid::Uuid;
 
 use super::{
     Problem, RequestId,
     auth::{Api, single_header, uuid},
-    catalog::{Page, PageQuery, default_limit, page, page_query},
+    catalog::{NumberedPage, NumberedQuery, Page, default_limit, page},
+    media_access::Channel,
 };
 use crate::{
     derived::store as derived,
@@ -83,6 +84,8 @@ struct ItemQuery {
     limit: usize,
     #[serde(skip_serializing)]
     cursor: Option<String>,
+    #[serde(default, skip_serializing)]
+    include_total: bool,
     q: Option<String>,
     library_id: Option<String>,
     author_id: Option<String>,
@@ -215,7 +218,7 @@ async fn items(
     State(api): State<Api>,
     headers: HeaderMap,
     query: Result<Query<ItemQuery>, QueryRejection>,
-) -> Result<Json<Page<Value>>, Problem> {
+) -> Result<Json<NumberedPage<Value>>, Problem> {
     let Query(mut query) = query.map_err(|_| Problem::Invalid)?;
     super::catalog::check_page(query.limit, query.cursor.as_deref())?;
     if let Some(q) = query.q.as_mut() {
@@ -294,9 +297,13 @@ async fn item(
     let id = path_id(path)?;
     let (mut conn, principal, _) = api.authenticate(&headers, false, false).await?;
     let mut item = catalog::get_item(&mut conn, principal.user_id, id, false).await?;
-    if !super::playback::playback_channel(channel.as_deref(), &headers) {
-        item["permissions"]["play"] = json!(false);
-    }
+    Channel::native(channel.as_deref(), &headers, &principal)
+        .apply_to_item(
+            &mut conn,
+            &mut item,
+            super::playback::playback_channel(channel.as_deref(), &headers),
+        )
+        .await?;
     Ok(Json(item))
 }
 
@@ -513,7 +520,8 @@ async fn metadata(
 ) -> Result<Json<Value>, Problem> {
     let id = path_id(path)?;
     let headers = request.headers().clone();
-    let playback_allowed = super::playback::playback_channel(request.extensions().get(), &headers);
+    let channel = request.extensions().get::<super::AppChannel>().copied();
+    let playback_allowed = super::playback::playback_channel(channel.as_ref(), &headers);
     let request_id = request.extensions().get::<RequestId>().map(|r| r.0);
     let (edit, digest) = input::<Edit>(request).await?;
     if !(0..=MAX_SAFE).contains(&edit.expected_revision) {
@@ -522,6 +530,7 @@ async fn metadata(
     let (mut conn, principal, _) = api.authenticate(&headers, true, false).await?;
     let mut tx = conn.begin().await.map_err(pg::Error::from)?;
     api.lock_write(&mut tx, &headers, &principal).await?;
+    let client = Channel::native(channel.as_ref(), &headers, &principal);
     let library = item_library(&mut tx, id).await?;
     let rights: Option<(bool,bool)> = sqlx::query_as(
         "SELECT can_read,COALESCE(can_edit,can_manage) FROM library_grants WHERE user_id=$1 AND library_id=$2",
@@ -541,9 +550,9 @@ async fn metadata(
     if let Some(mut response) = receipt.lookup(&mut tx).await? {
         let current = catalog::get_item(&mut tx, principal.user_id, id, true).await?;
         response["permissions"] = current["permissions"].clone();
-        if !playback_allowed {
-            response["permissions"]["play"] = json!(false);
-        }
+        client
+            .apply_to_item(&mut tx, &mut response, playback_allowed)
+            .await?;
         return Ok(Json(response));
     }
     let (_, revision, base, overrides) = catalog::lock_item(&mut tx, id).await?;
@@ -712,9 +721,9 @@ async fn metadata(
     }
     receipt.save(&mut tx, &response).await?;
     tx.commit().await.map_err(pg::Error::from)?;
-    if !playback_allowed {
-        response["permissions"]["play"] = json!(false);
-    }
+    client
+        .apply_to_item(&mut conn, &mut response, playback_allowed)
+        .await?;
     Ok(Json(response))
 }
 
@@ -743,6 +752,8 @@ struct ShelfQuery {
     #[serde(default = "default_limit")]
     limit: usize,
     cursor: Option<String>,
+    #[serde(default)]
+    include_total: bool,
     cards: Option<bool>,
     #[serde(default)]
     recent: bool,
@@ -752,7 +763,7 @@ async fn shelf(
     State(api): State<Api>,
     headers: HeaderMap,
     query: Result<Query<ShelfQuery>, QueryRejection>,
-) -> Result<Json<Page<Value>>, Problem> {
+) -> Result<Json<NumberedPage<Value>>, Problem> {
     #[derive(sqlx::FromRow)]
     struct ShelfEntry {
         #[sqlx(flatten)]
@@ -763,6 +774,7 @@ async fn shelf(
     let Query(ShelfQuery {
         limit,
         cursor,
+        include_total,
         cards,
         recent,
     }) = query.map_err(|_| Problem::Invalid)?;
@@ -775,20 +787,26 @@ async fn shelf(
     };
     let prefix = cursor_scope(scope, principal.user_id, ());
     let after = time_cursor(&prefix, cursor.as_deref())?;
-    let statement = format!(
+    let select = format!(
         "WITH summary AS ({ITEM_VIEW} AND NOT i.hidden), visible AS NOT MATERIALIZED
             (SELECT s.*, a.added_at FROM summary s JOIN user_shelf a USING(item_id)
-             JOIN library_grants g ON g.library_id=s.library_id AND g.user_id=a.user_id AND g.can_read WHERE a.user_id=$1)
-         SELECT f.*
-           FROM visible f WHERE $2::uuid IS NULL OR (f.added_at,f.item_id){cmp}($3::timestamptz,$2)
-           ORDER BY f.added_at {direction},f.item_id {direction} LIMIT $4",
+             JOIN library_grants g ON g.library_id=s.library_id AND g.user_id=a.user_id AND g.can_read WHERE a.user_id=$1)"
+    );
+    let remaining = format!("$2::uuid IS NULL OR (f.added_at,f.item_id){cmp}($3::timestamptz,$2)");
+    let statement = format!(
+        "{select} SELECT f.* FROM visible f WHERE {remaining}
+         ORDER BY f.added_at {direction},f.item_id {direction} LIMIT $4",
     );
     let mut tx = catalog::read_snapshot(&mut conn).await?;
-    let rows: Vec<ShelfEntry> = sqlx::query_as(&statement)
-        .bind(principal.user_id)
-        .bind(after.map(|(id, _)| id))
-        .bind(after.map(|(_, time)| time))
+    let bind = |sql| {
+        sqlx::query(sql)
+            .bind(principal.user_id)
+            .bind(after.map(|(id, _)| id))
+            .bind(after.map(|(_, time)| time))
+    };
+    let rows = bind(&statement)
         .bind((limit + 1) as i64)
+        .try_map(|row| ShelfEntry::from_row(&row))
         .fetch_all(&mut *tx)
         .await
         .map_err(pg::Error::from)?;
@@ -811,10 +829,23 @@ async fn shelf(
         },
     )
     .await?;
-    tx.commit().await.map_err(pg::Error::from)?;
     for (item, added) in response.items.iter_mut().zip(dates) {
         *item = json!({"item": item.take(), "added_at": added});
     }
+    let count = format!(
+        "{select} SELECT count(*),count(*) FILTER (WHERE NOT ({remaining})) FROM visible f"
+    );
+    let response = response
+        .numbered(
+            include_total,
+            limit,
+            after.is_none(),
+            bind(&count)
+                .try_map(|row| <(i64, i64)>::from_row(&row))
+                .fetch_one(&mut *tx),
+        )
+        .await?;
+    tx.commit().await.map_err(pg::Error::from)?;
     Ok(Json(response))
 }
 
@@ -1016,6 +1047,8 @@ struct JobQuery {
     limit: usize,
     #[serde(skip_serializing)]
     cursor: Option<String>,
+    #[serde(default, skip_serializing)]
+    include_total: bool,
     state: Option<String>,
     #[serde(rename = "type")]
     kind: Option<String>,
@@ -1029,7 +1062,7 @@ async fn list_jobs(
     State(api): State<Api>,
     headers: HeaderMap,
     query: Result<Query<JobQuery>, QueryRejection>,
-) -> Result<Json<Page<Value>>, Problem> {
+) -> Result<Json<NumberedPage<Value>>, Problem> {
     let Query(query) = query.map_err(|_| Problem::Invalid)?;
     super::catalog::check_page(query.limit, query.cursor.as_deref())?;
     if query.state.as_deref().is_some_and(|s| {
@@ -1038,6 +1071,7 @@ async fn list_jobs(
             "queued"
                 | "running"
                 | "retry_wait"
+                | "deferred"
                 | "succeeded"
                 | "failed"
                 | "cancel_requested"
@@ -1055,33 +1089,59 @@ async fn list_jobs(
     } else {
         ""
     };
-    let rows: Vec<Job> = sqlx::query_as(&format!(
-        "SELECT {} {}
-                 AND ($3::text IS NULL OR j.state=$3) AND ($4::text IS NULL OR j.kind=$4)
-                 AND ($5::uuid IS NULL OR j.library_id=$5) {changes}
-                 AND ($6::uuid IS NULL OR (j.submitted_at,j.job_id)<($7::timestamptz,$6))
-                 ORDER BY j.submitted_at DESC,j.job_id DESC LIMIT $8",
-        Job::COLUMNS,
+    let matches = format!(
+        "{} AND ($3::text IS NULL OR j.state=$3) AND ($4::text IS NULL OR j.kind=$4)
+            AND ($5::uuid IS NULL OR j.library_id=$5) {changes}",
         job_history::VISIBLE
-    ))
-    .bind(principal.user_id)
-    .bind(principal.is_operator)
-    .bind(query.state.as_deref())
-    .bind(query.kind.as_deref())
-    .bind(query.library_id)
-    .bind(after.map(|(id, _)| id))
-    .bind(after.map(|(_, time)| time))
-    .bind((query.limit + 1) as i64)
-    .fetch_all(&mut *conn)
-    .await
-    .map_err(pg::Error::from)?;
+    );
+    let remaining = "$6::uuid IS NULL OR (j.submitted_at,j.job_id)<($7::timestamptz,$6)";
+    let statement = format!(
+        "{} SELECT {} {} {matches} AND ({remaining})
+         ORDER BY j.submitted_at DESC,j.job_id DESC LIMIT $8",
+        jobs::HISTORY,
+        Job::COLUMNS,
+        Job::READ_FIELDS
+    );
+    let bind = |sql| {
+        sqlx::query(sql)
+            .bind(principal.user_id)
+            .bind(principal.is_operator)
+            .bind(query.state.as_deref())
+            .bind(query.kind.as_deref())
+            .bind(query.library_id)
+            .bind(after.map(|(id, _)| id))
+            .bind(after.map(|(_, time)| time))
+    };
+    let mut tx = catalog::read_snapshot(&mut conn).await?;
+    let rows = bind(&statement)
+        .bind((query.limit + 1) as i64)
+        .try_map(|row| Job::from_row(&row))
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(pg::Error::from)?;
     let result = page(rows, query.limit, |j| {
         encode_time_cursor(&prefix, j.job_id, j.submitted_at)
     });
-    Ok(Json(Page {
+    let response = Page {
         items: result.items.iter().map(Job::value).collect(),
         next_cursor: result.next_cursor,
-    }))
+    };
+    let count = format!(
+        "{} SELECT count(*),count(*) FILTER (WHERE NOT ({remaining})) {matches}",
+        jobs::HISTORY
+    );
+    let response = response
+        .numbered(
+            query.include_total,
+            query.limit,
+            after.is_none(),
+            bind(&count)
+                .try_map(|row| <(i64, i64)>::from_row(&row))
+                .fetch_one(&mut *tx),
+        )
+        .await?;
+    tx.commit().await.map_err(pg::Error::from)?;
+    Ok(Json(response))
 }
 
 pub(super) async fn job_access(
@@ -1090,8 +1150,10 @@ pub(super) async fn job_access(
     id: Uuid,
 ) -> Result<Job, pg::Error> {
     let job: Job = sqlx::query_as(&format!(
-        "SELECT {} FROM scan_jobs j WHERE j.job_id=$1",
-        Job::COLUMNS
+        "{} SELECT {} {} FROM job_history j WHERE j.job_id=$1",
+        jobs::HISTORY,
+        Job::COLUMNS,
+        Job::READ_FIELDS
     ))
     .bind(id)
     .fetch_optional(&mut *conn)
@@ -1132,12 +1194,14 @@ async fn attempts(
     State(api): State<Api>,
     headers: HeaderMap,
     path: Result<Path<String>, PathRejection>,
-    query: Result<Query<PageQuery>, QueryRejection>,
-) -> Result<Json<Page<Attempt>>, Problem> {
+    query: Result<Query<NumberedQuery>, QueryRejection>,
+) -> Result<Json<NumberedPage<Attempt>>, Problem> {
     let id = path_id(path)?;
-    let query = page_query(query)?;
+    let Query(query) = query.map_err(|_| Problem::Invalid)?;
+    super::catalog::check_page(query.limit, query.cursor.as_deref())?;
     let (mut conn, principal, _) = api.authenticate(&headers, false, false).await?;
-    job_access(&mut conn, &principal, id).await?;
+    let mut tx = catalog::read_snapshot(&mut conn).await?;
+    job_access(&mut tx, &principal, id).await?;
     let scope = cursor_scope("ja1", principal.user_id, id);
     let after = query
         .cursor
@@ -1159,12 +1223,23 @@ async fn attempts(
     .bind(id)
     .bind(after)
     .bind((query.limit + 1) as i64)
-    .fetch_all(&mut *conn)
+    .fetch_all(&mut *tx)
     .await
     .map_err(pg::Error::from)?;
-    Ok(Json(page(rows, query.limit, |attempt: &Attempt| {
+    let result = page(rows, query.limit, |attempt: &Attempt| {
         format!("{scope}{}", attempt.generation)
-    })))
+    });
+    let counts = sqlx::query_as(
+        "SELECT count(*),count(*) FILTER (WHERE generation >= $2) FROM scan_attempts WHERE job_id=$1",
+    )
+    .bind(id)
+    .bind(after)
+    .fetch_one(&mut *tx);
+    let result = result
+        .numbered(query.include_total, query.limit, after.is_none(), counts)
+        .await?;
+    tx.commit().await.map_err(pg::Error::from)?;
+    Ok(Json(result))
 }
 
 async fn cancel(

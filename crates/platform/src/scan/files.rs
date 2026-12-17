@@ -1,13 +1,13 @@
 use std::{
     collections::VecDeque,
     ffi::{CStr, CString, OsStr},
-    fs::{self, File, Metadata},
+    fs::{File, Metadata},
     io::{self, Read},
     os::{
         fd::{AsRawFd, FromRawFd, RawFd},
         unix::{ffi::OsStrExt, fs::MetadataExt},
     },
-    path::{Path, PathBuf},
+    path::Path,
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -49,16 +49,23 @@ pub(super) fn ignored(handle: &File) -> io::Result<bool> {
 }
 
 pub(super) fn excluded(root: &File, path: &Path) -> bool {
-    path.iter().any(hidden)
-        || path
-            .ancestors()
-            .skip(1)
-            .take_while(|p| !p.as_os_str().is_empty())
-            .any(|dir| {
-                relative(root, dir, true)
-                    .and_then(|f| ignored(&f))
-                    .unwrap_or(false)
-            })
+    check_exclusion(root, path).unwrap_or(false)
+}
+
+pub(super) fn check_exclusion(root: &File, path: &Path) -> io::Result<bool> {
+    if path.iter().any(hidden) {
+        return Ok(true);
+    }
+    for dir in path
+        .ancestors()
+        .skip(1)
+        .take_while(|p| !p.as_os_str().is_empty())
+    {
+        if ignored(&relative(root, dir, true)?)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 #[repr(C)]
@@ -186,7 +193,7 @@ impl Stamp {
     }
 }
 
-#[derive(Clone, sqlx::FromRow)]
+#[derive(Clone, PartialEq, sqlx::FromRow)]
 pub struct Root {
     pub root_id: Uuid,
     pub library_id: Uuid,
@@ -236,7 +243,7 @@ pub struct Inventory {
     pub total: i64,
 }
 
-fn disc_name(path: &Path) -> bool {
+pub(super) fn disc_name(path: &Path) -> bool {
     path.file_name()
         .and_then(OsStr::to_str)
         .and_then(super::recognition::disc_folder)
@@ -248,6 +255,12 @@ impl Inventory {
         self.directories
             .iter()
             .all(|(dir, stamp)| directory_matches(pin, dir, stamp))
+    }
+
+    pub(super) fn changed(&self, pin: &File) -> bool {
+        self.directories
+            .iter()
+            .any(|(dir, stamp)| directory_changed(pin, dir, stamp))
     }
 
     pub fn single(&self) -> bool {
@@ -275,6 +288,16 @@ impl Inventory {
         cap: usize,
         stop: &tokio::sync::watch::Receiver<bool>,
     ) -> Result<Self> {
+        let mut remaining = cap;
+        Self::scoped(&root, group, &mut remaining, stop)
+    }
+
+    pub(super) fn scoped(
+        root: &File,
+        group: &str,
+        remaining: &mut usize,
+        stop: &tokio::sync::watch::Receiver<bool>,
+    ) -> Result<Self> {
         let path = Path::new(group);
         ensure!(
             !path.as_os_str().is_empty()
@@ -289,18 +312,13 @@ impl Inventory {
             directories: Vec::new(),
             total: 0,
         };
-        if excluded(&root, path) {
+        if excluded(root, path) {
             return Ok(inventory);
         }
-        let mut remaining = cap;
         let mut pending = VecDeque::from([path.to_owned()]);
         while let Some(dir) = pending.pop_front() {
             ensure!(!*stop.borrow(), "enumeration cancelled");
-            ensure!(
-                dir.components().count() <= 48,
-                "target directory depth exceeded"
-            );
-            let mut reader = match DirectoryReader::open(&root, &dir) {
+            let mut reader = match DirectoryReader::open(root, &dir) {
                 Ok(reader) => reader,
                 Err(e) if dir == path && e.kind() == io::ErrorKind::NotFound => {
                     return Ok(inventory);
@@ -311,7 +329,7 @@ impl Inventory {
                         && path.components().count() == 1
                         && audio(path) =>
                 {
-                    relative(&root, path, false)?;
+                    relative(root, path, false)?;
                     inventory
                         .directories
                         .push((String::new(), Stamp::from(root.metadata()?).key()));
@@ -325,8 +343,8 @@ impl Inventory {
                 .directories
                 .push((name.to_owned(), reader.stamp.clone()));
             loop {
-                let (entries, done) = reader.page(remaining.clamp(1, 512), stop)?;
-                remaining = remaining
+                let (entries, done) = reader.page((*remaining).clamp(1, 512), stop)?;
+                *remaining = remaining
                     .checked_sub(entries.len())
                     .context("target enumeration budget exceeded")?;
                 for entry in entries {
@@ -501,6 +519,18 @@ impl DirectoryReader {
     }
 }
 
+// A read error is not proof of a concurrent write. Only a changed stamp
+// or a vanished directory qualifies for an automatic deferral.
+pub(super) fn directory_changed(root: &File, path: &str, stamp: &str) -> bool {
+    match relative(root, Path::new(path), true).and_then(|dir| dir.metadata()) {
+        Ok(meta) => Stamp::from(meta).key() != stamp,
+        Err(e) => matches!(
+            e.kind(),
+            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+        ),
+    }
+}
+
 pub fn directory_matches(root: &File, path: &str, stamp: &str) -> bool {
     relative(root, Path::new(path), true)
         .and_then(|dir| dir.metadata())
@@ -582,7 +612,7 @@ pub fn read_small(root: &File, path: &Path, max: usize) -> Result<Option<SmallFi
     Ok(Some(SmallFile { bytes, stamp }))
 }
 
-fn natural(left: &str, right: &str) -> std::cmp::Ordering {
+pub(crate) fn natural(left: &str, right: &str) -> std::cmp::Ordering {
     use std::cmp::Ordering::Equal;
     let (mut left, mut right) = (left.as_bytes(), right.as_bytes());
     while let (Some(a), Some(b)) = (left.first(), right.first()) {
@@ -629,38 +659,4 @@ pub fn missing(root: &File, path: &str) -> bool {
             io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
         ),
     }
-}
-
-/// Discover a bounded set of notification paths. Scan coverage never relies on this set.
-pub fn watch_paths(root: &File, slots: usize, entries: &mut usize) -> Vec<PathBuf> {
-    let mut paths = Vec::new();
-    let mut pending = VecDeque::from([PathBuf::new()]);
-    while let Some(path) = pending.pop_front() {
-        let Ok(handle) = relative(root, &path, true) else {
-            continue;
-        };
-        paths.push(path.clone());
-        if paths.len() >= slots {
-            break;
-        }
-        if !path.as_os_str().is_empty() && ignored(&handle).unwrap_or(true) {
-            continue;
-        }
-        let Ok(children) = fs::read_dir(format!("/proc/self/fd/{}", handle.as_raw_fd())) else {
-            continue;
-        };
-        for entry in children {
-            if *entries == 0 || paths.len() + pending.len() >= slots {
-                break;
-            }
-            *entries -= 1;
-            if let Ok(entry) = entry
-                && !hidden(&entry.file_name())
-                && entry.file_type().is_ok_and(|kind| kind.is_dir())
-            {
-                pending.push_back(path.join(entry.file_name()));
-            }
-        }
-    }
-    paths
 }

@@ -1,0 +1,195 @@
+.player-rate {
+  container: rate / size;
+  height: clamp(284px, 19rem, 24rem);
+}
+.rate-panel {
+  display: flex;
+  flex-direction: column;
+  min-height: 100%;
+  max-width: 29rem;
+  margin-inline: auto;
+  font-variant-numeric: tabular-nums;
+}
+.rate-slider {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  justify-content: center;
+  gap: clamp(14px, 7cqh, 28px);
+  padding-block: 12px 18px;
+  border-radius: 12px;
+  touch-action: pan-y pinch-zoom;
+  cursor: grab;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+}
+.rate-slider:active {
+  cursor: grabbing;
+}
+.rate-value {
+  color: var(--ink-primary);
+  text-align: center;
+  font-weight: 630;
+  font-size: clamp(2rem, 13cqw, 2.875rem);
+  line-height: 1.2;
+  letter-spacing: -0.025em;
+}
+.rate-value > span {
+  font-size: 0.74em;
+  margin-left: 0.04em;
+}
+.rate-scale {
+  --mark: 2rem;
+  position: relative;
+  padding-block: 13px 2px;
+  overflow: clip;
+  mask-image: linear-gradient(to right, transparent, #000 10% 90%, transparent);
+}
+.rate-scale::before,
+.rate-scale::after {
+  content: "";
+  position: absolute;
+  left: 50%;
+  transform: translateX(-50%);
+  pointer-events: none;
+  z-index: 1;
+  background: var(--accent);
+}
+.rate-scale::before {
+  width: 10px;
+  height: 6px;
+  top: 1px;
+  clip-path: polygon(0 0, 100% 0, 50% 100%);
+}
+.rate-scale::after {
+  width: 3px;
+  height: calc(var(--mark) + 4px);
+  top: 13px;
+  border-radius: 3px;
+}
+.rate-ticks {
+  display: flex;
+  margin: auto;
+  pointer-events: none;
+}
+.rate-ticks > span {
+  display: flex;
+  flex: 0 0 100%;
+  flex-direction: column;
+  align-items: center;
+  height: calc(var(--mark) + 1.75rem);
+  min-width: 0;
+  color: var(--ink-muted);
+  font-size: 0.8125rem;
+  line-height: 1.25;
+}
+.rate-ticks > span::before {
+  content: "";
+  width: 1.5px;
+  height: calc(var(--mark) * 0.6);
+  border-radius: 2px;
+  background: currentColor;
+  opacity: 0.58;
+}
+.rate-ticks [data-mark="half"]::before {
+  height: calc(var(--mark) * 0.8);
+}
+.rate-ticks [data-mark="major"]::before {
+  height: var(--mark);
+  width: 2px;
+  opacity: 0.95;
+}
+.rate-ticks > span > span {
+  margin-top: 0.45rem;
+  white-space: nowrap;
+}
+.rate-presets {
+  display: flex;
+  justify-content: center;
+  gap: clamp(4px, 2cqw, 12px);
+  margin-bottom: clamp(0px, 4cqh, 20px);
+}
+.rate-presets button {
+  flex: 1;
+  min-width: 0;
+  min-height: 44px;
+  border-radius: 999px;
+  white-space: nowrap;
+  color: var(--ink-secondary);
+  background: var(--glass-bg-subtle);
+  font-size: min(4.95cqw, clamp(13px, 4.65cqw, 1rem));
+  font-weight: 600;
+  transition:
+    background-color 140ms,
+    color 140ms,
+    transform 140ms var(--ease-out);
+}
+.rate-presets button:nth-child(2) {
+  flex-grow: 1.16;
+}
+@media (hover: hover) and (pointer: fine) {
+  .rate-presets button:hover {
+    background: var(--glass-bg-hover);
+    color: var(--accent-strong);
+  }
+}
+.rate-presets button[aria-pressed="true"] {
+  color: var(--accent-strong);
+  background: color-mix(in srgb, var(--accent) 14%, var(--paper));
+  box-shadow: inset 0 0 0 1.5px var(--accent-border);
+}
+.rate-presets button:active {
+  transform: scale(0.95);
+}
+@container rate (width < 246px) {
+  .rate-presets {
+    flex-wrap: wrap;
+    gap: 4px;
+  }
+  .rate-presets button,
+  .rate-presets button:nth-child(2) {
+    flex: 0 0 31%;
+    font-size: min(0.9rem, 6.5cqw);
+  }
+}
+@container rate (height < 280px) or (height < 17rem) or (width < 246px) {
+  .rate-slider {
+    gap: 8px;
+    padding-block: 4px 8px;
+  }
+  .rate-presets {
+    margin-bottom: 0;
+  }
+  .rate-value {
+    font-size: min(2.125rem, 16cqh, 36px);
+  }
+  .rate-scale {
+    --mark: 24px;
+  }
+  .rate-ticks > span {
+    height: calc(var(--mark) + min(1.75rem, 30px));
+    font-size: min(0.8125rem, 15px);
+  }
+}
+@container rate (height < 235px) or ((width < 246px) and (height < 270px)) {
+  .rate-slider {
+    min-height: 86px;
+    padding-block: 0 4px;
+    gap: 4px;
+  }
+  .rate-value {
+    font-size: clamp(22px, 15cqh, 30px);
+  }
+  .rate-scale {
+    --mark: 20px;
+    padding-block: 10px 0;
+  }
+  .rate-scale::after {
+    top: 10px;
+  }
+  .rate-ticks > span {
+    font-size: 12px;
+    height: calc(var(--mark) + 21px);
+  }
+}

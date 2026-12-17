@@ -3,9 +3,9 @@ use std::{env, fmt::Write, fs, path::PathBuf};
 use sha2::{Digest, Sha256};
 
 const HEADER: &str = "-- migration: ";
-// The v0.1.0 files, in order, with just the section headers added.
-const PUBLISHED_THROUGH: usize = 49;
-const PUBLISHED_SHA256: &str = "017dacf7cff42efb0bbe21656e17f9d1010d044e244d470e8cae3e1b88d66adb";
+// Released SQLx history is immutable. Add new versions after this prefix.
+const PUBLISHED_THROUGH: usize = 61;
+const PUBLISHED_SHA256: &str = "4d4df5362ee5289313a549da7afbc2f9c39e2e8a79d59ea5b864e81310d03fdd";
 
 fn main() {
     let dir = "../../migrations";

@@ -29,6 +29,7 @@ export const jobKinds: Record<string, string> = {
   cleanup: "缓存清理",
 };
 export function jobTitle(job: Job) {
+  if (job.automatic && job.local_count) return job.unchanged ? "局部扫描 · 无变化" : "自动局部扫描";
   if (job.automatic) return job.unchanged ? "自动扫描 · 无变化" : "自动扫描";
   return jobKinds[job.type] || job.type;
 }
@@ -38,6 +39,7 @@ export const jobStates: Record<string, string> = {
   succeeded: "已完成",
   failed: "失败",
   retry_wait: "等待重试",
+  deferred: "已延后",
   cancelled: "已取消",
   cancel_requested: "正在取消",
   saved: "已保存",
@@ -55,6 +57,21 @@ export const jobStates: Record<string, string> = {
 
 export function jobActive(state: string) {
   return ["queued", "running", "retry_wait", "cancel_requested"].includes(state);
+}
+
+export function jobNeedsRefresh(job: Job) {
+  return jobActive(job.state) || (!!job.retry && jobActive(job.retry.state));
+}
+
+export function jobProgressLabel(job: Job) {
+  if (job.state === "deferred") return job.newest_error_code === "SCAN_RECONCILE_REQUIRED" ? "已转为完整核对" : "扫描时文件有变动";
+  const scan = job.type === "scan" && !job.target_id && job.scan_counts;
+  if (scan && !scan.enumerated) {
+    if (job.state === "running") return "正在遍历目录…";
+    if (job.state === "failed" && scan.walked_entries && !scan.probe_calls)
+      return "已遍历 " + scan.walked_entries.toLocaleString("zh-CN") + " 项";
+  }
+  return jobProgress(job.progress);
 }
 
 export function jobProgress({

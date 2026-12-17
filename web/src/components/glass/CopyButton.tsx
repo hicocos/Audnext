@@ -59,7 +59,7 @@ export function CopyButton({
       await navigator.clipboard.writeText(value);
       report("success");
       onCopied?.();
-      if (confirmation) notify(confirmation, "success");
+      notify(confirmation ?? "已复制", "success");
     } catch {
       report("error");
       onManual?.(value);

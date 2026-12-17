@@ -216,6 +216,7 @@ pub(crate) async fn authenticate(
            AND d.plugin_id IS NOT DISTINCT FROM $3
            AND ($3 IS NULL OR EXISTS (SELECT FROM builtin_plugins WHERE id=$3 AND enabled))
            AND u.disabled_at IS NULL AND u.erased_at IS NULL
+           AND (u.is_operator OR telegram_access_allowed(u.user_id))
            AND (u.is_operator OR u.membership_expires_at IS NULL OR u.membership_expires_at>clock_timestamp())",
     )
     .bind(access.hash.as_slice())
@@ -225,6 +226,32 @@ pub(crate) async fn authenticate(
     .await?
     .filter(|principal| access.kind.allows(principal.is_operator))
     .ok_or(Error::Credentials)
+}
+
+/// Resolve a player's short-lived ticket only for the device that
+/// opened this ABS session. Audio still goes through the same playback,
+/// library grant, policy and source checks as a bearer-authenticated track.
+pub(crate) async fn abs_player(conn: &mut PgConnection, session: Uuid) -> Result<Principal, Error> {
+    sqlx::query_as(
+        "SELECT u.user_id, f.family_id, d.device_id, u.is_operator, u.membership_expires_at
+         FROM playback_sessions s
+         JOIN devices d ON d.device_id=s.device_id AND d.user_id=s.user_id
+         JOIN credential_families f ON f.device_id=d.device_id
+         JOIN users u ON u.user_id=d.user_id
+         JOIN builtin_plugins b ON b.id=d.plugin_id AND b.enabled
+         WHERE s.session_id=$1 AND s.media_channel=$2 AND (s.playback_mode='direct' OR (s.playback_mode='transcode' AND s.playback_hls))
+           AND NOT s.closed AND s.active_until>statement_timestamp() AND s.sync_deadline_at>statement_timestamp()
+           AND d.plugin_id=$2 AND d.revoked_at IS NULL AND d.removed_at IS NULL
+           AND f.transport='bearer' AND f.revoked_at IS NULL AND f.expires_at>statement_timestamp()
+           AND NOT u.is_operator AND u.disabled_at IS NULL AND u.erased_at IS NULL
+           AND telegram_access_allowed(u.user_id)
+           AND (u.membership_expires_at IS NULL OR u.membership_expires_at>clock_timestamp())",
+    )
+    .bind(session)
+    .bind(plugins::AUDIOBOOKSHELF)
+    .fetch_optional(conn)
+    .await?
+    .ok_or(Error::Missing)
 }
 
 pub(crate) enum SignInChannel {
@@ -237,6 +264,7 @@ pub(crate) struct SignIn<'a> {
     pub device_id: Option<Uuid>,
     pub device_name: &'a str,
     pub channel: SignInChannel,
+    pub telegram: Option<super::telegram::Proof>,
     pub access_ttl: u32,
     pub family_ttl: u32,
 }
@@ -247,6 +275,7 @@ pub(crate) async fn login(conn: &mut PgConnection, input: SignIn<'_>) -> Result<
         device_id,
         device_name,
         channel,
+        telegram,
         access_ttl,
         family_ttl,
     } = input;
@@ -261,6 +290,11 @@ pub(crate) async fn login(conn: &mut PgConnection, input: SignIn<'_>) -> Result<
     if let Some(plugin) = plugin {
         plugins::lock_enabled(&mut tx, plugin).await?;
     }
+    let bot = if account.is_operator {
+        None
+    } else {
+        super::telegram::policy(&mut tx, true).await?
+    };
     accounts::lock_user(&mut tx, user).await?;
     let (operator, expired): (bool, bool) = sqlx::query_as(
         "SELECT is_operator,
@@ -275,7 +309,15 @@ pub(crate) async fn login(conn: &mut PgConnection, input: SignIn<'_>) -> Result<
     if operator != account.is_operator || !kind.allows(operator) {
         return Err(Error::Credentials);
     }
+    if operator && telegram.is_some() {
+        return Err(Error::TelegramBound);
+    }
+    let linked = super::telegram::bind_login(&mut tx, bot, user, telegram).await?;
     if expired {
+        // A reader may still need the site's existing grace-period renewal.
+        if linked {
+            tx.commit().await?;
+        }
         return Err(Error::MembershipExpired);
     }
     let device: Device = if let Some(id) = device_id {
@@ -367,6 +409,7 @@ pub(crate) async fn refresh(
          FROM credential_families f JOIN devices d USING(device_id) JOIN users u USING(user_id)
          WHERE family_id=$1 AND f.revoked_at IS NULL AND f.expires_at>clock_timestamp()
            AND d.revoked_at IS NULL AND u.disabled_at IS NULL AND u.erased_at IS NULL
+           AND (u.is_operator OR telegram_access_allowed(u.user_id))
            AND (u.is_operator OR u.membership_expires_at IS NULL OR u.membership_expires_at>clock_timestamp())",
     )
     .bind(family)
@@ -421,6 +464,7 @@ pub(crate) async fn abs_refresh_device(
            AND f.expires_at>statement_timestamp() AND d.revoked_at IS NULL
            AND p.id=$2 AND p.enabled AND NOT u.is_operator
            AND u.disabled_at IS NULL AND u.erased_at IS NULL
+           AND telegram_access_allowed(u.user_id)
            AND (u.membership_expires_at IS NULL OR u.membership_expires_at>clock_timestamp())",
     )
     .bind(refresh.hash.as_slice())

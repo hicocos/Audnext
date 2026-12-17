@@ -9,7 +9,7 @@ import { useAccountData } from "@/hooks/useAccountData";
 import { useOperationLibraries } from "@/hooks/useOperationLibraries";
 import { useVisibleRefresh } from "@/hooks/useVisibleRefresh";
 import { describeError } from "@/lib/api";
-import { jobActive, jobKinds, jobProgress, jobStates, jobTitle } from "@/lib/admin";
+import { jobActive, jobKinds, jobNeedsRefresh, jobProgressLabel, jobStates, jobTitle } from "@/lib/admin";
 import { formatShortDateTime, UUID_RE } from "@/lib/format";
 import type { Job, Page } from "@/lib/types";
 import {
@@ -28,7 +28,7 @@ import { JobInspector, JobStatus } from "@/components/admin/JobInspector";
 import { ScanLoading, ScanSettings } from "@/components/admin/ScanSettings";
 import { CursorPager } from "@/components/CursorPager";
 
-const states = ["queued", "running", "retry_wait", "cancel_requested", "failed", "cancelled", "succeeded"];
+const states = ["queued", "running", "retry_wait", "cancel_requested", "failed", "deferred", "cancelled", "succeeded"];
 
 function Cleanup({ close, onJob }: { close: () => void; onJob: (id: string) => void }) {
   const { accountRequest } = useApp();
@@ -60,7 +60,7 @@ function Cleanup({ close, onJob }: { close: () => void; onJob: (id: string) => v
           <option value="orphan_attempts">残留的临时转码文件</option>
         </GlassSelect>
         <p className="text-sm leading-7 text-[var(--ink-secondary)]">
-          影响全站书库。原始录音将保留，部分音频在下次播放时需要重新转码。
+          影响全站书库。原始音频将保留，部分文件在下次播放时需要重新转码。
         </p>
         <GlassSlideToConfirm key={scope} disabled={busy} label="滑动提交清理任务" onConfirm={submit} />
       </div>
@@ -86,7 +86,7 @@ export function AdminJobsPage() {
   const includeQuiet = search.get("history") === "all";
   const canHide = (!type || type === "scan") && (!filter || filter === "succeeded") &&
     (!!manageable.length || (scope.loading && !scope.libraries.length));
-  const params = new URLSearchParams({ limit: "25" });
+  const params = new URLSearchParams({ limit: "25", include_total: "true" });
   if (!includeQuiet) params.set("hide_unchanged", "true");
   if (libraryId) params.set("library_id", libraryId);
   if (type) params.set("type", type);
@@ -94,13 +94,13 @@ export function AdminJobsPage() {
   if (search.get("page")) params.set("cursor", search.get("page")!);
   const { data, error, loading, reload } = useAccountData<Page<Job>>("/jobs?" + params);
   const rows = data?.items || [];
-  const active = rows.some((job) => jobActive(job.state));
+  const active = rows.some(jobNeedsRefresh);
   useVisibleRefresh(
-    active && !current && !dialog,
+    (active || (!!manageable.length && !search.has("page"))) && !current && !dialog,
     () => {
       if (!loading) reload();
     },
-    8000,
+    active ? 8000 : 15000,
   );
 
   const setFilter = (key: string, value: string) => {
@@ -182,7 +182,7 @@ export function AdminJobsPage() {
             }}
             onRemoved={() => afterRemoval(true)}
           >
-            从我的列表移除当前筛选范围内已成功、失败或取消的任务，包含其他页。
+            从我的列表移除当前筛选范围内已结束的记录，包括已延后的扫描和其他页的记录。
             不会停止运行中的任务，也不会清理书目、音频或播放缓存。仍可按编号查询详情。
           </RemoveRecords>
           <GlassButton
@@ -319,17 +319,17 @@ export function AdminJobsPage() {
                         </span>
                       </span>
                       <span>
-                        <JobStatus state={job.state} />
+                        <JobStatus job={job} />
                       </span>
                       <span className="tabular-nums text-[var(--ink-secondary)]">
-                        {jobProgress(job.progress)}
+                        {jobProgressLabel(job)}
                       </span>
                       <span className="text-xs text-[var(--ink-muted)]">
                         {formatShortDateTime(job.submitted_at)}
                       </span>
                       <ArrowUpRight size={17} className="text-[var(--accent)]" />
                     </button>
-                    {["succeeded", "failed", "cancelled"].includes(job.state) && (
+                    {["succeeded", "failed", "cancelled", "deferred"].includes(job.state) && (
                       <RemoveRecords
                         label={"删除任务记录 " + jobTitle(job) + " " + job.job_id.slice(0, 8)}
                         title="删除任务记录"
@@ -346,7 +346,7 @@ export function AdminJobsPage() {
             </ul>
           </GlassCard>
         ))}
-      <CursorPager next={data?.next_cursor} busy={loading} />
+      <CursorPager data={data} busy={loading} />
       {dialog === "cleanup" && profile?.administrator && (
         <Cleanup close={() => setDialog(null)} onJob={showJob} />
       )}

@@ -4,7 +4,6 @@ export function SaveHeart({ saved, changed }: { saved: boolean; changed: boolean
   return (
     <span className="save-heart" data-pop={(saved && changed) || undefined} aria-hidden="true">
       <Heart size={17} />
-      {saved && changed && <i />}
     </span>
   );
 }

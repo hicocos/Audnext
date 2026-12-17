@@ -18,7 +18,7 @@ import { GlassButton, GlassModal, GlassSelect, GlassSwitch, InfoCallout } from "
 
 const options: { key: keyof Rights; label: string; help: string }[] = [
   { key: "read", label: "浏览书库", help: "查看书目和封面。关闭时一并取消收听和下载权限。" },
-  { key: "play", label: "在线收听", help: "允许在已授权的设备上播放录音。" },
+  { key: "play", label: "在线收听", help: "允许在已授权的设备上播放音频。" },
   { key: "group", label: "加入下载组", help: "允许下载该书库的原始音频文件。" },
   { key: "edit", label: "编辑书目", help: "调整书目信息，批量替换标签。" },
   { key: "publish", label: "审核与发布", help: "管理书目的发布状态。" },

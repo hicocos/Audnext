@@ -136,6 +136,7 @@ impl Attempt<'_> {
         let (encoding, mut encoded) = watch::channel(None);
         let encode = async {
             let limits = ToolLimits {
+                duration_ms: 0,
                 staging: budget,
                 file: PART_LIMIT as i64,
                 pcm_bytes: None,
@@ -214,6 +215,69 @@ impl Attempt<'_> {
         })
     }
 
+    pub(super) async fn transport(
+        &self,
+        input: &Source,
+        window: Window,
+        budget: i64,
+    ) -> Result<Publication> {
+        let duration = window.duration(input);
+        if duration > 12_120 {
+            return Err(Failure("DERIVED_LIMIT"));
+        }
+        let (file, source) = self.open_source(input).await?;
+        let mut args = base_args();
+        // Align both ends on the book's 48 kHz AAC-LC frame grid. Rounding
+        // segment lengths independently would accumulate a frame on every
+        // other boundary, and restarting the encoder adds a priming packet.
+        let frame = |ms: i64| (ms * 48 + 512) / 1024;
+        let origin = input.offset + window.origin;
+        let start = frame(origin);
+        let samples = (frame(origin + duration) - start).max(1) * 1024;
+        let seconds = |frames: i64| format!("{:.6}", frames as f64 * 1024.0 / 48000.0);
+        if window.origin > 0 {
+            let at = args.iter().position(|s| s == "-i").unwrap();
+            args.splice(at..at, ["-ss".into(), seconds(start - frame(input.offset))]);
+        }
+        args.extend([
+            "-map".into(),
+            format!("0:{}", input.stream),
+            "-af".into(),
+            format!("aresample=48000,apad=pad_len=5760,atrim=end_sample={samples}"),
+        ]);
+        args.extend(["-map_metadata", "-1", "-map_chapters", "-1"].map(str::to_owned));
+        codec(&mut args, false);
+        let path = self.dir.join("segment.ts");
+        args.extend([
+            "-bsf:a".into(),
+            "noise=drop=not(n)".into(),
+            "-muxdelay".into(),
+            "0".into(),
+            "-output_ts_offset".into(),
+            seconds(start),
+            "-f".into(),
+            "mpegts".into(),
+            path_arg(&path)?,
+        ]);
+        self.tool(&file, &args, budget.min(PART_LIMIT as i64), duration)
+            .await?;
+        let data = crate::local_file::read_async(&path, PART_LIMIT as usize).await?;
+        if data.is_empty()
+            || !data.len().is_multiple_of(188)
+            || data.chunks_exact(188).any(|p| p[0] != 0x47)
+        {
+            return Err(Failure("DERIVED_INVALID_OUTPUT"));
+        }
+        self.validate_audio(&[], &data, samples as u64 * 2).await?;
+        let sealed = self.seal_part(path, &data, origin, PART_LIMIT).await?;
+        Ok(Publication {
+            sources: vec![source],
+            files: vec![sealed],
+            coverage: duration,
+            ..Default::default()
+        })
+    }
+
     async fn validate_audio(&self, init: &[u8], part: &[u8], pcm_bytes: u64) -> Result<()> {
         // Decode the exact bounded bytes that were structurally checked.
         // The staging digests below bind publication to these same bytes.
@@ -248,7 +312,7 @@ impl Attempt<'_> {
             "-protocol_whitelist",
             "file",
             "-f",
-            "mov",
+            if init.is_empty() { "mpegts" } else { "mov" },
             "-i",
             "/proc/self/fd/3",
             "-map",
@@ -262,6 +326,7 @@ impl Attempt<'_> {
         .map(str::to_owned);
         let (_stop, stopped) = watch::channel(false);
         let limits = ToolLimits {
+            duration_ms: 0,
             staging: 0,
             file: 0,
             pcm_bytes: Some(pcm_bytes),

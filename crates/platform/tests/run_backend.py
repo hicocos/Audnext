@@ -2,10 +2,10 @@
 import argparse
 import json
 import os
-from pathlib import Path
 import shutil
 import subprocess
 import sys
+from pathlib import Path
 
 from backend_support import FFMPEG, FFPROBE, REPO
 
@@ -27,6 +27,8 @@ def main():
     env.pop("SCAN_LONG_TRACKS", None)
     if args.long:
         env["SCAN_LONG_TRACKS"] = "4096"
+        env.setdefault("SCAN_SOURCE_TRACKS", "10001")
+        env.setdefault("SCAN_EXTRA_ENTRIES", "200001")
     target = json.loads(subprocess.check_output(
         ["cargo", "metadata", "--locked", "--no-deps", "--format-version=1"]))["target_directory"]
     env["SCAN_TEST_BIN"] = str(Path(target) / ("release" if args.release else "debug"))
@@ -38,13 +40,14 @@ def main():
     check("cargo", "fmt", "--all", "--", "--check")
     check("cargo", "clippy", "--locked", "--workspace", "--all-targets", "--", "-D", "warnings")
     check("cargo", "build", "--locked", "--workspace", *(["--release"] if args.release else []))
-    suites = ["database", "http_runtime", "supervisor", "worker", "operations", "geetest", "email_filter", "membership_rewards",
-              "catalog", "playback", "derived_media", "abs_import", "scan_recognition"]
+    suites = ["database", "http_runtime", "supervisor", "worker", "operations", "job_history", "geetest", "email_filter", "membership_rewards",
+              "catalog", "entity_avatars", "plugin_packages", "telegram", "telegram_community", "abs_reader", "abs_compat", "playback", "derived_media", "abs_import", "scan_recognition", "thumbnails", "library_limits", "source_scan", "scan_resilience", "scan_automation"]
     if not args.skip_edge:
         suites.append("media_edge")
-    large = {"catalog": ["--books", "12000", "--tracks", "6", "--runs", "9", "--clients", "4", "--mixed"],
-             "abs_import": ["--books", "400"],
-             "playback": ["--tracks", "4096", "--runs", "9", "--open-runs", "12"]}
+    large = {"library_limits": ["--long"], "telegram": ["--long"],
+             "catalog": ["--books", "12000", "--tracks", "6", "--runs", "9", "--clients", "4", "--mixed"],
+             "abs_import": ["--books", "880"],
+             "playback": ["--tracks", "20001", "--runs", "9", "--open-runs", "4"]}
     for suite in suites:
         options = large.get(suite, []) if args.long else []
         check(sys.executable, Path(__file__).with_name(suite + ".py"), *options)

@@ -1,10 +1,12 @@
 -- A selected page or a detail request already has a small set of version
 -- IDs. Avoid repeating a whole-catalog aggregation for each of those IDs.
 -- With no exceptions the two uncorrelated probes run once per statement.
--- Keep priority and empty-version semantics aligned with migration 0049.
+-- Keep priority and empty-version semantics aligned with migration 0050.
+LEFT JOIN media_source_versions src ON src.version_id=i.version_id
 LEFT JOIN LATERAL (
     SELECT CASE
         WHEN i.version_id IS NULL THEN NULL
+        WHEN src.version_id IS NOT NULL THEN CASE WHEN src.unavailable THEN 'faulted' ELSE 'installed' END
         WHEN NOT EXISTS (SELECT FROM version_snapshot_faults)
          AND NOT EXISTS (SELECT FROM media_contents WHERE snapshot_installed IS NOT TRUE)
         THEN 'installed'

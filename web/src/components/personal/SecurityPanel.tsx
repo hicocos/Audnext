@@ -19,9 +19,11 @@ import {
   GlassTabs,
   RefreshButton,
 } from "@/components/glass";
+import { TelegramProfileCard } from "./TelegramProfileCard";
 import { LoadError } from "@/components/ReaderState";
 
 export function SecurityPanel() {
+  const { site, profile } = useApp();
   const [password, setPassword] = useState(false);
   const [revision, setRevision] = useState(0);
   return (
@@ -38,6 +40,7 @@ export function SecurityPanel() {
           <ChevronRight size={17} className="ml-auto text-[var(--ink-muted)]" />
         </button>
       </GlassCard>
+      {site?.telegram_bot && profile && !profile.administrator && <TelegramProfileCard />}
       <Events key={revision} />
       {password && <ChangePassword close={() => setPassword(false)} />}
     </>

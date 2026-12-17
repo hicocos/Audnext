@@ -38,8 +38,8 @@ export const filterStatuses = [
 ];
 
 export function itemHealth(book: OpItem) {
-  if (book.health === "available" && book.has_audio === false) return "暂无录音";
-  if (book.health === "processing" && !book.media_version_id && !book.scan_state) return "暂无录音";
+  if (book.health === "available" && book.has_audio === false) return "暂无音频";
+  if (book.health === "processing" && !book.media_version_id && !book.scan_state) return "暂无音频";
   return statusLabels[book.health] || book.health;
 }
 

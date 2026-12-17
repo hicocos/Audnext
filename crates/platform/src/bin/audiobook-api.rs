@@ -42,6 +42,9 @@ async fn run() -> Result<()> {
             ))
             .await
         }
+        [command, digest] if command == "install-package" => {
+            audiobook_platform::http::install_package(digest).await
+        }
         [command, username, rest @ ..] if command == "bootstrap-user" => {
             let operator = match rest {
                 [] => false,
@@ -109,7 +112,7 @@ async fn run() -> Result<()> {
             Ok(())
         }
         _ => bail!(
-            "usage: audiobook-api [migrate [--through N] | bootstrap-user USERNAME [--operator] | account-reset USERNAME | metrics-token | revoke-metrics | add-library USERNAME DISPLAY_NAME PATH | register-root LIBRARY_ID PATH [--trust-local-moves] | abs-import preview|apply ...]"
+            "usage: audiobook-api [migrate [--through N] | install-package SHA256 | bootstrap-user USERNAME [--operator] | account-reset USERNAME | metrics-token | revoke-metrics | add-library USERNAME DISPLAY_NAME PATH | register-root LIBRARY_ID PATH [--trust-local-moves] | abs-import preview|apply ...]"
         ),
     }
 }

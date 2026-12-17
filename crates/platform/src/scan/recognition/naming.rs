@@ -5,7 +5,7 @@ use regex::Regex;
 use super::{Metadata, names, series, text};
 
 static ASIN: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?:^| )\[([A-Z0-9]{10})\](?: |$)").unwrap());
+    LazyLock::new(|| Regex::new(r"(?:^| )\[[A-Z0-9]{10}\](?: |$)").unwrap());
 static NARRATORS: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^(.+?)\s*[\{｛]([^{}｛｝]+)[\}｝]$").unwrap());
 static SEQUENCE: LazyLock<Regex> = LazyLock::new(|| {
@@ -16,7 +16,7 @@ static SEQUENCE: LazyLock<Regex> = LazyLock::new(|| {
     .unwrap()
 });
 static YEAR: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^\(?([0-9]{4})\)?\s+-\s+(.+)$").unwrap());
+    LazyLock::new(|| Regex::new(r"^\(?[0-9]{4}\)?\s+-\s+(.+)$").unwrap());
 static DISC: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)^(?:cd|disc|disk)\s*([0-9]{1,3})$").unwrap());
 
@@ -70,9 +70,9 @@ pub(in crate::scan) fn book_metadata(group: &str, single: bool, parse_subtitle: 
     let mut folder = Metadata::default();
     folder.fields.authors = author.and_then(names);
     let mut title = leaf.trim().to_owned();
-    if let Some(m) = ASIN.captures(&title) {
-        folder.bibliography.asin = Some(m[1].to_owned());
-        title.replace_range(m.get(0).unwrap().range(), " ");
+    // Exclude legacy directory decorations from the title without recording them.
+    if let Some(m) = ASIN.find(&title) {
+        title.replace_range(m.range(), " ");
         title = title.trim().to_owned();
     }
     if let Some(m) = NARRATORS.captures(&title) {
@@ -85,8 +85,7 @@ pub(in crate::scan) fn book_metadata(group: &str, single: bool, parse_subtitle: 
         series(&mut folder, collection, number.as_deref());
     }
     if let Some(m) = YEAR.captures(&title) {
-        folder.bibliography.published_year = Some(m[1].to_owned());
-        title = m[2].trim().to_owned();
+        title = m[1].trim().to_owned();
     }
     if parse_subtitle && let Some((name, subtitle)) = title.split_once(" - ") {
         folder.bibliography.subtitle = text(subtitle, 512);
@@ -123,8 +122,7 @@ mod tests {
             assert_eq!(b.fields.narrators.unwrap(), ["丙", "丁"]);
             assert_eq!(b.fields.series.unwrap(), ["系列"]);
             assert_eq!(b.sequences["系列"], number);
-            assert_eq!(b.bibliography.asin.as_deref(), Some("B002V0QK4C"));
-            assert_eq!(b.bibliography.published_year.as_deref(), Some("1994"));
+            assert_eq!(b.bibliography, Default::default());
         }
     }
 

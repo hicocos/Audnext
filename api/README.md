@@ -4,14 +4,25 @@
 
 | 调用方 | 入口 | 认证方式 |
 | --- | --- | --- |
-| 同源网页 | `/api/v1` | 登录选择 `transport: "web"`，由浏览器管理 Cookie。读者持有对应书库播放权限时可直接使用网页播放器。 |
+| 同源网页 | `/api/v1` | 登录选择 `transport: "web"`，由浏览器管理 Cookie。持有书库播放权限且站点允许网页播放时可直接使用网页播放器。 |
 | 原生客户端 | `/api/v1` | 登录选择 `transport: "bearer"`，以 `Authorization: Bearer …` 访问。受保护的播放操作同时要求部署配置的 mTLS App 入口。 |
-| Audiobookshelf 客户端 | `/abs` | 管理员开启兼容插件后，普通读者在该入口登录并取得专用凭据。停用后返回 404，再次开启需重新登录。[兼容范围](../docs/plugins/audiobookshelf.md) |
+| Audiobookshelf 客户端 | `/abs` | 管理员开启兼容插件后，普通读者在同一 HTTPS 地址登录、浏览、同步离线进度、书签和单库书单、查询个人统计、直放或转码播放及按授权下载音轨和整书，无需设备证书。停用后返回 404，再次开启需重新登录。[兼容范围](../docs/plugins/audiobookshelf.md) |
+| [Telegram 注册与读者自助](../docs/telegram.md) | `/api/v1/admin/telegram`、`/api/v1/admin/telegram/menu`、`/api/v1/auth/telegram`、`/api/v1/me/telegram` | 管理员管理绑定策略和菜单。访客用票据衔接注册，读者可管理本人的到期提醒。写请求与票据校验须携带同源 `Origin`。 |
 | 第三方目录插件 | `/extensions/{id}/{endpoint}` | 插件已安装且启用时可用，读取需要 Audnext 原生 Bearer。端点名称和输出字段由插件包声明。[插件包格式](../docs/plugins/README.md) |
+
+## App 接入路径
+
+| 任务 | 指南 |
+| --- | --- |
+| 建立原生会话、轮换凭据、搭建书墙 | [原生 API 入门](../docs/develop/api.md) · [Python 联调示例](examples/app.py) |
+| 读取音轨、跨轨续听、补传和解决冲突 | [播放会话与进度同步](../docs/develop/playback.md) |
+| 使用已有 ABS 客户端 | [连接 Audiobookshelf 客户端](../docs/develop/audiobookshelf.md) |
+| 自定义只读书目接口 | [安装和编写书目插件](../docs/develop/plugins.md) |
+| 查参数、认证和错误码 | [接口速查](../docs/develop/reference.md) · [构建本版本的可搜索离线文档](../docs/develop/README.md) |
 
 ## 第一次调用
 
-先访问站点的 `GET /api/v1/site` 读取公开规则。登录时向 `POST /api/v1/auth/login` 提交 JSON，填写 `username`、`password`、`transport` 和 `device_name`。已登记的客户端可复用服务端返回的 `device_id`。
+先访问站点的 `GET /api/v1/site` 读取公开规则。登录时向 `POST /api/v1/auth/login` 提交 JSON，填写 `username`、`password`、`transport` 和 `device_name`。已登记的客户端可将上次响应的 `device.device_id` 作为登录请求的 `device_id`。App 向 `POST /api/v1/auth/refresh` 发送仅含 `refresh_token` 的 JSON，不附加 Authorization 或刷新 Cookie。刷新后同时替换两枚凭据。
 
 Web 使用同源 HTTPS。访问 Cookie 的路径是 `/api/v1`，刷新 Cookie 的路径是 `/api/v1/auth/refresh`。两者均设置 `Secure`、`HttpOnly` 和 `SameSite=Strict`。浏览器会为同源写请求发送 `Origin`。如同时发送 `Authorization`，服务端优先校验该请求头。
 
@@ -69,12 +80,14 @@ if (library) {
 
 ## 从书目到播放
 
+App 用设备证书和原生 Bearer 从 App 入口调用 `GET /api/v1/items/{item_id}`，核对 `permissions.play` 和 `availability`。普通站点的 Bearer 请求不具备播放入口条件。`GET /api/v1/site` 的 `web_playback` 与可选的 `web_download` 只表示网页策略。启用媒体策略时，客户端还须满足相应的通道与设备绑定要求，见[媒体策略](../docs/develop/plugins.md#媒体策略与书目插件的区别)。
+
 1. 从书目列表取得 `item_id`。向 `POST /api/v1/playback/sessions` 提交当前设备 ID、播放偏好及支持的格式，并附上 `Idempotency-Key`。网络中断后重试同一次创建时，复用原键和请求内容。
 2. 读取 `201` 响应中的 `session.session_id`、`target_id` 和 `state`。如果是 `preparing`，按 `retry_after_seconds` 等待，再请求 `GET /api/v1/playback/sessions/{session_id}/playback?target_id=…`。如果返回 `409 MEDIA_UNAVAILABLE`，当前媒体不可播放。
 3. 当 `state` 为 `ready`，使用响应中 `resources[].url` 提供的地址。音轨支持字节范围请求，例如 `Range: bytes=0-1023`。成功的部分响应为 `206`，范围越界为 `416`。原生播放位置用毫秒，ABS 的整书播放时间用秒。
 4. 通过 `POST /api/v1/sync/batches` 提交播放进度，结束播放时调用 `POST /api/v1/playback/sessions/{session_id}/close` 释放会话。关闭会话只释放播放名额和当前目标。原设备仍可在会话返回的 `sync_deadline_at` 之前补传已暂存的进度事件。服务端接受批次后，再从本地待同步队列移除。
 
-网页使用同源 Cookie 读取音轨，App 使用设备 Bearer 并连接 mTLS 入口。原始封面与下载文件在站点入口均接受同源 Cookie 或设备 Bearer。封面要求书库读权，下载还要求该书库的下载组授权。交付整本离线音频需按下载端点的认证和权限要求访问。[离线客户端说明](../clients/offline/README.md)
+网页使用同源 Cookie 读取音轨，App 使用设备 Bearer 并连接 mTLS 入口。原始封面在站点入口接受同源 Cookie 或设备 Bearer。下载清单和文件默认也支持这两种凭据，站点媒体策略可进一步限制入口。封面要求书库读权，下载还要求该书库的下载组授权。交付整本离线音频需按下载端点的认证和权限要求访问。[离线客户端说明](../clients/offline/README.md)
 
 ## 注册、续期和通知
 
@@ -100,15 +113,20 @@ if (library) {
 | 生成邀请 | `POST /admin/invites` 接受 `quantity`、可选的 `note` 和 `membership_days`。使用 `group_id` 与 `group_revision` 指定角色组，省略两者时使用系统默认角色组。可发送 UUID 格式的 `Idempotency-Key` 避免重复创建。新码 12 位，一人一码，无领取期限，账号期限从注册成功起按天计算。 |
 | 续生成与复制 | `GET /admin/invites` 列出批次。若 `generated < quantity`，签发人向 `POST /admin/invites/batches/{batch_id}/generate` 提交 `{"offset": generated}` 继续生成，每次最多处理 200 个。使用同批次的 `POST …/codes?status=active` 读取可复制的码，按 `next_after` 翻页。链接格式为 `/app/#invite=短码`。可用 `POST …/revoke` 撤销整批，或用 `POST /admin/invites/{invite_id}/revoke` 撤销单个。 |
 | 头像 | 先用 `POST /me/avatar/authorize` 提交验证结果，关闭时发送空对象。若返回 `upload_token` 非空，在 60 秒内用同一会话将其放入 `X-Avatar-Upload` 请求头，再用 `PUT /me/avatar` 上传不超过 128 KiB 的 256 × 256 JPEG。凭证仅可使用一次。关闭验证时也可直接上传。`GET /me/avatar/{avatar_id}` 仅供本人读取。`DELETE /me/avatar` 恢复默认头像。 |
+| 作者与演播者头像 | `GET /discovery/entities` 可返回 `avatar`。`avatar.url` 为 HTTPS 直链时由客户端直接显示，为 null 时使用 `GET /discovery/avatars/{avatar_id}`。站点管理员以 `PUT /admin/entities/{entity_id}/avatar` 提交 256 × 256 JPEG（至多 128 KiB）或 JSON 对象 `{"url":"https://images.example.org/photo.png"}`。用 `DELETE` 恢复默认图标。两种写操作均传 `If-Match`，值为带双引号的当前头像编号或 `"default"`。`409 AVATAR_CHANGED` 表示需重新读取。 |
+| [人物头像搜索](../docs/plugins/avatar-search.md) | 管理员在 `PUT /admin/plugins/avatar-search` 启用后，按需向 `POST /admin/entities/{entity_id}/avatar/search` 提交单人查询。qidian、heiyan、kujiang、qimao 分别支持阅文书库、黑岩阅读、酷匠网、七猫中文网。matched_title 仅提示匹配的公开作品名，可用头像以实际显示为准。带 preview_id 的候选可通过 `GET /admin/entities/{entity_id}/avatar/previews/{preview_id}` 读取临时 JPEG，其余由浏览器匿名加载。确认后沿用人物头像 PUT 保存裁剪好的 JPEG。 |
 | 反馈检索 | `GET /admin/feedback` 支持 `q` 搜索反馈正文和操作员可见的书名，最多 128 个字符，按字面匹配。可与 `item_id`、`status`、`category` 和分页参数 `after` 组合。 |
 | 个人收听 | `GET /me/listening?days=7&time_zone=Asia%2FShanghai` 仅统计本人在当前可见书目上的收听。与总览共用时间口径，`previous` 为上一周期截至相同本地时间的去重汇总，`start_date` 为本期当地起始日，`previous_as_of` 为上期截止时刻。`previous_series` 和 `series` 按本地小时或日期偏移一一对应，空时段补零。 |
 | 总览 | `GET /admin/operations/listening?days=7&time_zone=Asia%2FShanghai` 返回今日、近 7 天或近 30 天的收听趋势及前 5 本排行。`GET /admin/operations/attention?kind=ready` 分页返回待处理书库，均按管理权限限定范围。 |
 | 设备和记录 | `GET /devices?state=active` 或 `revoked`。单个删除用 `DELETE /devices/{device_id}`，清空撤销历史用 `DELETE /devices?state=revoked`。个人安全记录支持 `DELETE /me/security-events/{event_id}` 和 `DELETE /me/security-events?through={event_id}`。 |
 | 审计 | `GET /admin/events?scope=important&include_names=true`，另有 `routine` 和 `all`。邀请批次的生成和撤销记录使用 `batch_id` 关联。通过 `GET/PUT /admin/events/policy` 设置日常保留时间。向 `POST /admin/events/cleanup` 提交 `days` 和可选 `action` 预览，确认时原样带回条件、`through` 和 `expected=count`，再加 `confirm=true`。 |
 | 入库 | 管理员用 `GET /admin/scan-directories?path=...` 预览目录，使用相对路径与返回的 `pin` 调用 `POST /admin/scan-roots`。新建书库默认授权内置角色组，传 `default_group_access=false` 可取消。书库管理者可查询 `GET /operations/libraries/{library_id}/roots`。扫描可指定 `root_id`，无有效目录返回 409。`GET /jobs` 支持 `library_id` 和 `hide_unchanged=true`。 |
+| 重试 | `retry_of_job_id` 指向直接上一次任务。关联的重试成功后，`GET /jobs`、失败筛选、记录清理和运营概览会收起这条重试链上的失败记录。`GET /jobs/{job_id}` 保留原始状态和错误码，`retry` 提供成功或进行中的重试编号和状态。 |
+| 自动扫描 | `GET /admin/operations/scan-automation` 读取全站策略、在线 worker 周期和临时清单积压。管理员用 PUT 提交当前 `revision`、`enabled`、`debounce_seconds`、`local_scans`、可空的 `reconcile_seconds`。版本冲突返回 409。绑定目录的 `pending` 提供待检查数量和时间，`attention?kind=waiting` 可定位书库。 |
+| 扫描状态 | `deferred` 是本次自动执行的终态，后续检查已合并到目录变动中。局部扫描提供 `local_count`。原自动任务仅有覆盖中断时，成功核对相同目录后会从待处理记录收起，按 ID 查询仍可通过 `reconciled_by` 追溯恢复任务。 |
 | 扫描设置 | 管理员通过 `GET/PUT /admin/rules` 读取和修改全站 `scanner_parse_subtitle`，默认关闭。更新需提交当前 `version` 和其他必填的站点规则字段。省略开关时保留原值。所有书库下次扫描使用新设置。 |
 | 有声书识别 | `GET /operations/libraries` 返回每座书库的 `metadata_precedence`。使用 `PUT /operations/libraries/{library_id}/review` 提交 `review_new_items` 时可同时更新来源顺序，省略时保留原值。来源数组按优先级从低到高排列，默认值为 `["folderStructure","audioMetatags","nfoFile","txtFiles","opfFile","absMetadata"]`。六种来源各出现一次，下次扫描生效。详见[识别规则](../docs/audiobook-scanning.md)。 |
-| 书目与收藏 | `GET /operations/items` 与单本详情可选 `include_cover=true` 和 `include_audio=true`。封面链接要求读权且书目可见。`GET /me/shelf?cards=true&recent=true` 按收藏时间倒序。续听与书单可加 `preview=true` 取得封面、时长和播放状态。 |
+| 书目与收藏 | `GET /operations/items` 与单本详情可选 `include_cover=true` 和 `include_audio=true`。封面链接要求读权且书目可见。`GET /me/shelf?cards=true&recent=true` 按收藏时间倒序。续听与书单可加 `preview=true` 取得封面、时长和播放状态。书单可用 `summary=true` 查询可见数量，`contains_item` 核对是否已收录，`collection_id` 只读取指定书单。追加书目时传 `base_item_ids: []` 及新增的 `item_ids`，排序时只提交本次改动的成员。每次提交均须使用最新修订号。 |
 
 ## 处理错误和监控
 

@@ -8,8 +8,8 @@ import { useToast } from "@/contexts/ToastContext";
 import { useAccountData } from "@/hooks/useAccountData";
 import { useVisibleRefresh } from "@/hooks/useVisibleRefresh";
 import { describeError } from "@/lib/api";
-import { jobTitle, jobStates, jobActive, jobProgress } from "@/lib/admin";
-import { formatFullDateTime } from "@/lib/format";
+import { jobTitle, jobStates, jobActive, jobNeedsRefresh, jobProgressLabel } from "@/lib/admin";
+import { formatClock, formatFullDateTime } from "@/lib/format";
 import type { Job, OpLibrary, ScanBindings } from "@/lib/types";
 import { GlassBadge, GlassButton, GlassModal, InfoCallout } from "@/components/glass";
 import { PageLoading } from "@/components/layout/PageOutlet";
@@ -21,7 +21,20 @@ interface BatchDetail {
   results: { item_id: string; state: string; revision: number | null; generation: number }[];
 }
 
-export function JobStatus({ state }: { state: string }) {
+export function JobStatus({ job }: { job: Job }) {
+  const { state } = job;
+  if (job.reconciled_by) return <GlassBadge tone="success">已核对恢复</GlassBadge>;
+  if (job.retry)
+    return job.retry.state === "succeeded" ? (
+      <GlassBadge tone="success">重试已成功</GlassBadge>
+    ) : (
+      <GlassBadge tone="warning">重试中</GlassBadge>
+    );
+  const books = job.type === "scan" && job.scan_counts?.books;
+  if (state === "succeeded" && books && (books.invalid > 0 || books.pending > 0))
+    return <GlassBadge tone="warning">完成，有异常</GlassBadge>;
+  if (state === "succeeded" && job.retry_of_job_id)
+    return <GlassBadge tone="success">重试成功</GlassBadge>;
   return (
     <GlassBadge
       tone={
@@ -39,7 +52,7 @@ export function JobStatus({ state }: { state: string }) {
   );
 }
 
-function BatchResults({ id, retry, busy }: { id: string; retry: () => void; busy: boolean }) {
+function BatchResults({ id, retry, busy }: { id: string; retry?: () => void; busy: boolean }) {
   const { data, error, reload, loading } = useAccountData<BatchDetail>("/operations/batches/" + id);
   if (loading) return <PageLoading />;
   if (error)
@@ -54,6 +67,7 @@ function BatchResults({ id, retry, busy }: { id: string; retry: () => void; busy
   if (!data) return null;
   const results = new Map(data.results.map((item) => [item.item_id, item.state]));
   const canRetry =
+    retry &&
     !jobActive(data.job.state) &&
     data.snapshot.targets.some(
       (t) => !results.has(t.item_id) || results.get(t.item_id) === "authorization_changed",
@@ -110,7 +124,7 @@ export function JobInspector({
   const [busy, setBusy] = useState(false);
   const active = job ? jobActive(job.state) : false;
   useVisibleRefresh(
-    active && !busy,
+    !!job && jobNeedsRefresh(job) && !busy,
     () => {
       if (!loading) reload();
     },
@@ -145,6 +159,13 @@ export function JobInspector({
       )
     : 0;
   const name = libraries.find((lib) => lib.library_id === job?.library_id)?.name;
+  const scan = job?.type === "scan" ? job.scan_counts : undefined;
+  const retry = job?.retry;
+  const resolved = !!job?.reconciled_by || retry?.state === "succeeded";
+  const books = scan?.books;
+  const walking = scan && !job?.target_id && !scan.enumerated && job?.state === "running";
+  const firstBook = job?.state === "running" && scan && scan.enumerated > 0 &&
+    (!books || books.available + books.invalid + books.pending === 0);
   return (
     <GlassModal
       open
@@ -167,8 +188,25 @@ export function JobInspector({
           <>
             <div className="space-y-3">
               <div className="flex flex-wrap items-center gap-2">
-                <JobStatus state={job.state} />
-                <span className="font-medium tabular-nums">{jobProgress(job.progress)}</span>
+                <JobStatus job={job} />
+                {retry ? (
+                  <button
+                    type="button"
+                    className="min-h-9 font-medium text-[var(--accent)] underline"
+                    onClick={() => onJob(retry.job_id)}
+                  >
+                    {resolved ? "查看重试结果" : "查看重试进度"}
+                  </button>
+                ) : (
+                  <span className="font-medium tabular-nums">
+                    {jobProgressLabel(job)}
+                    {scan && !!job.progress.total && (
+                      <span className="ml-2 text-xs">
+                        {Math.floor((1000 * job.progress.processed) / job.progress.total) / 10}%
+                      </span>
+                    )}
+                  </span>
+                )}
                 <RefreshButton
                   failed={!!error}
                   size="sm"
@@ -180,9 +218,11 @@ export function JobInspector({
                   刷新
                 </RefreshButton>
               </div>
-              {job.progress.total != null && job.progress.total > 0 && (
+              {walking ? (
+                <progress className="job-progress" aria-label="正在遍历目录" />
+              ) : !retry && job.progress.total != null && job.progress.total > 0 && (
                 <progress
-                  className="block h-2 w-full accent-[var(--accent)]"
+                  className="job-progress"
                   aria-label="任务进度"
                   value={job.progress.processed}
                   max={job.progress.total}
@@ -198,6 +238,9 @@ export function JobInspector({
                         ? "指定书目"
                         : "提交时绑定的所有目录"}
                   </p>
+                  {!!job.local_count && (
+                    <p>本次只核对 {job.local_count} 处变动，不更新整个目录的覆盖状态。</p>
+                  )}
                   {showCatalogLink && job.state === "succeeded" && job.library_id && (
                     <Link
                       className="mt-1 inline-flex min-h-9 items-center font-semibold text-[var(--accent)]"
@@ -210,10 +253,11 @@ export function JobInspector({
               )}
               <dl className="grid gap-1.5 text-xs leading-relaxed text-[var(--ink-secondary)]">
                 {[
-                  ["任务 ID", id],
+                  [retry ? "原任务 ID" : "任务 ID", id],
                   ["提交时间", formatFullDateTime(job.submitted_at)],
                   ["开始时间", job.started_at && formatFullDateTime(job.started_at)],
                   ["结束时间", job.ended_at && formatFullDateTime(job.ended_at)],
+                  ["执行用时", elapsed > 0 ? (elapsed < 1 ? "不到 1 秒" : formatClock(elapsed * 1000)) : null],
                   ["执行次数", job.attempt_count + " / " + job.max_attempts],
                 ].map(
                   ([label, value]) =>
@@ -224,36 +268,66 @@ export function JobInspector({
                       </div>
                     ),
                 )}
-                {job.retry_of_job_id && (
-                  <button
-                    className="w-fit text-[var(--accent)] underline"
-                    type="button"
-                    onClick={() => onJob(job.retry_of_job_id!)}
-                  >
-                    查看原任务
-                  </button>
-                )}
               </dl>
+              {job.reconciled_by && (
+                <button className="min-h-9 text-[var(--accent)] underline" type="button" onClick={() => onJob(job.reconciled_by!)}>
+                  查看恢复扫描
+                </button>
+              )}
+              {job.retry_of_job_id && (
+                <button
+                  className="min-h-9 text-[var(--accent)] underline"
+                  type="button"
+                  onClick={() => onJob(job.retry_of_job_id!)}
+                >
+                  查看原任务
+                </button>
+              )}
             </div>
             {job.newest_error_code && (
-              <InfoCallout tone="warning" title="最近的错误">
+              <InfoCallout
+                tone={resolved || job.state === "deferred" ? "info" : "warning"}
+                title={job.state === "deferred" ? "延后原因" : retry || resolved ? "原任务失败原因" : "最近的错误"}
+              >
                 <Diagnostic code={job.newest_error_code} />
               </InfoCallout>
             )}
-            {job.type === "scan" && (
+            {scan && (
               <div className="grid grid-cols-2 gap-3 rounded-xl bg-[var(--glass-bg-subtle)] p-3.5 text-xs sm:grid-cols-4">
                 {[
-                  ["检查文件", job.scan_counts.enumerated],
-                  ["复用缓存", job.scan_counts.cache_hits],
-                  ["音频解析", job.scan_counts.probe_calls],
-                  ["更新书目", job.scan_counts.catalog_writes],
+                  ["发现音频", scan.enumerated],
+                  ["复用缓存", scan.cache_hits],
+                  ["音频解析", scan.probe_calls],
+                  ["更新书目", scan.catalog_writes],
                 ].map(([label, value]) => (
                   <div key={label}>
                     <p className="text-[var(--ink-muted)]">{label}</p>
-                    <p className="mt-1 text-lg font-semibold">{value}</p>
+                    <p className="mt-1 text-lg font-semibold">{value.toLocaleString("zh-CN")}</p>
                   </div>
                 ))}
-                {!!elapsed && (
+                {scan.walked_entries != null && !job.target_id && (
+                  <p className="col-span-full text-[var(--ink-secondary)]">
+                    已遍历 {scan.walked_entries.toLocaleString("zh-CN")} 个目录项
+                    {job.state === "failed" && !scan.enumerated && !scan.probe_calls && "，尚未开始处理音频"}
+                  </p>
+                )}
+                {firstBook ? (
+                  <p className="col-span-full text-[var(--ink-secondary)]">
+                    正在核对音轨，每本书核对完成后就会入库。
+                  </p>
+                ) : job.state === "succeeded" && !job.target_id && scan.enumerated === 0 ? (
+                  <p className="col-span-full text-[var(--ink-secondary)]">
+                    目录已检查完，未发现支持的音频文件。
+                  </p>
+                ) : !walking && books && (
+                  <p className="col-span-full">
+                    可用 {books.available} 本 · 待复查 {books.pending} 本 · 无效 {books.invalid} 本
+                    {(books.invalid > 0 || (job.state !== "deferred" && books.pending > 0)) && (
+                      <span className="block text-[var(--warning)]">请展开下方执行记录查看异常原因。</span>
+                    )}
+                  </p>
+                )}
+                {!!elapsed && job.progress.processed > 0 && (
                   <p className="col-span-full text-[var(--ink-secondary)]">
                     平均每秒处理 {(job.progress.processed / elapsed).toFixed(1)} 个文件
                   </p>
@@ -265,7 +339,7 @@ export function JobInspector({
                 key={job.state + ":" + job.progress.processed}
                 id={id}
                 busy={busy}
-                retry={() => action("batch")}
+                retry={retry ? undefined : () => action("batch")}
               />
             )}
             <div className="flex flex-wrap gap-2">
@@ -278,7 +352,7 @@ export function JobInspector({
                   取消任务
                 </GlassButton>
               )}
-              {["failed", "cancelled"].includes(job.state) && job.type !== "catalog_batch" && (
+              {!retry && !resolved && ["failed", "cancelled"].includes(job.state) && job.type !== "catalog_batch" && (
                 <GlassButton variant="tinted" loading={busy} onClick={() => action("retry")}>
                   <RotateCcw size={16} />
                   重试任务

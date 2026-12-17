@@ -1,6 +1,7 @@
+pub(in crate::http) mod archive;
 use axum::{Json, http::StatusCode};
 use serde::Serialize;
-use sqlx::{Connection, PgConnection};
+use sqlx::{Connection, PgConnection, Postgres, pool::PoolConnection};
 
 use super::*;
 use crate::pg::{Pg, catalog::MAX_SAFE, playback};
@@ -16,15 +17,20 @@ async fn authorize(
     user: Uuid,
     version: Uuid,
     item: Option<Uuid>,
-    lock: bool,
+    admission: Option<Channel>,
 ) -> Result<Uuid, Problem> {
     let query = "SELECT i.item_id,d.user_id IS NOT NULL
          FROM media_versions v JOIN catalog_items i USING(item_id)
          JOIN library_grants g ON g.library_id=i.library_id AND g.user_id=$1 AND g.can_read
          LEFT JOIN library_downloaders d ON d.library_id=g.library_id AND d.user_id=g.user_id
          WHERE v.version_id=$2 AND ($3::uuid IS NULL OR v.item_id=$3) AND NOT i.hidden";
-    let statement = if lock {
-        format!("{query} FOR SHARE OF i")
+    let statement = if let Some(channel) = admission {
+        let current = if channel == Channel::Audiobookshelf {
+            " AND i.version_id=v.version_id"
+        } else {
+            ""
+        };
+        format!("{query}{current} FOR SHARE OF i")
     } else {
         query.to_owned()
     };
@@ -52,6 +58,7 @@ struct Download {
     job_id: Option<Uuid>,
     generation: Option<i64>,
     snapshot_cache_key: Option<Uuid>,
+    source_key: Option<Uuid>,
     snapshot_unavailable: bool,
 }
 
@@ -146,6 +153,7 @@ impl Download {
             size: self.size_bytes,
             mime: self.mime.clone(),
             path,
+            original: self.source_key.map(|key| (self.track_id, key)),
             internal,
             ranges: true,
             derived,
@@ -167,7 +175,7 @@ async fn source_available(
     let tracks = timeline
         .tracks
         .iter()
-        .filter(|t| eligible(t))
+        .filter(|t| eligible(t) && t.source_key.is_none())
         .map(|t| (t.sha256.as_slice(), t.size_bytes));
     if let Some((hash, size)) = objects::first_missing(&media_dir(), tracks)
         .await
@@ -190,6 +198,7 @@ async fn source_available(
 
 pub(in crate::http) async fn manifest(
     State(api): State<Api>,
+    channel: Option<Extension<crate::http::AppChannel>>,
     headers: HeaderMap,
     request_id: Option<Extension<RequestId>>,
     path: Result<Path<(String, String)>, PathRejection>,
@@ -197,7 +206,10 @@ pub(in crate::http) async fn manifest(
     let Path((item, version)) = path.map_err(|_| Problem::Invalid)?;
     let (item, version) = (uuid(&item)?, uuid(&version)?);
     let (mut conn, principal, _) = api.authenticate(&headers, false, false).await?;
-    authorize(&mut conn, principal.user_id, version, Some(item), false).await?;
+    Channel::native(channel.as_deref(), &headers, &principal)
+        .download(&mut conn)
+        .await?;
+    authorize(&mut conn, principal.user_id, version, Some(item), None).await?;
     let timeline = playback::timeline(&mut conn, item, version).await?;
     if !timeline.complete() {
         return Err(NOT_READY);
@@ -217,19 +229,24 @@ pub(in crate::http) async fn manifest(
             .collect::<Result<Vec<_>, _>>()?
     } else {
         let (mut conn, principal, _) = api.authenticate(&headers, false, false).await?;
-        authorize(&mut conn, principal.user_id, version, Some(item), false).await?;
+        Channel::native(channel.as_deref(), &headers, &principal)
+            .download(&mut conn)
+            .await?;
+        authorize(&mut conn, principal.user_id, version, Some(item), None).await?;
         let archives: Vec<Download> = sqlx::query_as(
             "WITH archive AS (
                 SELECT j.job_id,j.generation,j.result_artifact_ids FROM scan_jobs j JOIN derived_outputs o USING(job_id)
                 WHERE j.version_id=$1 AND j.state='succeeded' AND o.retired_at IS NULL
                   AND j.mode='mp4' AND NOT o.detached
                 ORDER BY j.ended_at DESC,j.job_id DESC LIMIT 1
+             ), published AS MATERIALIZED (
+                SELECT job_id,generation,unnest(result_artifact_ids) AS file_id FROM archive
              )
              SELECT f.file_id AS resource_id,t.track_id,f.sha256,f.size_bytes,'audio/mp4' AS mime,a.job_id,a.generation,
-               NULL::uuid AS snapshot_cache_key,false AS snapshot_unavailable
-             FROM archive a JOIN derived_files f USING(job_id)
+               NULL::uuid AS snapshot_cache_key,false AS snapshot_unavailable,NULL::uuid AS source_key
+             FROM published a JOIN derived_files f USING(job_id,generation,file_id)
              JOIN media_tracks t ON t.track_id=f.track_id AND t.version_id=$1 AND t.offset_ms=f.origin_ms
-             WHERE f.kind='artifacts' AND f.generation=a.generation AND f.file_id=ANY(a.result_artifact_ids)
+             WHERE f.kind='artifacts'
              ORDER BY t.ordinal",
         ).bind(version).fetch_all(&mut *conn).await.map_err(pg::Error::from)?;
         if archives.len() != timeline.tracks.len()
@@ -253,6 +270,7 @@ pub(in crate::http) async fn manifest(
         }
         drop(conn);
         let dir = media_dir();
+        api.runtime.0.derived_integrity.note_archive(archives.len());
         for page in archives.chunks(128) {
             let files = page
                 .iter()
@@ -286,7 +304,10 @@ pub(in crate::http) async fn manifest(
     // File checks can outlive a permission change. Check the credential and
     // download grant again before issuing a portable offline authorization.
     let (mut conn, principal, _) = api.authenticate(&headers, false, false).await?;
-    authorize(&mut conn, principal.user_id, version, Some(item), false).await?;
+    Channel::native(channel.as_deref(), &headers, &principal)
+        .download(&mut conn)
+        .await?;
+    authorize(&mut conn, principal.user_id, version, Some(item), None).await?;
     drop(conn);
     let window = chrono::Utc::now() + chrono::TimeDelta::days(30);
     let offline_valid_until = principal
@@ -296,42 +317,224 @@ pub(in crate::http) async fn manifest(
     Ok(Json(Manifest {
         item_id: item,
         media_version_id: version,
-        timeline,
+        timeline: timeline.display_names(),
         offline_valid_until,
         files,
     }))
 }
 
-pub(super) async fn resource(
+// Direct-play eligibility also tests timestamps and stream layout. An ABS
+// file download is an attachment of the authorized original, even when a
+// player cannot seek it directly. Never put an untrusted probe string in a
+// header or pass a client-supplied extension to the internal media location.
+pub(in crate::http) fn abs_format(container: Option<&str>) -> (&'static str, &'static str) {
+    match container {
+        Some("mp3") => ("audio/mpeg", ".mp3"),
+        Some("mp4") => ("audio/mp4", ".m4a"),
+        Some("flac") => ("audio/flac", ".flac"),
+        Some("ogg") => ("audio/ogg", ".ogg"),
+        Some("wav") => ("audio/wav", ".wav"),
+        Some("aac") => ("audio/aac", ".aac"),
+        Some("matroska") => ("audio/x-matroska", ".mka"),
+        Some("aiff") => ("audio/aiff", ".aiff"),
+        Some("asf") => ("audio/x-ms-wma", ".wma"),
+        Some("caf") => ("audio/x-caf", ".caf"),
+        _ => ("application/octet-stream", ".bin"),
+    }
+}
+
+pub(in crate::http) async fn abs_download(
+    State(api): State<Api>,
+    Extension(principal): Extension<pg::identity::Principal>,
+    method: Method,
+    headers: HeaderMap,
+    request_id: Option<Extension<RequestId>>,
+    Path((item, ino)): Path<(String, String)>,
+    route: axum::extract::MatchedPath,
+) -> Result<Response, Problem> {
+    let item = uuid(&item).map_err(|_| Problem::Missing)?;
+    let track = uuid(&ino).map_err(|_| Problem::Missing)?;
+    let mut conn = api.runtime.pg().acquire().await?;
+    // The public ino must be a track of THIS item's current edition. Never
+    // interpret it as a physical path, a derived object ID or a session URL.
+    let (version,container,ordinal,label): (Uuid,Option<String>,i32,Option<String>) = sqlx::query_as(
+        "SELECT i.version_id,f.container,t.ordinal,t.label FROM catalog_items i JOIN media_tracks t ON t.version_id=i.version_id
+         LEFT JOIN media_formats f ON (f.sha256,f.size_bytes,f.stream_index)=(t.sha256,t.size_bytes,t.stream_index)
+         JOIN library_grants g ON g.library_id=i.library_id AND g.user_id=$1 AND g.can_read
+         WHERE i.item_id=$2 AND NOT i.hidden AND t.track_id=$3",
+    )
+    .bind(principal.user_id)
+    .bind(item)
+    .bind(track)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(pg::Error::from)?
+    .ok_or(Problem::Missing)?;
+    if !route.as_str().ends_with("/download") {
+        // Some clients construct a file URL instead of using contentUrl. A
+        // direct session only covers this device, item and current edition.
+        let live:bool=sqlx::query_scalar(
+            "SELECT EXISTS(SELECT FROM playback_sessions WHERE user_id=$1 AND device_id=$2 AND item_id=$3
+              AND version_id=$4 AND media_channel='audiobookshelf' AND playback_mode='direct'
+              AND NOT closed AND active_until>clock_timestamp() AND sync_deadline_at>clock_timestamp())")
+            .bind(principal.user_id).bind(principal.device_id).bind(item).bind(version)
+            .fetch_one(&mut *conn).await.map_err(pg::Error::from)?;
+        if live {
+            Channel::Audiobookshelf.playback(&mut conn).await?;
+            let source =
+                SourceTrack::lookup(&mut conn, principal.user_id, version, Some(track), None)
+                    .await?;
+            drop(conn);
+            return source
+                .stream(
+                    &api,
+                    &headers,
+                    method,
+                    version,
+                    request_id.map(|Extension(id)| id),
+                )
+                .await;
+        }
+    }
+    let response = Delivery {
+        api,
+        headers,
+        client: Channel::Audiobookshelf,
+        principal,
+        method,
+        request_id,
+    }
+    .send(
+        conn,
+        version,
+        track,
+        Some(abs_format(container.as_deref()).0),
+    )
+    .await?;
+    let name = playback::names::filename(
+        label.as_deref(),
+        ordinal,
+        abs_format(container.as_deref()).1,
+    );
+    named(response, &name)
+}
+
+fn named(mut response: Response, name: &str) -> Result<Response, Problem> {
+    if response.status().is_success() {
+        // The private edge redirect needs the same header as a pinned original.
+        let value = url::form_urlencoded::byte_serialize(name.as_bytes())
+            .collect::<String>()
+            .replace('+', "%20");
+        let headers = response.headers_mut();
+        if let Some(redirect) = headers.get("x-accel-redirect") {
+            let path = redirect.to_str().map_err(|_| Problem::Invalid)?;
+            headers.insert(
+                "x-accel-redirect",
+                format!("{path}&filename={value}")
+                    .parse()
+                    .map_err(|_| Problem::Invalid)?,
+            );
+        } else {
+            headers.insert(
+                header::CONTENT_DISPOSITION,
+                format!("attachment; filename*=UTF-8''{value}")
+                    .parse()
+                    .map_err(|_| Problem::Invalid)?,
+            );
+        }
+    }
+    Ok(response)
+}
+
+pub(super) struct Delivery {
+    pub api: Api,
+    pub headers: HeaderMap,
+    pub client: Channel,
+    pub principal: pg::identity::Principal,
+    pub method: Method,
+    pub request_id: Option<Extension<RequestId>>,
+}
+
+impl Delivery {
+    pub async fn send(
+        self,
+        mut conn: PoolConnection<Postgres>,
+        version: Uuid,
+        id: Uuid,
+        attachment_type: Option<&'static str>,
+    ) -> Result<Response, Problem> {
+        self.client.download(&mut conn).await?;
+        let (media, source) = resource(
+            &mut conn,
+            self.principal.user_id,
+            version,
+            id,
+            attachment_type,
+        )
+        .await?;
+        drop(conn);
+        let reading = self.method == Method::GET;
+        let result = media
+            .respond(&self.api, &self.headers, self.method, true, false)
+            .await;
+        if matches!(result, Err(Problem::Gone))
+            && let Some((hash, size)) = source
+        {
+            track_health::report_unavailable(
+                self.api.runtime.pg(),
+                version,
+                &hash,
+                size,
+                self.request_id.map(|Extension(id)| id.0),
+                "MEDIA_GONE",
+            )
+            .await;
+        }
+        let (response, full_bytes) = result?;
+        if reading && response.status().is_success() {
+            admit(
+                &self.api,
+                &self.headers,
+                &self.principal,
+                self.client,
+                &[version],
+                full_bytes,
+            )
+            .await?;
+        }
+        Ok(response)
+    }
+}
+
+async fn resource(
     conn: &mut PgConnection,
     user: Uuid,
     version: Uuid,
     id: Uuid,
+    attachment_type: Option<&str>,
 ) -> Result<(Representation, Option<(Vec<u8>, i64)>), Problem> {
-    authorize(conn, user, version, None, false).await?;
+    authorize(conn, user, version, None, None).await?;
     let file: Option<Download> = sqlx::query_as(
-        "SELECT t.track_id AS resource_id,t.track_id,t.sha256,t.size_bytes,f.content_type AS mime,
+        "SELECT t.track_id AS resource_id,t.track_id,t.sha256,t.size_bytes,COALESCE($3::text,f.content_type) AS mime,
            NULL::uuid AS job_id,NULL::bigint AS generation,
-           c.snapshot_cache_key,c.snapshot_unavailable
-         FROM media_tracks t JOIN media_snapshot_access c USING(sha256,size_bytes)
-         JOIN media_formats f USING(sha256,size_bytes,stream_index)
-         WHERE t.version_id=$1 AND t.track_id=$2 AND f.content_type IS NOT NULL
+           t.snapshot_cache_key,t.snapshot_unavailable,t.source_key
+         FROM media_track_access t
+         LEFT JOIN media_formats f USING(sha256,size_bytes,stream_index)
+         WHERE t.version_id=$1 AND t.track_id=$2 AND ($3 IS NOT NULL OR f.content_type IS NOT NULL)
          UNION ALL
-         SELECT f.file_id,f.track_id,f.sha256,f.size_bytes,'audio/mp4',j.job_id,j.generation,NULL::uuid,false
+         SELECT f.file_id,f.track_id,f.sha256,f.size_bytes,'audio/mp4',j.job_id,j.generation,NULL::uuid,false,NULL::uuid
          FROM scan_jobs j JOIN derived_outputs o USING(job_id) JOIN derived_files f USING(job_id)
          JOIN media_tracks t ON t.track_id=f.track_id AND t.version_id=j.version_id AND t.offset_ms=f.origin_ms
          WHERE j.version_id=$1 AND j.state='succeeded' AND o.retired_at IS NULL
            AND j.mode='mp4'
-           AND f.file_id=$2 AND f.kind='artifacts' AND f.generation=j.generation AND f.file_id=ANY(j.result_artifact_ids)",
-    ).bind(version).bind(id).fetch_optional(&mut *conn).await.map_err(pg::Error::from)?;
+           AND $3 IS NULL AND f.file_id=$2 AND f.kind='artifacts' AND f.generation=j.generation AND f.file_id=ANY(j.result_artifact_ids)",
+    ).bind(version).bind(id).bind(attachment_type).fetch_optional(&mut *conn).await.map_err(pg::Error::from)?;
     if let Some(file) = file {
         if file.snapshot_unavailable {
             return Err(Problem::Gone);
         }
         let media = file.representation(&media_dir())?;
-        let source = file
-            .job_id
-            .is_none()
+        let source = (file.job_id.is_none() && file.source_key.is_none())
             .then_some((file.sha256, file.size_bytes));
         return Ok((media, source));
     }
@@ -351,11 +554,12 @@ pub(super) async fn resource(
     })
 }
 
-pub(super) async fn admit(
+async fn admit(
     api: &Api,
     headers: &HeaderMap,
     principal: &pg::identity::Principal,
-    version: Uuid,
+    client: Channel,
+    versions: &[Uuid],
     full_bytes: Option<i64>,
 ) -> Result<(), Problem> {
     let journal_error = Problem::Unavailable("download_edge");
@@ -372,43 +576,59 @@ pub(super) async fn admit(
         .parse()
         .map_err(|_| journal_error)?;
     let transfer = edge.transfer(id, pid).await.map_err(|_| journal_error)?;
-    let credential = api.credential(headers, false, false)?;
     let mut conn = api.runtime.pg().acquire().await?;
     let mut tx = conn.begin().await.map_err(pg::Error::from)?;
-    pg::accounts::lock_user(&mut tx, principal.user_id).await?;
-    api.authenticate_credential(&mut tx, &credential).await?;
-    authorize(&mut tx, principal.user_id, version, None, true).await?;
-    let (limit, seconds, maintenance, occupied, existing): (i32,i32,bool,i64,bool) = sqlx::query_as(
+    if client == Channel::Audiobookshelf {
+        // Serialize with plugin disable and account changes before handing
+        // any bytes to the edge. Native cookie downloads remain GET requests.
+        api.lock_write(&mut tx, headers, principal).await?;
+    } else {
+        let credential = api.credential(headers, false, false)?;
+        pg::accounts::lock_user(&mut tx, principal.user_id).await?;
+        api.authenticate_credential(&mut tx, &credential).await?;
+    }
+    media_access::lock(&mut tx).await?;
+    client.download(&mut tx).await?;
+    // Every book in a ZIP consumes exactly the same reservation as a
+    // single-book download. No bytes are handed off on partial admission.
+    let (limit, seconds, maintenance, occupied, existing): (i32,i32,bool,i64,i64) = sqlx::query_as(
         "SELECT download_limit,download_seconds,maintenance,
             (SELECT count(*) FROM active_account_downloads WHERE user_id=$1),
-            EXISTS(SELECT FROM active_account_downloads WHERE user_id=$1 AND device_id=$2 AND version_id=$3) FROM account_limits($1) CROSS JOIN site_rules",
-    ).bind(principal.user_id).bind(principal.device_id).bind(version)
+            (SELECT count(*) FROM active_account_downloads WHERE user_id=$1 AND device_id=$2 AND version_id=ANY($3))
+         FROM account_limits($1) CROSS JOIN site_rules",
+    ).bind(principal.user_id).bind(principal.device_id).bind(versions)
         .fetch_one(&mut *tx).await.map_err(pg::Error::from)?;
-    if !existing {
+    for version in versions {
+        authorize(&mut tx, principal.user_id, *version, None, Some(client)).await?;
+    }
+    let additional = versions.len() as i64 - existing;
+    if additional > 0 {
         if maintenance {
             return Err(pg::Error::Maintenance.into());
         }
-        if occupied >= i64::from(limit) {
+        if occupied + additional > i64::from(limit) {
             return Err(pg::Error::Quota("active_downloads", limit.into(), seconds as u32).into());
         }
     }
     sqlx::query(
-        "INSERT INTO download_leases(user_id,device_id,version_id,expires_at)
-        VALUES($1,$2,$3,statement_timestamp()+make_interval(secs=>$4))
-        ON CONFLICT(user_id,device_id,version_id) DO UPDATE SET expires_at=excluded.expires_at",
+        "INSERT INTO download_leases(user_id,device_id,version_id,expires_at,media_channel)
+        SELECT $1,$2,v,statement_timestamp()+make_interval(secs=>$4),$5 FROM unnest($3::uuid[]) v
+        ON CONFLICT(user_id,device_id,version_id) DO UPDATE SET
+            expires_at=excluded.expires_at,media_channel=excluded.media_channel",
     )
     .bind(principal.user_id)
     .bind(principal.device_id)
-    .bind(version)
+    .bind(versions)
     .bind(f64::from(seconds))
+    .bind(client.name())
     .execute(&mut *tx)
     .await
     .map_err(pg::Error::from)?;
     sqlx::query(
         "INSERT INTO download_transfers(request_id,edge_id,boot_id,worker_pid,worker_start,user_id,device_id,version_id,full_bytes)
-         VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)",
+         SELECT $1,$2,$3,$4,$5,$6,$7,v,$9 FROM unnest($8::uuid[]) v",
     ).bind(transfer.id).bind(transfer.edge).bind(transfer.boot).bind(transfer.pid).bind(transfer.start)
-        .bind(principal.user_id).bind(principal.device_id).bind(version).bind(full_bytes)
+        .bind(principal.user_id).bind(principal.device_id).bind(versions).bind(full_bytes)
         .execute(&mut *tx).await.map_err(pg::Error::from)?;
     tx.commit().await.map_err(pg::Error::from)?;
     Ok(())

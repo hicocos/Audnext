@@ -2,6 +2,7 @@ use axum::http::StatusCode;
 use serde::Serialize;
 
 use super::*;
+use crate::http::catalog::{NumberedPage, NumberedQuery, check_page};
 use crate::pg::catalog;
 use crate::pg::identity::Principal;
 
@@ -42,13 +43,19 @@ pub(super) async fn list(
     State(api): State<Api>,
     headers: HeaderMap,
     path: Result<Path<String>, PathRejection>,
-    query: Result<Query<PageQuery>, QueryRejection>,
-) -> Result<Json<Page<Value>>, Problem> {
+    query: Result<Query<NumberedQuery>, QueryRejection>,
+) -> Result<Json<NumberedPage<Value>>, Problem> {
     let item = path_id(path)?;
-    let PageQuery { limit, cursor } = page_query(query)?;
+    let Query(NumberedQuery {
+        limit,
+        cursor,
+        include_total,
+    }) = query.map_err(|_| Problem::Invalid)?;
+    check_page(limit, cursor.as_deref())?;
     let after = decode_cursor(cursor.as_deref(), "bookmark")?;
     let (mut conn, principal, _) = api.authenticate(&headers, false, false).await?;
-    store::book(&mut conn, principal.user_id, item, false).await?;
+    let mut tx = catalog::read_snapshot(&mut conn).await?;
+    store::book(&mut tx, principal.user_id, item, false).await?;
     let rows: Vec<Bookmark> = sqlx::query_as(
         "SELECT * FROM user_bookmarks WHERE user_id=$1 AND item_id=$2
          AND ($3::timestamptz IS NULL OR (updated_at,bookmark_id)<($3,$4))
@@ -59,16 +66,30 @@ pub(super) async fn list(
     .bind(after.map(|r| r.0))
     .bind(after.map(|r| r.1))
     .bind((limit + 1) as i64)
-    .fetch_all(&mut *conn)
+    .fetch_all(&mut *tx)
     .await
     .map_err(pg::Error::from)?;
     let rows = page(rows, limit, |row| {
         encode_cursor("bookmark", row.updated_at, row.bookmark_id)
     });
-    Ok(Json(Page {
+    let response = Page {
         items: rows.items.into_iter().map(|row| json!(row)).collect(),
         next_cursor: rows.next_cursor,
-    }))
+    };
+    let counts = sqlx::query_as(
+        "SELECT count(*),count(*) FILTER (WHERE (updated_at,bookmark_id)>=($3,$4))
+         FROM user_bookmarks WHERE user_id=$1 AND item_id=$2",
+    )
+    .bind(principal.user_id)
+    .bind(item)
+    .bind(after.map(|r| r.0))
+    .bind(after.map(|r| r.1))
+    .fetch_one(&mut *tx);
+    let response = response
+        .numbered(include_total, limit, after.is_none(), counts)
+        .await?;
+    tx.commit().await.map_err(pg::Error::from)?;
+    Ok(Json(response))
 }
 
 pub(super) async fn create(

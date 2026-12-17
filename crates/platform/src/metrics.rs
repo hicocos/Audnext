@@ -26,6 +26,7 @@ pub struct Metrics {
     scan_jobs: IntGaugeVec,
     scan_limits: IntGaugeVec,
     scan_work: IntCounterVec,
+    pub(crate) scan_backlog: IntGaugeVec,
     scan_probes: IntGauge,
     derived_jobs: IntGaugeVec,
     derived_cache: IntGaugeVec,
@@ -115,6 +116,13 @@ impl Metrics {
                 opts!("ab_scan_limit", "Database-wide scan limits"),
                 &["resource"],
             )?,
+            scan_backlog: IntGaugeVec::new(
+                opts!(
+                    "ab_scan_backlog",
+                    "Pending paths and terminal inventories awaiting cleanup"
+                ),
+                &["unit"],
+            )?,
             scan_work: IntCounterVec::new(
                 opts!("ab_scan_work_total", "Scan work observed locally"),
                 &["unit"],
@@ -186,6 +194,9 @@ impl Metrics {
         metrics
             .registry
             .register(Box::new(metrics.scan_limits.clone()))?;
+        metrics
+            .registry
+            .register(Box::new(metrics.scan_backlog.clone()))?;
         metrics
             .registry
             .register(Box::new(metrics.scan_work.clone()))?;

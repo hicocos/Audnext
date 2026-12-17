@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>$title · Audnext 开发文档</title>
+  <link rel="icon" type="image/svg+xml" href="../icon.svg">
+  <link rel="stylesheet" href="../guide.css">
+  <script defer src="../guide.js"></script>
+</head>
+<body class="$name">
+<a href="#main" class="skip">跳到正文</a>
+<header>
+  <div>
+    <a class="brand" href="../api/index.html">
+      <svg viewBox="0 0 32 32" aria-hidden="true"><path d="M3 12v8m6-14v20m7-23v26m7-20v14m6-10v6"/></svg>
+      Audnext <span>开发文档</span>
+    </a>
+    <a class="lookup" href="../reference/index.html#查找接口"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></svg>查接口</a>
+    <button id="theme" aria-label="切换深浅色" title="切换深浅色" hidden>
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 15A9 9 0 0 1 9 4a9 9 0 1 0 11 11Z"/></svg>
+    </button>
+  </div>
+</header>
+<div class="layout">
+  <aside>
+    <details open id="navigation">
+      <summary><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m12 2 5 3v6l5 3v5l-5 3-5-3-5 3-5-3v-5l5-3V5Zm0 17v-5l-5-3m5 3 5-3M7 5l5 3 5-3m-5 3v6M2 14l5 3 5-3 5 3 5-3M7 17v5m10-5v5"/></svg>开发与接入</summary>
+      <nav aria-label="开发与接入">$nav</nav>
+      <section class="downloads"><h2>下载资源</h2>$files</section>
+    </details>
+  </aside>
+  <main id="main">
+    <article>$content</article>
+    <nav class="adjacent" aria-label="上一篇和下一篇">$adjacent</nav>
+  </main>
+  <nav class="outline" aria-label="本页目录"><strong>本页目录</strong>$toc<a href="#main">回到顶部 ↑</a></nav>
+</div>
+</body>
+</html>

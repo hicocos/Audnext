@@ -88,8 +88,25 @@ async fn password_account(
         return Err(Problem::InvalidFields);
     }
     // Both endpoints share the recovery budget for guesses against the same password.
-    api.guarded_password("recover", username, password, geetest)
+    let account = api
+        .guarded_password("recover", username, password, geetest)
+        .await?;
+    let mut conn = api.runtime.pg().acquire().await?;
+    let (allowed,missing):(bool,bool) = sqlx::query_as("SELECT telegram_access_allowed($1),
+        EXISTS (SELECT FROM telegram_registrations WHERE user_id=$1 AND community_frozen_at IS NOT NULL)")
+        .bind(account.user_id)
+        .fetch_one(&mut *conn)
         .await
+        .map_err(pg::Error::from)?;
+    if !account.is_operator && !allowed {
+        return Err(if missing {
+            pg::Error::TelegramCommunity
+        } else {
+            pg::Error::TelegramRequired
+        }
+        .into());
+    }
+    Ok(account)
 }
 
 #[derive(Deserialize)]

@@ -1,3 +1,4 @@
+pub(crate) mod names;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::{PgConnection, types::Json};
@@ -140,6 +141,9 @@ pub struct Track {
     #[serde(skip)]
     #[sqlx(default)]
     pub snapshot_cache_key: Option<Uuid>,
+    #[serde(skip)]
+    #[sqlx(default)]
+    pub source_key: Option<Uuid>,
     #[serde(skip)]
     #[sqlx(default)]
     pub snapshot_unavailable: bool,
@@ -305,8 +309,8 @@ async fn layout(
 ) -> Result<Timeline, Error> {
     let duration_ms = duration(conn, item, version).await?;
     let tracks = sqlx::query_as(if include_snapshot {
-        "SELECT t.*,f.container,f.codec,f.content_type,c.snapshot_cache_key,c.snapshot_unavailable
-         FROM media_tracks t JOIN media_snapshot_access c USING(sha256,size_bytes)
+        "SELECT t.*,f.container,f.codec,f.content_type
+         FROM media_track_access t
          LEFT JOIN media_formats f USING(sha256,size_bytes,stream_index)
          WHERE version_id=$1 ORDER BY ordinal"
     } else {
@@ -342,8 +346,7 @@ pub(crate) async fn has_unavailable_snapshot(
     version: Uuid,
 ) -> Result<bool, Error> {
     Ok(sqlx::query_scalar(
-        "SELECT EXISTS(SELECT FROM media_tracks t JOIN media_snapshot_access c USING(sha256,size_bytes)
-         WHERE t.version_id=$1 AND c.snapshot_unavailable)",
+        "SELECT EXISTS(SELECT FROM media_track_access t WHERE t.version_id=$1 AND t.snapshot_unavailable)",
     )
     .bind(version)
     .fetch_one(conn)
@@ -407,6 +410,8 @@ impl Session {
 }
 
 pub(crate) struct SessionOptions<'a> {
+    pub session_id: Uuid,
+    pub channel: &'static str,
     pub target: Uuid,
     pub mode: &'a str,
     pub hls: bool,
@@ -425,8 +430,8 @@ pub(crate) async fn create_session(
         "WITH created AS (
             INSERT INTO playback_sessions(session_id,branch_id,user_id,device_id,item_id,version_id,
                 initial_base_revision,start_position,active_until,sync_deadline_at,target_id,target_position,
-                playback_mode,playback_hls,playback_mp4)
-            VALUES($1,$2,$3,$4,$5,$6,$7,$8,now()+interval '2 hours',now()+interval '30 days',$9,$8,$10,$11,$12)
+                playback_mode,playback_hls,playback_mp4,media_channel)
+            VALUES($1,$2,$3,$4,$5,$6,$7,$8,now()+interval '2 hours',now()+interval '30 days',$9,$8,$10,$11,$12,$13)
             RETURNING *
          ), initialized AS (
             INSERT INTO playback_branch_progress(session_id,base_revision,last_position)
@@ -440,9 +445,9 @@ pub(crate) async fn create_session(
          FROM created s JOIN initialized USING(session_id) JOIN catalog_items i USING(item_id)
          JOIN library_grants g ON g.library_id=i.library_id AND g.user_id=s.user_id AND g.can_read",
     )
-    .bind(Uuid::new_v4()).bind(Uuid::new_v4()).bind(principal.user_id).bind(principal.device_id)
+    .bind(options.session_id).bind(Uuid::new_v4()).bind(principal.user_id).bind(principal.device_id)
     .bind(item).bind(position.media_version_id).bind(revision).bind(Json(position))
-    .bind(options.target).bind(options.mode).bind(options.hls).bind(options.mp4)
+    .bind(options.target).bind(options.mode).bind(options.hls).bind(options.mp4).bind(options.channel)
     .fetch_optional(conn).await?.ok_or(Error::Missing)
 }
 
@@ -540,6 +545,7 @@ mod tests {
             codec: None,
             content_type: None,
             snapshot_cache_key: None,
+            source_key: None,
             snapshot_unavailable: false,
         }
     }

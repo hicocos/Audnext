@@ -1,3 +1,5 @@
+export const descriptionHint = "支持纯文本和 HTML，可使用段落、小标题、加粗、列表和引用。";
+
 /** PATCH /items/{id}/metadata uses names for entity edits and the original
  * field identifiers for clearing overrides. The two sets are not interchangeable. */
 const writeKeys: Record<string, string> = {

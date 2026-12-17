@@ -21,3 +21,4 @@ pub fn init_logging() {
 pub mod scan;
 pub mod service;
 pub(crate) mod smtp;
+mod thumbnails;

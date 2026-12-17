@@ -122,6 +122,7 @@ function Overview({ service }: { service: ReturnType<typeof useMembership> }) {
           <AdminRewardPreview policy={membership} loading={loading} reload={load} />
         ) : (
           <MembershipRenewalCard
+            syncWithBot={!!site?.telegram_bot}
             membership={membership}
             loading={loading}
             onReload={load}

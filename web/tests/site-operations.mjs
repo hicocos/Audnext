@@ -52,7 +52,12 @@ export function siteOperations(id, at) {
       case "/admin/mail-templates":
         return reply({ items: [signup] });
       case "/admin/plugins":
-        return reply({ items: [{ id: "audiobookshelf", enabled: true }] });
+        return reply({
+          items: [
+            { id: "audiobookshelf", enabled: true },
+            { id: "avatar-search", enabled: false },
+          ],
+        });
       case "/admin/plugin-packages":
         return reply({ items: [] });
       case "/admin/membership-points/overview":

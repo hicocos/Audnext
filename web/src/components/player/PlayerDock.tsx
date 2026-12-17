@@ -6,7 +6,6 @@ import { ErrorBoundary } from "@/components/ErrorBoundary";
 import { progressPercent } from "@/lib/books";
 import { loadModuleOnce } from "@/lib/assets";
 import { formatClock } from "@/lib/format";
-import { chapterIndexAt } from "@/lib/position";
 import { PlayToggle, SeekBar, Skip, type Player } from "./PlaybackControls";
 import { useMediaControls } from "./useMediaControls";
 import "@/styles/player.css";
@@ -38,8 +37,7 @@ export function PlayerDock() {
     if (book) void loadPanel().catch(() => undefined);
   }, [book]);
   if (!book) return null;
-  const current = player.position?.book_ms ?? 0;
-  const chapter = player.chapters[chapterIndexAt(player.chapters, current)];
+  const { chapter, elapsedMs, durationMs } = player.chapterProgress;
   const status =
     state === "failed" || isBusy || state === "buffering" || state === "ended" ? statusMessage : "";
   return (
@@ -58,11 +56,11 @@ export function PlayerDock() {
               <strong className="flex items-center gap-1.5">
                 {isPlaying && <AudioLines size={14} />}
                 <span className="truncate">{book.title}</span>
-                {player.sleepArmed && <Moon size={12} />}
+                {player.sleep && <Moon size={12} aria-label="已开启睡眠定时" />}
               </strong>
               <span className="mini-subtitle" role={state === "failed" ? "alert" : undefined}>
                 {status ||
-                  [chapter?.title, formatClock(current) + " / " + formatClock(player.durationMs)]
+                  [chapter?.title, formatClock(elapsedMs) + " / " + formatClock(durationMs)]
                     .filter(Boolean)
                     .join(" · ")}
               </span>
@@ -86,7 +84,7 @@ export function PlayerDock() {
             <X size={18} />
           </button>
           <div className="mini-progress">
-            <span style={{ transform: `scaleX(${progressPercent(current, player.durationMs) / 100})` }} />
+            <span style={{ transform: `scaleX(${progressPercent(elapsedMs, durationMs) / 100})` }} />
           </div>
         </div>
       </aside>

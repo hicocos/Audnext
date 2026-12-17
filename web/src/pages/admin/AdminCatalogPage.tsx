@@ -36,7 +36,7 @@ import { PageLoading } from "@/components/layout/PageOutlet";
 const qualities = [
   { value: "missing", name: "信息不全" },
   { value: "duplicate", name: "同库重名" },
-  { value: "unrecorded", name: "暂无录音" },
+  { value: "unrecorded", name: "暂无音频" },
 ];
 
 function Publication({ item }: { item: OpItem }) {

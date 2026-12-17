@@ -2,7 +2,7 @@ use std::{
     collections::HashMap,
     ffi::CString,
     os::unix::ffi::OsStrExt,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Mutex,
     time::{Duration, Instant},
 };
@@ -152,18 +152,23 @@ pub(crate) async fn space() -> Value {
     }).await.unwrap_or_else(|_| json!({"state":"collection_error"}))
 }
 
+pub(crate) fn filesystem_usage(path: &Path) -> std::io::Result<libc::statvfs> {
+    let path = CString::new(path.as_os_str().as_bytes())?;
+    let mut usage = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // The kernel initializes the entire result on success.
+    if unsafe { libc::statvfs(path.as_ptr(), usage.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(unsafe { usage.assume_init() })
+}
+
 fn filesystem(path: Option<PathBuf>) -> Value {
     let Some(path) = path else {
         return json!({"state":"unknown"});
     };
-    let Ok(path) = CString::new(path.as_os_str().as_bytes()) else {
+    let Ok(usage) = filesystem_usage(&path) else {
         return json!({"state":"collection_error"});
     };
-    let mut usage = std::mem::MaybeUninit::<libc::statvfs>::uninit();
-    if unsafe { libc::statvfs(path.as_ptr(), usage.as_mut_ptr()) } != 0 {
-        return json!({"state":"collection_error"});
-    }
-    let usage = unsafe { usage.assume_init() };
     json!({"state":"measured","total_bytes":usage.f_blocks.saturating_mul(usage.f_frsize),
        "available_bytes":usage.f_bavail.saturating_mul(usage.f_frsize)})
 }

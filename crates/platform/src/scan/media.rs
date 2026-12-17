@@ -79,29 +79,42 @@ pub struct Chapter {
     pub end_ms: i64,
 }
 
+// Keep CPU hashing and consecutive reads on a blocking thread per lane.
+// A dropped caller (timeout, lease loss) also stops the read loop.
 pub async fn hash(
-    file: File,
+    mut file: File,
     limit: u64,
     stop: &mut watch::Receiver<bool>,
 ) -> io::Result<(Vec<u8>, i64)> {
-    let mut file = tokio::fs::File::from_std(file);
-    let mut hasher = Sha256::new();
-    let mut buf = vec![0; 128 * 1024];
-    let mut bytes = 0;
-    loop {
-        let count = tokio::select! {
-            biased;
-            _ = stop.wait_for(|x| *x) => return Err(io::ErrorKind::Interrupted.into()),
-            count = file.read(&mut buf) => count?,
-        };
-        if count == 0 {
-            return Ok((hasher.finalize().to_vec(), bytes as i64));
-        }
-        bytes += count as u64;
-        if bytes > limit {
-            return Err(io::ErrorKind::FileTooLarge.into());
-        }
-        hasher.update(&buf[..count]);
+    use std::io::Read;
+    let cancel = stop.clone();
+    let (send, receive) = tokio::sync::oneshot::channel();
+    tokio::task::spawn_blocking(move || {
+        let result = (|| {
+            let mut hash = Sha256::new();
+            let mut bytes = 0_u64;
+            let mut buffer = vec![0; 256 * 1024];
+            loop {
+                if *cancel.borrow() || send.is_closed() {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                let n = file.read(&mut buffer)?;
+                if n == 0 {
+                    return Ok((hash.finalize().to_vec(), bytes as i64));
+                }
+                bytes += n as u64;
+                if bytes > limit {
+                    return Err(io::ErrorKind::FileTooLarge.into());
+                }
+                hash.update(&buffer[..n]);
+            }
+        })();
+        let _ = send.send(result);
+    });
+    tokio::select! {
+        biased;
+        _ = stop.wait_for(|x| *x) => Err(io::ErrorKind::Interrupted.into()),
+        result = receive => result.map_err(io::Error::other)?,
     }
 }
 
@@ -182,20 +195,19 @@ pub(crate) fn remux_duration_tolerance(duration_ms: i64) -> i64 {
     100.max(duration_ms / 50)
 }
 
-pub async fn probe(
+pub(super) async fn probe(
     pg: &Pg,
     file: &File,
-    settings: &Settings,
-    job: Execution,
+    input: super::ScanInput<'_>,
+    lane: usize,
     calls: &mut i64,
     stop: &mut watch::Receiver<bool>,
-    lease: &watch::Receiver<u64>,
 ) -> Result<Probe, ProbeFailure> {
     probe_owned(
         file,
-        settings,
-        job.slot,
-        Some((pg, job, lease)),
+        input.settings,
+        process::scan_slot(input.job.slot, lane),
+        Some((pg, input.job, input.lease)),
         calls,
         stop,
         None,
@@ -271,9 +283,9 @@ async fn probe_owned(
         INPUT_FORMATS,
         "-show_error",
         "-show_entries",
-        "stream=index,codec_type,codec_name,profile,sample_rate,channels,duration,start_time:stream_disposition=attached_pic:stream_tags:format=duration,format_name,start_time:format_tags:chapter=start_time,end_time:chapter_tags:error=code",
+        "stream=index,codec_type,codec_name,profile,sample_rate,channels,duration,start_time:stream_disposition=attached_pic:stream_tags:format=duration,format_name,start_time:format_tags:chapter=start_time,end_time:chapter_tags=title:error=code",
         "-of",
-        "json",
+        "json=compact=1",
         "-i",
         "/proc/self/fd/3",
     ];
@@ -287,7 +299,7 @@ async fn probe_owned(
         Tool {
             path: &settings.ffprobe,
             arguments: &args,
-            output_limit: settings.probe_bytes,
+            read: |out| read_probe(out, settings.probe_bytes),
         },
     )
     .await;
@@ -307,7 +319,7 @@ async fn probe_owned(
         _ => {}
     }
     if status.success() {
-        let probe: ProbeData = serde_json::from_slice(&data).map_err(io::Error::other)?;
+        let probe = data.map_err(io::Error::other)?;
         return Ok(
             match parse(probe, settings.max_chapters, verified_track_ms) {
                 Some(audio) => Probe::Valid(Box::new(audio)),
@@ -318,9 +330,7 @@ async fn probe_owned(
     // FFmpeg's structured input errors encoded with FFERRTAG.
     const INVALID_DATA: i64 = -(i32::from_le_bytes(*b"INDA") as i64);
     const END_OF_FILE: i64 = -(i32::from_le_bytes(*b"EOF ") as i64);
-    let code = serde_json::from_slice::<serde_json::Value>(&data)
-        .ok()
-        .and_then(|output| output["error"]["code"].as_i64());
+    let code = data.ok().and_then(|output| output.error["code"].as_i64());
     if status.code() == Some(1) && matches!(code, Some(INVALID_DATA | END_OF_FILE)) {
         return Ok(Probe::Invalid("PROBE_REJECTED".into()));
     }
@@ -346,23 +356,27 @@ async fn probe_owned(
     Err(io::Error::other("FFprobe did not report a structured input result").into())
 }
 
-struct Tool<'a> {
+struct Tool<'a, F> {
     path: &'a std::path::Path,
     arguments: &'a [&'a str],
-    output_limit: usize,
+    read: F,
 }
 
 /// Both tools are supervised under the scan's existing slot, cancellation
 /// signal and generation lease. No external path is sent to the subprocess.
-async fn run_tool(
+async fn run_tool<T, F, R>(
     file: &File,
     settings: &Settings,
     slot: i16,
     owner: Option<(&Pg, Execution, &watch::Receiver<u64>)>,
     mut calls: Option<&mut i64>,
     stop: &mut watch::Receiver<bool>,
-    tool: Tool<'_>,
-) -> io::Result<(std::process::ExitStatus, Vec<u8>)> {
+    tool: Tool<'_, F>,
+) -> io::Result<(std::process::ExitStatus, T)>
+where
+    F: FnOnce(tokio::process::ChildStdout) -> R,
+    R: Future<Output = io::Result<T>>,
+{
     let (mut command, mut socket) = process::command(
         file,
         &settings.media_dir,
@@ -377,7 +391,7 @@ async fn run_tool(
     drop(command);
     let pid = child.id().expect("new supervisor PID");
     let output = child.stdout.take().unwrap();
-    let errors = child.stderr.take().unwrap();
+    let mut errors = child.stderr.take().unwrap();
     let mut renewals = owner.map(|(_, _, lease)| lease.clone());
     let mut probe_gauge = None;
     let worker = async {
@@ -405,9 +419,11 @@ async fn run_tool(
             *count += 1;
         }
         let read = async {
-            let (output, _) = tokio::try_join!(read_limited(output, tool.output_limit), async {
-                read_limited(errors, 8192).await.map_err(io::Error::other)
-            },)?;
+            // Diagnostics are not parsed. Drain them without buffering so a
+            // verbose input cannot deadlock the tool or exhaust a byte quota.
+            let mut sink = tokio::io::sink();
+            let (output, _) =
+                tokio::try_join!((tool.read)(output), tokio::io::copy(&mut errors, &mut sink))?;
             let status = child.wait().await?;
             Ok::<_, io::Error>((status, output))
         };
@@ -487,7 +503,7 @@ pub(super) async fn embedded_cover(
         Tool {
             path: &input.settings.ffmpeg,
             arguments: &args,
-            output_limit: input.settings.max_cover_bytes,
+            read: |out| read_limited(out, super::cover::INPUT_BYTES),
         },
     )
     .await?;
@@ -506,9 +522,51 @@ async fn read_limited(input: impl AsyncRead + Unpin, limit: usize) -> io::Result
     Ok(data)
 }
 
+// Most probes fit a small buffer. For long chapter lists, feed serde from
+// the supervised pipe on a blocking thread while the async lease and
+// cancellation loop stays responsive. Do not retain a whole raw JSON copy.
+async fn read_probe(
+    output: tokio::process::ChildStdout,
+    limit: usize,
+) -> io::Result<serde_json::Result<ProbeData>> {
+    use std::io::Read;
+    const PREFIX: u64 = 64 * 1024;
+    struct Pipe(tokio::io::Take<tokio::process::ChildStdout>);
+    impl Read for Pipe {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            tokio::runtime::Handle::current().block_on(self.0.read(buf))
+        }
+    }
+    let budget = if limit == 0 {
+        u64::MAX
+    } else {
+        limit as u64 + 1
+    };
+    let mut pipe = Pipe(output.take(budget));
+    let mut prefix = Vec::new();
+    (&mut pipe.0).take(PREFIX).read_to_end(&mut prefix).await?;
+    if pipe.0.limit() == 0 {
+        return Err(io::ErrorKind::FileTooLarge.into());
+    }
+    if prefix.len() < PREFIX as usize {
+        return Ok(serde_json::from_slice(&prefix));
+    }
+    tokio::task::spawn_blocking(move || {
+        let stream = Read::chain(prefix.as_slice(), io::BufReader::new(&mut pipe));
+        let parsed = serde_json::from_reader(stream);
+        if pipe.0.limit() == 0 {
+            return Err(io::ErrorKind::FileTooLarge.into());
+        }
+        Ok(parsed)
+    })
+    .await
+    .map_err(io::Error::other)?
+}
+
 #[derive(Default, Deserialize)]
 #[serde(default)]
 struct ProbeData {
+    error: serde_json::Value,
     streams: Vec<Stream>,
     format: Format,
     chapters: Vec<RawChapter>,

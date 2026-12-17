@@ -32,7 +32,8 @@ pub(in crate::scan) fn parse(value: &str, limit: usize) -> Option<Vec<Marker>> {
         value,
         ParsingOptions {
             allow_dtd: false,
-            nodes_limit: (limit * 10 + 16) as u32,
+            nodes_limit: u32::try_from(limit.saturating_mul(10).saturating_add(16))
+                .unwrap_or(u32::MAX),
             entity_resolver: None,
         },
     )

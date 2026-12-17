@@ -475,14 +475,17 @@ async fn delivery_history(
     let page = sqlx::query_scalar(
         "SELECT delivery.result FROM feedback f
          CROSS JOIN LATERAL (
-           WITH page AS (
+           WITH visible AS NOT MATERIALIZED (
              SELECT n.notification_id,n.feedback_revision,n.created_at,d.state,d.attempts,d.error_code,d.due_at
              FROM feedback_notifications n JOIN notification_deliveries d USING(notification_id)
-             WHERE n.feedback_id=f.feedback_id AND ($2::bigint IS NULL OR n.feedback_revision<$2)
-             ORDER BY n.feedback_revision DESC LIMIT 51
+             WHERE n.feedback_id=f.feedback_id
+           ), page AS (
+             SELECT * FROM visible WHERE $2::bigint IS NULL OR feedback_revision<$2
+             ORDER BY feedback_revision DESC LIMIT 51
            ), head AS (SELECT * FROM page ORDER BY feedback_revision DESC LIMIT 50)
            SELECT jsonb_build_object('items',coalesce(
              (SELECT jsonb_agg(to_jsonb(p) ORDER BY feedback_revision DESC) FROM head p),'[]'),
+             'total_pages',(SELECT (count(*)+49)/50 FROM visible),
              'next_before',CASE WHEN (SELECT count(*) FROM page)>50
                             THEN (SELECT min(feedback_revision) FROM head) END) AS result
          ) delivery WHERE f.feedback_id=$1",

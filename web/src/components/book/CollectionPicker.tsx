@@ -4,7 +4,7 @@ import { useApp } from "@/contexts/AppContext";
 import { useToast } from "@/contexts/ToastContext";
 import { useAccountData } from "@/hooks/useAccountData";
 import { describeError } from "@/lib/api";
-import { appendBook, listLimit, saveCollection, type Collections } from "@/lib/collections";
+import { appendBook, saveCollection, type Collections } from "@/lib/collections";
 import { QUEUE_COLLECTION_ID } from "@/lib/format";
 import type { CollectionEntry } from "@/lib/types";
 import { GlassButton, GlassInput, GlassModal } from "@/components/glass";
@@ -65,7 +65,9 @@ export function NewList({ onCreated, book }: { onCreated: (id: string) => void; 
 export function CollectionPicker({ book, onClose }: { book: CollectionEntry; onClose: () => void }) {
   const { accountRequest } = useApp();
   const { notify } = useToast();
-  const { data, error, reload, loading } = useAccountData<Collections>("/me/collections");
+  const { data, error, reload, loading } = useAccountData<Collections>(
+    "/me/collections?summary=true&contains_item=" + book.item_id,
+  );
   const [busy, setBusy] = useState<string>();
   const lists = data?.items.filter((row) => row.name !== null) || [];
   const add = async (id: string) => {
@@ -87,12 +89,12 @@ export function CollectionPicker({ book, onClose }: { book: CollectionEntry; onC
       <div className="space-y-5">
         {error && <LoadError message={error} retry={reload} />}
         {loading && <p role="status">正在加载书单…</p>}
-        {data && lists.length < listLimit && <NewList onCreated={onClose} book={book} />}
+        {data && <NewList onCreated={onClose} book={book} />}
         {lists.length > 0 && (
           <div className="space-y-1">
             <h3 className="mb-1.5 text-[.8125rem] font-medium text-[var(--ink-secondary)]">我的书单</h3>
             {lists.map((list) => {
-              const added = list.items.some((i) => i.item_id === book.item_id);
+              const added = list.contains_item ?? list.items.some((i) => i.item_id === book.item_id);
               return (
                 <GlassButton
                   className="w-full justify-start"
@@ -105,7 +107,7 @@ export function CollectionPicker({ book, onClose }: { book: CollectionEntry; onC
                   {added ? <Check size={18} /> : <ListPlus size={18} />}
                   <span className="min-w-0 flex-1 truncate text-left">{list.name}</span>
                   <span className="text-xs text-[var(--ink-muted)]">
-                    {added ? "已加入" : list.items.length + " 本"}
+                    {added ? "已加入" : (list.item_count ?? list.items.length) + " 本"}
                   </span>
                 </GlassButton>
               );

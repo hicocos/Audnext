@@ -18,7 +18,7 @@ export const listening = {
   completed: "已听完",
   not_started: "未听",
 } as const;
-export const recordings = { true: "有录音", false: "暂无录音" } as const;
+export const recordings = { true: "有音频", false: "暂无音频" } as const;
 
 export const sorts = { title: "书名", relevance: "相关度", volume: "卷序", approximate: "拼写容错" } as const;
 export type Sort = keyof typeof sorts;

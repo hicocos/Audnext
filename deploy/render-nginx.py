@@ -41,7 +41,7 @@ PUBLIC_WEB = """        location ~ "^/assets/[a-f0-9]{32}/geetest-frame[.]html$"
             add_header Cache-Control $web_cache;
             add_header X-Request-ID $edge_request_id always;
             add_header X-Content-Type-Options nosniff always;
-            add_header Content-Security-Policy "default-src 'self'; media-src 'self' blob:; base-uri 'none'; form-action 'self'; frame-ancestors 'none'" always;
+            add_header Content-Security-Policy "default-src 'self'; img-src 'self' https:; media-src 'self' blob:; base-uri 'none'; form-action 'self'; frame-ancestors 'none'" always;
             try_files $uri $uri/ =404;
         }
 """
@@ -115,6 +115,8 @@ def main():
                 raise ValueError(f"{key} must be in {low}–{high}")
             values[key] = str(value)
         values["avatar_bytes"] = str(min(args.body_bytes, 128 * 1024))
+        values["link_bytes"] = str(min(args.body_bytes, 32 * 1024))
+        values["package_bytes"] = str(min(args.body_bytes, 192 * 1024))
         values["proof_bytes"] = str(min(args.body_bytes, 24 * 1024))
         if args.http_connections * 2 + args.media_connections * 3 + 8 > args.edge_connections:
             raise ValueError("edge worker connections must cover control and media connections")
@@ -146,6 +148,7 @@ def main():
         client_servers = render(server, values | {
             "api_upstream": "audiobook_api",
             "client_tls": "",
+            "client_dn": '""',
             "proxy_settings": (f"        set_real_ip_from {args.trusted_proxy};\n"
                                "        real_ip_header X-Forwarded-For;\n"
                                "        absolute_redirect off;\n") if args.trusted_proxy else "",
@@ -172,6 +175,7 @@ def main():
             client_servers += render(server, values | {
                 "listen": app_listen,
                 "api_upstream": "audiobook_app",
+                "client_dn": "$ssl_client_s_dn",
                 "proxy_settings": "",
                 "client_tls": f"""        ssl_client_certificate {app_ca};
         ssl_crl {app_crl};

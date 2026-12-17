@@ -48,6 +48,11 @@ pub(crate) struct Source {
 #[serde(tag = "format", rename_all = "snake_case")]
 pub(crate) enum Output {
     Mp4,
+    Transport {
+        track: Uuid,
+        #[serde(flatten)]
+        window: Window,
+    },
     Hls {
         track: Uuid,
         #[serde(flatten)]
@@ -63,6 +68,38 @@ pub(crate) struct Window {
 }
 
 impl Window {
+    // ABS players address a complete VOD playlist. Keep each independently
+    // seekable TS file within both the native window and a 12s startup span.
+    pub(crate) fn transport(settings: &Settings, track_ms: i64, duration_ms: i64) -> Self {
+        Self::at(
+            track_ms,
+            duration_ms,
+            settings.window_ms.min(12_000),
+            settings.segment_seconds,
+        )
+    }
+
+    fn at(track_ms: i64, duration_ms: i64, window_ms: i64, segment_seconds: u32) -> Self {
+        let start = track_ms.min(duration_ms - 1);
+        let mut window = Self {
+            origin: start / window_ms * window_ms,
+            segment_seconds,
+            window_ms,
+        };
+        // The reported duration can include encoder padding with no samples
+        // to decode. Within the HLS validator's 120 ms tolerance, keep that
+        // tail in the last full window for both playback and direct seeks.
+        let tail = duration_ms % window_ms;
+        if (1..=120).contains(&tail) && duration_ms > window_ms {
+            let last_full = duration_ms - tail - window_ms;
+            if window.origin >= last_full {
+                window.origin = last_full;
+                window.window_ms += tail;
+            }
+        }
+        window
+    }
+
     pub(crate) fn duration(self, source: &Source) -> i64 {
         (source.duration - self.origin).min(self.window_ms)
     }
@@ -109,7 +146,9 @@ impl Spec {
                 .iter()
                 .filter(|t| match &output {
                     Output::Mp4 => true,
-                    Output::Hls { track, .. } => t.track_id == *track,
+                    Output::Hls { track, .. } | Output::Transport { track, .. } => {
+                        t.track_id == *track
+                    }
                 })
                 .map(|track| Source {
                     track: track.track_id,
@@ -124,7 +163,7 @@ impl Spec {
                 .collect(),
             policy: match output {
                 Output::Mp4 => FULL_EDITION,
-                Output::Hls { .. } => SINGLE_TRACK_WINDOW,
+                Output::Hls { .. } | Output::Transport { .. } => SINGLE_TRACK_WINDOW,
             },
             output,
             toolchain,
@@ -136,7 +175,8 @@ impl Spec {
     // track, plus the same immutable version ID and full timeline signature.
     pub(super) fn supported(&self) -> bool {
         self.policy == FULL_EDITION
-            || (self.policy == SINGLE_TRACK_WINDOW && matches!(self.output, Output::Hls { .. }))
+            || (self.policy == SINGLE_TRACK_WINDOW
+                && matches!(self.output, Output::Hls { .. } | Output::Transport { .. }))
     }
 
     pub(super) fn matches(&self, timeline: &Timeline) -> bool {
@@ -150,7 +190,8 @@ impl Spec {
                 && track.label == input.label
         };
         if self.policy == SINGLE_TRACK_WINDOW {
-            let (Output::Hls { track, .. }, [input]) = (&self.output, self.tracks.as_slice())
+            let (Output::Hls { track, .. } | Output::Transport { track, .. }, [input]) =
+                (&self.output, self.tracks.as_slice())
             else {
                 return false;
             };
@@ -173,6 +214,7 @@ impl Spec {
         let container = match self.output {
             Output::Mp4 => "mp4-faststart",
             Output::Hls { .. } => "hls-fmp4-event",
+            Output::Transport { .. } => "hls-mpegts-vod",
         };
         catalog::digest(&(
             self,
@@ -188,7 +230,7 @@ impl Spec {
     fn mode(&self) -> &'static str {
         match self.output {
             Output::Mp4 => "mp4",
-            Output::Hls { .. } => "hls",
+            Output::Hls { .. } | Output::Transport { .. } => "hls",
         }
     }
 }
@@ -199,14 +241,14 @@ pub(crate) fn window(settings: &Settings, timeline: &Timeline, position: Positio
         .iter()
         .find(|t| t.track_id == position.track_id)
         .expect("canonical position");
-    let start = position.track_ms.min(track.duration_ms - 1);
     Output::Hls {
         track: track.track_id,
-        window: Window {
-            origin: start / settings.window_ms * settings.window_ms,
-            segment_seconds: settings.segment_seconds,
-            window_ms: settings.window_ms,
-        },
+        window: Window::at(
+            position.track_ms,
+            track.duration_ms,
+            settings.window_ms,
+            settings.segment_seconds,
+        ),
     }
 }
 
@@ -427,4 +469,27 @@ async fn is_manifest(conn: &mut PgConnection, job: Uuid) -> Result<bool, Error> 
             .fetch_one(conn)
             .await?,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Window;
+
+    #[test]
+    fn hls_windows_cover_encoder_padding_once() {
+        let bounds = |position, duration| {
+            let window = Window::at(position, duration, 30_000, 2);
+            (window.origin, window.window_ms)
+        };
+        assert_eq!(bounds(0, 52), (0, 30_000));
+        assert_eq!(bounds(30_000, 30_001), (0, 30_001));
+        assert_eq!(bounds(449_999, 480_052), (420_000, 30_000));
+        for position in [450_000, 479_999, 480_000, 480_051, 480_052] {
+            assert_eq!(bounds(position, 480_052), (450_000, 30_052));
+        }
+        assert_eq!(bounds(480_000, 480_000), (450_000, 30_000));
+        assert_eq!(bounds(480_000, 480_120), (450_000, 30_120));
+        assert_eq!(bounds(479_999, 480_121), (450_000, 30_000));
+        assert_eq!(bounds(480_000, 480_121), (480_000, 30_000));
+    }
 }

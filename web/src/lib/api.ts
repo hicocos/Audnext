@@ -30,7 +30,7 @@ export class ApiError extends Error {
 }
 
 const quotaNames: Record<string, string> = {
-  collection_limit: "最多可以创建 20 个书单",
+  collection_limit: "此服务器的书单数量已达上限",
   devices: "设备数已达上限，请撤销旧设备后重试",
   active_playback: "活跃播放已达上限，请结束其他播放后重试",
   active_downloads: "同时下载已达上限，请等待下载名额释放",
@@ -80,7 +80,7 @@ export function describeError(error: unknown): string {
   if (quotaNames[error.reason]) return quotaNames[error.reason];
   if (error.status === 429)
     return error.retryAfter ? `操作频繁，请在 ${error.retryAfter} 秒后重试` : "操作频繁，请稍后重试";
-  if (error.status === 503 && error.code !== "SITE_MAINTENANCE" && !error.code.startsWith("GEETEST_"))
+  if (error.status === 503 && error.code !== "SITE_MAINTENANCE" && !error.code.startsWith("TELEGRAM_") && !error.code.startsWith("GEETEST_"))
     return "服务暂不可用，请稍后重试";
   if (error.status === 413) return "提交的内容过大，请减少内容后重试";
   if (error.message && /\p{Script=Han}/u.test(error.message)) return error.message;
@@ -120,7 +120,13 @@ export async function request<T>(
   if (data && !(data instanceof Blob)) headers.set("Content-Type", "application/json");
   if (key) headers.set("Idempotency-Key", key);
   const timeout = timeoutSignal(
-    path === "/admin/smtp/test" || path === "/auth/registration-code" ? 20000 : 7000,
+    path === "/admin/smtp/test" ||
+      path.startsWith("/admin/telegram") ||
+      path === "/admin/plugin-packages/inspect/link" ||
+      path === "/auth/registration-code" ||
+      path.endsWith("/avatar/search")
+      ? 20000
+      : 7000,
   );
   // These small, replay-safe writes may begin during pagehide. Preserve their
   // original method, identity, idempotency key and JSON content type.

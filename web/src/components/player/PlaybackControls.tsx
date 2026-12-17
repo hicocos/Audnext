@@ -12,15 +12,16 @@ export function barStyle(pct: number) {
 }
 
 export function SeekBar({ player, compact = false }: { player: Player; compact?: boolean }) {
-  const [preview, setPreview] = useState<number>();
+  // Hold the original chapter while dragging, even if playback advances to the next one.
+  const [preview, setPreview] = useState<Player["chapterProgress"]>();
   const [remaining, setRemaining] = useState(false);
   const pointer = useRef<number | null>(null);
-  const position = preview ?? player.position?.book_ms ?? 0;
-  const total = player.durationMs;
+  const progress = preview ?? player.chapterProgress;
+  const { elapsedMs: position, durationMs: total } = progress;
   const left = Math.max(0, Math.ceil((total - position) / (player.rate * 1000))) * 1000;
   const seek = (ms: number) => {
     setPreview(undefined);
-    player.seekTo(ms);
+    player.seekTo(progress.toBookMs(ms));
   };
   return (
     <div className={compact ? "seek-area compact-seek" : "seek-area"}>
@@ -37,12 +38,13 @@ export function SeekBar({ player, compact = false }: { player: Player; compact?:
         onPointerDown={(e) => {
           if (!e.isPrimary || e.button !== 0) return;
           pointer.current = e.pointerId;
+          setPreview(progress);
           e.currentTarget.setPointerCapture(e.pointerId);
         }}
         onChange={(e) => {
           const value = Number(e.currentTarget.value);
           if (pointer.current === null) seek(value);
-          else setPreview(value);
+          else setPreview({ ...progress, elapsedMs: value });
         }}
         onPointerUp={(e) => {
           if (pointer.current !== e.pointerId) return;

@@ -3,6 +3,7 @@ import { Check, ChevronDown, X } from "lucide-react";
 import { useLibraryScope, useAccountData } from "@/hooks/useAccountData";
 import { availability, entityTypes, listening, recordings, type EntityType } from "@/lib/catalog";
 import type { EntityRow, Page } from "@/lib/types";
+import { EntityImage } from "./EntityImage";
 import { LibrarySearch } from "./LibrarySearch";
 import { GlassButton, GlassModal, GlassSelect } from "./glass";
 import { LoadError } from "./ReaderState";
@@ -81,7 +82,7 @@ export function CatalogFilters({
             ))}
           </GlassSelect>
           <GlassSelect
-            label="录音"
+            label="音频"
             value={draft.get("has_audio") || ""}
             onChange={(e) => change("has_audio", e.target.value)}
           >
@@ -191,6 +192,7 @@ function EntityPicker({
             onClick={() => choose(row)}
             className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2.5 text-left hover:bg-[var(--paper)]"
           >
+            <EntityImage avatar={row.avatar} />
             <span className="min-w-0 flex-1 truncate">{row.name}</span>
             <span className="text-xs text-[var(--ink-muted)]">{row.item_count} 本</span>
             {row.entity_id === value && <Check size={16} />}

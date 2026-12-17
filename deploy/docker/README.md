@@ -33,9 +33,13 @@ unset admin_password
 
 使用创建时设置的账号和密码登录。管理员可在运营工作台按角色组生成邀请码、设定使用限额，并在「邮件与模板」中开启注册邮箱验证。`api-secrets` 卷会保留未用邀请码的复制密钥，也用于派生[极验人机验证](../../docs/accounts.md#极验人机验证)的加密密钥，请与数据库配套备份。忘记管理员密码时，运行 `docker compose run --rm -T admin account-reset admin` 签发一次性密码恢复码，再在登录页选择「使用恢复码重设密码」，输入至少 9 个字符的新密码。[账号与邀请说明](../../docs/accounts.md)
 
+## Telegram 注册与绑定
+
+在「管理后台 → 站点管理 → Telegram 绑定」验证专用机器人令牌。默认关闭，确认开启后才会冻结未绑定读者。Compose 使用持久的 API 密钥卷派生独立加密密钥，长轮询无需映射新端口。详见[注册、绑定和恢复](../../docs/telegram.md)。
+
 ## 放入第一本书
 
-默认的宿主机目录是 `./library`。已有有声书目录时，在仓库根目录的 `.env` 写入 `AB_LIBRARY_DIR=/绝对路径/有声书`，然后运行 `docker compose up -d` 应用挂载。容器内统一从 `/srv/audiobook/library` 只读访问。API（UID 18001）和 worker（UID 18002）需要能列出、遍历目录并读取身份标记。worker 还需要读取音频文件。
+默认的宿主机目录是 `./library`。已有有声书目录时，在仓库根目录的 `.env` 写入 `AB_LIBRARY_DIR=/绝对路径/有声书`，然后运行 `docker compose up -d` 应用挂载。容器内统一从 `/srv/audiobook/library` 只读访问。API（UID 18001）和 worker（UID 18002）需要能列出、遍历目录并读取身份标记和音频文件。worker 还需要读取封面及配套元数据。
 
 1. 如果准备了多座书库，为每座书库建一个子目录，每本书再单独放入文件夹，例如 `library/文学/第一本书/01.mp3`。在宿主机书库根目录创建一次身份标记。若根目录已存在标记，请保留它。
 
@@ -50,13 +54,40 @@ unset admin_password
 2. 进入「管理后台 → 扫描入库」，新建书库并绑定目录，选择「文学」并核对路径。已有书库时直接选择「绑定目录」。只需为共同的根目录准备一次标记。
 3. 选择「开始扫描」。在任务详情查看进度，完成后打开书目核对封面、时长与章节。读者可以点「开始收听」。下载需要通过个人或用户组另行授权。
 
-例如 `有声书/刘慈欣/三体{张三}/0001 科学边界.mp3`。将同一本的音频、`cover.jpg` 和 `desc.txt` 放在同一书名目录中，绑定「有声书」这一层。每本默认最多 4,096 轨和 4,096 章。长篇书可在 `.env` 同时调整 `AB_SCAN_MAX_TRACKS` 和 `AB_SCAN_MAX_CHAPTERS`，上限均为 10,000。单个扫描根的目录项上限 `AB_SCAN_MAX_ENTRIES` 默认为 40,000，最高可设为 200,000。修改后运行 `docker compose up -d` 并重扫。详见[有声书识别与整理](../../docs/audiobook-scanning.md)。
+例如 `有声书/刘慈欣/三体{张三}/0001 科学边界.mp3`。将同一本的音频、`cover.jpg` 和 `desc.txt` 放在同一书名目录中，绑定「有声书」这一层。默认直接索引原音频，不复制音频到媒体卷，也不限制书库目录项数量、每书音轨数、章节数和音频文件大小。旧安装如显式配置过配额，可将 `AB_SCAN_MAX_ENTRIES`、`AB_SCAN_MAX_TRACKS`、`AB_SCAN_MAX_CHAPTERS` 和 `AB_SCAN_FILE_MIB` 都设为 0。修改后运行 `docker compose up -d` 并重扫。详见[有声书识别与整理](../../docs/audiobook-scanning.md)。
+
+批量上传时，管理员可在「扫描入库 → 自动扫描设置」修改全站稳定等待时间和周期核对间隔。默认每本书稳定 60 秒后优先局部扫描。若手动配置了 `AB_SCAN_RECONCILE_SECONDS=0`，须先恢复正数并重建 worker，详见[自动扫描与批量上传](../../docs/audiobook-scanning.md#自动扫描与批量上传)。
 
 若想将整个挂载登记给同一座书库，也可用以下命令代替第 2 步，此时目录结构可以是 `library/第一本书/01.mp3`。整座挂载登记后，其下的子目录已在扫描范围内。
 
 ```bash
 docker compose run --rm -T admin add-library admin '我的有声书'
 ```
+
+## 封面缩略图缓存
+
+**默认开启，单块 HDD 或 SSD 即可。** 使用现有的 `media` 卷，无需额外挂载或设置环境变量。worker 在后台生成缩略图，重启后可以继续使用。每个 API 进程按需缓存最近访问的图片，默认上限为 128 MiB、1024 个条目。
+
+新书入库后，worker 从 `covers` 目录的封面副本生成 120、240、360、480 像素四档缩略图。已有书库升级后会自动补图，无需重扫音频。多本书共用一张封面时只保存一份缓存。首次补图会使用 CPU 和磁盘空间。尚未生成、达到配额或缓存损坏时，API 仍可按需缩放。
+
+可在项目的 `.env` 中调整以下选项，运行 `docker compose up -d` 应用。升级时保留用户显式指定的值。
+
+| 选项 | 默认值 | 作用 |
+|---|---:|---|
+| `AB_THUMBNAIL_PREBUILD` | 1 | 控制后台预生成和磁盘缓存。设为 0 时回到按需生成，停止读写已有缩略图文件并保留它们。 |
+| `AB_THUMBNAIL_MEMORY_MIB` | 128 | 每个 API 进程的缩略图正文内存上限，范围为 0 至 1024 MiB。设为 0 关闭内存缓存。设为 16 MiB 或更小时最多缓存 64 个条目。 |
+| `AB_THUMBNAIL_CACHE_MIB` | 8192 | 缩略图磁盘缓存上限，单位为 MiB。默认 8 GiB，按需占用空间。0 表示取消额外配额，仍保留文件系统余量。 |
+
+默认缓存目录为 `/srv/audiobook/media/thumbnails`。以下命令可查看所在磁盘和生成进度。
+
+```bash
+docker compose exec -T api df -hT /srv/audiobook/library /srv/audiobook/media/thumbnails
+docker compose logs worker | grep thumbnail_cache_reconciled
+```
+
+如希望单独指定缓存盘，可参考[独立目录示例](compose.thumbnails.example.yaml)，将挂载合并到仓库根目录的本机 `compose.override.yaml`。预先在目标盘创建专用空目录，并在本机 `.env` 中将 `AB_THUMBNAIL_DIR` 设为它的绝对路径。只有此示例需要该变量。初始化服务会调整目录权限，worker 会清理无引用的缓存文件。请勿指向书库、原封面目录或已有其他数据的目录。
+
+`.env` 和 `compose.override.yaml` 默认由 Git 忽略。缩略图可重建，原封面和数据库仍需[配套备份](backup.md)。
 
 ## 换端口或使用域名
 
@@ -93,7 +124,7 @@ AB_APP_PORT=8444
 | 停止，再使用原有数据启动 | `docker compose down`，随后 `docker compose up -d` |
 | 从 GitHub 更新 | 完成备份后在原项目目录执行 `git pull --ff-only && bash deploy/docker/pull-image.sh && docker compose up -d` |
 
-请在同一项目目录、使用同一 Compose 项目名管理实例。数据库、扫描入库的音轨与封面、转码产物和安装密钥保存在 Docker 命名卷中。`docker compose down -v` 会删除该项目的命名卷。做停机备份时，保留该项目的命名卷，尤其是 `pg-data`、`media` 和各密钥卷，同时保存原始书库、`.env` 与自有证书。[源码部署的停机备份与恢复步骤](backup.md)
+请在同一项目目录、使用同一 Compose 项目名管理实例。原音频保留在书库挂载中。数据库、封面、转码产物、旧版音轨对象和安装密钥保存在 Docker 命名卷中。`docker compose down -v` 会删除该项目的命名卷。做停机备份时，保留该项目的命名卷，尤其是 `pg-data`、`media` 和各密钥卷，同时保存原始书库、`.env` 与自有证书。[源码部署的停机备份与恢复步骤](backup.md)
 
 ## 开发时从本地源码构建镜像
 

@@ -32,6 +32,10 @@ def assemble(source: Path, staging: Path) -> None:
         asset.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(original, asset)
 
+    # Some clients probe the origin directly, ignoring the versioned links.
+    for name in ("favicon.ico", "apple-touch-icon.png"):
+        shutil.copyfile(target / name, staging / name)
+
     index = (source / "index.html").read_text(encoding="utf-8")
     index = (
         index.replace('href="./', f'href="{root}').replace('src="./', f'src="{root}')

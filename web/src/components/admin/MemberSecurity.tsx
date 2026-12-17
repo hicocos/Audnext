@@ -1,15 +1,20 @@
 import { CopyButton } from "@/components/glass";
 import { useState } from "react";
-import { KeyRound, LogOut, UserCheck, UserX } from "lucide-react";
+import { Unlink, KeyRound, LogOut, UserCheck, UserX } from "lucide-react";
 import { useApp } from "@/contexts/AppContext";
 import { useToast } from "@/contexts/ToastContext";
 import { describeError } from "@/lib/api";
 import { closurePending } from "@/lib/grants";
+import { missingRooms } from "@/lib/telegramCommunity";
 import { formatFullDateTime } from "@/lib/format";
 import type { Member } from "@/lib/types";
 import { GlassButton, GlassModal, GlassSlideToConfirm, InfoCallout } from "@/components/glass";
 
 const actions = {
+  unbind: {
+    title: "解除 Telegram 绑定",
+    description: "请先核实账号归属。开启强制绑定时，该账号会立即退出并冻结，完成新绑定后可恢复登录。",
+  },
   recovery: {
     title: "签发恢复码",
     description: "先核实账号归属。签发后，之前的恢复码立即失效。新恢复码只显示一次，可供读者重设密码。",
@@ -54,9 +59,12 @@ export function MemberSecurity({
       }
       if (action === "disable" || action === "restore") {
         await accountRequest(base + "/state", "PUT", { disabled: action === "disable" });
+      } else if (action === "unbind" && member.telegram_binding) {
+        await accountRequest("/admin/telegram/bindings/" + member.telegram_binding, "DELETE");
       } else if (action === "devices") {
         await accountRequest(base + "/revoke-devices", "POST");
-      } else await accountRequest(base + "/closure", "POST", { erase: action === "erase" });
+      } else if (action === "erase" || action === "decline")
+        await accountRequest(base + "/closure", "POST", { erase: action === "erase" });
       notify(actions[action].title + "成功", "success");
       await refresh(action === "erase");
       close();
@@ -106,12 +114,41 @@ export function MemberSecurity({
           <p>
             {member.devices} 台设备 · {member.active_playback} 个播放会话 · {member.active_downloads} 项下载
           </p>
+          {member.telegram_frozen && !member.disabled_at && (
+            <InfoCallout tone="warning">
+              {member.telegram_missing ? (
+                <div className="space-y-1">
+                  <p>
+                    已绑定 Telegram，仍需加入{missingRooms(member.telegram_missing)}
+                    。回到机器人重新检查，通过后可重新登录。
+                  </p>
+                  <p>冻结于 {formatFullDateTime(member.telegram_frozen_at)}</p>
+                  <p>
+                    {member.telegram_delete_at
+                      ? "删除前复查时间为 " +
+                        formatFullDateTime(member.telegram_delete_at) +
+                        "，仍未加入将删除账号和个人记录。"
+                      : "当前没有自动删除计划。"}
+                  </p>
+                  {member.telegram_check_failed && <p>最近一次核验失败，系统将自动重试。</p>}
+                </div>
+              ) : (
+                "读者需在网页登录时填写 Telegram 绑定码，绑定后自动解除冻结。"
+              )}
+            </InfoCallout>
+          )}
           {member.disabled_at && <p>停用于 {formatFullDateTime(member.disabled_at)}</p>}
           <div className="grid gap-3">
             {!member.disabled_at && (
               <GlassButton onClick={() => setAction("recovery")}>
                 <KeyRound size={16} />
                 签发恢复码
+              </GlassButton>
+            )}
+            {member.telegram_binding && (
+              <GlassButton onClick={() => setAction("unbind")}>
+                <Unlink size={16} />
+                解除 Telegram 绑定
               </GlassButton>
             )}
             <GlassButton onClick={() => setAction("devices")} disabled={!member.devices}>
@@ -157,7 +194,9 @@ export function MemberSecurity({
                 取消
               </GlassButton>
               <GlassButton
-                variant={action === "devices" || action === "disable" ? "danger" : "tinted"}
+                variant={
+                  action === "unbind" || action === "devices" || action === "disable" ? "danger" : "tinted"
+                }
                 loading={busy}
                 onClick={submit}
               >

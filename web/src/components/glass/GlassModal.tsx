@@ -27,9 +27,11 @@ export function Dialog({ open, onClose, title, className, children }: DialogProp
       // iOS can move and shrink only the visual viewport while a keyboard
       // is visible. Keep both the focused control and the footer reachable.
       if (viewport && viewport.scale === 1 && window.innerHeight - viewport.height > 100) {
+        node.dataset.keyboard = "";
         node.style.height = viewport.height + "px";
         node.style.top = viewport.offsetTop + "px";
       } else {
+        delete node.dataset.keyboard;
         node.style.removeProperty("height");
         node.style.removeProperty("top");
       }
@@ -55,6 +57,9 @@ export function Dialog({ open, onClose, title, className, children }: DialogProp
       aria-label={title}
       onSubmit={(event) => event.stopPropagation()}
       onCancel={(event) => {
+        // React forwards dialog cancellation through portals. Escape should
+        // close only the topmost dialog, leaving an outer draft intact.
+        event.stopPropagation();
         event.preventDefault();
         onClose();
       }}

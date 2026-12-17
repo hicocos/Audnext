@@ -6,6 +6,7 @@ import { ArrowRight, BookOpen, ChevronRight, Feather, LibraryBig, Mic2, Search, 
 import { useAccountData, useLibraryScope } from "@/hooks/useAccountData";
 import { entityTypes, linkToEntity, type EntityKind } from "@/lib/catalog";
 import type { Book, EntityRow, Page } from "@/lib/types";
+import { EntityImage } from "./EntityImage";
 import type { LibrarySearchProps } from "./LibrarySearch";
 import "@/styles/search.css";
 
@@ -29,6 +30,7 @@ interface Suggestion {
   to: string;
   source: Source;
   detail: string;
+  avatar?: EntityRow["avatar"];
 }
 
 function entityPath(kind: EntityKind, filter: URLSearchParams) {
@@ -67,6 +69,7 @@ function useSuggestions(term: string, scope: Source | null, matches: ExplorerPro
     for (const row of result.data?.items ?? []) {
       suggestions.push({
         label: row.name,
+        avatar: row.avatar,
         source: entity.kind,
         to: linkToEntity(entity.field, row.entity_id, row.name),
         detail: entity.label + " · " + row.item_count + " 本",
@@ -354,7 +357,7 @@ export function SearchExplorer({
                     onMouseDown={(event) => event.preventDefault()}
                     onClick={() => go(item.to)}
                   >
-                    <Icon size={17} aria-hidden="true" />
+                    <EntityImage avatar={item.avatar} fallback={<Icon size={17} aria-hidden="true" />} />
                     <strong>{item.label}</strong>
                     <span>{item.detail}</span>
                     <ChevronRight size={14} aria-hidden="true" />

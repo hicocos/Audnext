@@ -205,7 +205,7 @@ function useWallWindow(count: number) {
 function caption(book: Book) {
   const { card } = book;
   if (book.availability === "processing") return "处理中";
-  if (book.media_version_id === null || card?.has_audio === false) return "暂无录音";
+  if (book.media_version_id === null || card?.has_audio === false) return "暂无音频";
   if (book.availability !== "available") return "暂不可用";
   if (card?.completed) return "已听完";
   if (card?.progress_ms && book.duration_ms)
@@ -232,7 +232,8 @@ const WallTile = memo(function WallTile({
   const { item_id, title, cover, card } = book;
   // Both layers use one thumbnail candidate, including on high-DPI screens.
   const sizes = Math.ceil(style === "cover" ? width : artHeight * 0.82 * 0.72) + "px";
-  const byline = card?.authors.join("、") || card?.narrators.join("、");
+  const byline =
+    card?.authors.join("、") || (card?.narrators.length ? "演播 · " + card.narrators.join("、") : "");
   const status = caption(book);
   const detail = [byline, status].filter(Boolean).join(" · ");
   return (

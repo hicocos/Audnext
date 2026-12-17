@@ -1,0 +1,141 @@
+//! Only compatibility sessions belonging to this reader are visible here.
+use axum::{
+    Json, Router,
+    extract::{Extension, Path, Query, Request, State, rejection::QueryRejection},
+    http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+    routing::{delete, get, patch},
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use sqlx::Connection;
+
+use super::{catalog::resource_id, refresh_credential, set_refresh_cookie};
+use crate::{
+    http::{Problem, accounts, auth::Api, input::typed_input},
+    pg::{
+        self,
+        identity::{self, Principal},
+    },
+};
+
+pub(super) fn routes() -> Router<Api> {
+    Router::new()
+        .route("/api/me/sessions", get(sessions))
+        .route("/api/me/sessions/{id}", delete(revoke))
+        .route("/api/me/password", patch(password))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Paging {
+    #[serde(default)]
+    page: u32,
+    items_per_page: Option<u32>,
+}
+impl Paging {
+    fn limit(&self) -> usize {
+        self.items_per_page.filter(|&l| l > 0).unwrap_or(10) as usize
+    }
+
+    pub fn slice<'a, T>(&self, items: &'a [T]) -> &'a [T] {
+        let start = (self.page as usize)
+            .saturating_mul(self.limit())
+            .min(items.len());
+        &items[start..start.saturating_add(self.limit()).min(items.len())]
+    }
+
+    pub fn envelope(&self, total: usize, items: Vec<Value>) -> Value {
+        let limit = self.limit();
+        json!({"page":self.page,"itemsPerPage":limit,"total":total,"numPages":total.div_ceil(limit),"sessions":items})
+    }
+
+    pub fn page(&self, items: Vec<Value>) -> Value {
+        let total = items.len();
+        self.envelope(total, self.slice(&items).to_vec())
+    }
+}
+async fn sessions(
+    State(api): State<Api>,
+    Extension(p): Extension<Principal>,
+    q: Result<Query<Paging>, QueryRejection>,
+) -> Result<Json<Value>, Problem> {
+    let Query(q) = q.map_err(|_| Problem::Invalid)?;
+    let mut conn = api.runtime.pg().acquire().await?;
+    let rows=sqlx::query_scalar(
+        "SELECT jsonb_build_object('id',f.family_id,'createdAt',floor(extract(epoch from f.created_at)*1000),
+              'updatedAt',floor(extract(epoch from c.issued_at)*1000),'current',f.family_id=$2,
+              'ipAddress',null,'userAgent',d.name,'deviceInfo',jsonb_build_object('device',d.name))
+         FROM credential_families f JOIN devices d USING(device_id) JOIN credentials c USING(family_id)
+         WHERE d.user_id=$1 AND d.plugin_id='audiobookshelf' AND d.revoked_at IS NULL AND d.removed_at IS NULL
+           AND f.revoked_at IS NULL AND f.expires_at>statement_timestamp() AND c.consumed_at IS NULL
+         ORDER BY c.issued_at DESC,f.family_id",
+    ).bind(p.user_id).bind(p.family_id).fetch_all(&mut *conn).await.map_err(pg::Error::from)?;
+    Ok(Json(q.page(rows)))
+}
+
+async fn revoke(
+    State(api): State<Api>,
+    Extension(p): Extension<Principal>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Result<StatusCode, Problem> {
+    let id = resource_id(&id)?;
+    let mut conn = api.runtime.pg().acquire().await?;
+    let mut tx = conn.begin().await.map_err(pg::Error::from)?;
+    api.lock_write(&mut tx, &headers, &p).await?;
+    let device = sqlx::query_scalar(
+        "SELECT d.device_id FROM credential_families f JOIN devices d USING(device_id)
+          WHERE f.family_id=$1 AND d.user_id=$2 AND d.plugin_id='audiobookshelf'
+            AND f.revoked_at IS NULL AND d.revoked_at IS NULL AND d.removed_at IS NULL",
+    )
+    .bind(id)
+    .bind(p.user_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(pg::Error::from)?
+    .ok_or(Problem::Missing)?;
+    identity::revoke(&mut tx, p.user_id, device).await?;
+    tx.commit().await.map_err(pg::Error::from)?;
+    Ok(StatusCode::OK)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Password {
+    password: String,
+    new_password: String,
+}
+
+async fn password(
+    State(api): State<Api>,
+    Extension(principal): Extension<Principal>,
+    request: Request,
+) -> Result<Response, Problem> {
+    let headers = request.headers().clone();
+    let input: Password = typed_input(request).await?;
+    let refresh = refresh_credential(&api, &headers)?;
+    if let Some((credential, _)) = &refresh {
+        let mut conn = api.runtime.pg().acquire().await?;
+        let pair = identity::abs_refresh_device(&mut conn, credential).await?;
+        if pair != (principal.user_id, principal.device_id) {
+            return Err(Problem::Unauthorized);
+        }
+    }
+    let issued = accounts::change_password(
+        &api,
+        &headers,
+        input.password,
+        input.new_password,
+        refresh.as_ref().map(|r| &r.0),
+    )
+    .await?;
+    let mut response = StatusCode::OK.into_response();
+    if let Some(issued) = issued {
+        if refresh.is_some_and(|(_, tokens)| tokens) {
+            return Ok(Json(json!({"success":true,"user":{"accessToken":issued.access,"refreshToken":issued.refresh}})).into_response());
+        }
+        set_refresh_cookie(&mut response, &issued.refresh, issued.refresh_max_age);
+    }
+    Ok(response)
+}

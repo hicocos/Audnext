@@ -29,6 +29,16 @@ pub(super) struct PageQuery {
     pub(super) cursor: Option<String>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct NumberedQuery {
+    #[serde(default = "default_limit")]
+    pub(super) limit: usize,
+    pub(super) cursor: Option<String>,
+    #[serde(default)]
+    pub(super) include_total: bool,
+}
+
 pub(super) fn default_limit() -> usize {
     50
 }
@@ -37,6 +47,51 @@ pub(super) fn default_limit() -> usize {
 pub(super) struct Page<T> {
     pub(super) items: Vec<T>,
     pub(super) next_cursor: Option<String>,
+}
+
+#[derive(Serialize)]
+pub(super) struct NumberedPage<T> {
+    #[serde(flatten)]
+    page: Page<T>,
+    #[serde(flatten)]
+    numbers: Option<PageNumbers>,
+}
+
+#[derive(Serialize)]
+struct PageNumbers {
+    total_pages: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    current_page: Option<u64>,
+}
+
+impl<T> Page<T> {
+    /// Count matches and rows up to the cursor in the page's read snapshot.
+    /// Skip the count entirely for unnumbered requests and single-page results.
+    pub(super) async fn numbered(
+        self,
+        include_total: bool,
+        limit: usize,
+        first: bool,
+        counts: impl Future<Output = Result<(i64, i64), sqlx::Error>>,
+    ) -> Result<NumberedPage<T>, Problem> {
+        let numbers = if include_total {
+            let (total, skipped) = if first && self.next_cursor.is_none() {
+                (self.items.len() as i64, 0)
+            } else {
+                counts.await.map_err(pg::Error::from)?
+            };
+            Some(PageNumbers {
+                total_pages: (total as u64).div_ceil(limit as u64),
+                current_page: (!self.items.is_empty()).then_some(skipped as u64 / limit as u64 + 1),
+            })
+        } else {
+            None
+        };
+        Ok(NumberedPage {
+            page: self,
+            numbers,
+        })
+    }
 }
 
 #[derive(Deserialize)]

@@ -7,10 +7,24 @@ from pathlib import Path
 import secrets
 import subprocess
 import tempfile
+import threading
 import time
 import uuid
 
 from backend_support import BIN, PG, Client, cluster, run, server
+
+
+def concurrent_readiness(port):
+    gate = threading.Barrier(16, timeout=5)
+    def probe(_):
+        client = Client(port)
+        try:
+            gate.wait()
+            assert client.request("/readyz")["status"] == "ready"
+        finally:
+            client.http.close()
+    with ThreadPoolExecutor(max_workers=16) as pool:
+        list(pool.map(probe, range(16)))
 
 
 def revoke_while_waiting(env, sql, port, token):
@@ -168,10 +182,11 @@ def check(work, env, sql):
                 res.read()
         finally:
             blocked.close()
+        concurrent_readiness(c.port)
         sql("REVOKE SELECT ON builtin_plugins FROM ab_api")
         c.request("/readyz", status=503)
         sql("GRANT SELECT ON builtin_plugins TO ab_api")
-        c.request("/readyz")
+        concurrent_readiness(c.port)
         report = c.raw("/metrics", metrics)[0].decode()
         for line in ['ab_http_unavailable_total{cause="queue_timeout"} 1',
                      'ab_http_unavailable_total{cause="database_privileges"} 1',

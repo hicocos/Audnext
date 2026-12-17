@@ -4,7 +4,7 @@ use std::{
 };
 
 use anyhow::{Result, ensure};
-use image::{ImageFormat, ImageReader, Limits};
+use image::{ImageFormat, ImageReader, Limits, codecs::jpeg::JpegEncoder};
 use sha2::{Digest, Sha256};
 use sqlx::{Connection, types::Json};
 use tokio::sync::watch;
@@ -18,6 +18,10 @@ use super::{
 use crate::pg::{Error, Pg};
 
 const INVALID: Error = Error::Scan("INVALID_COVER");
+// Keep a bounded decode budget independent of the delivered thumbnail.
+// An original larger than the delivery target is still valid artwork.
+pub(super) const INPUT_BYTES: usize = 32 * 1024 * 1024;
+const DECODE_BYTES: u64 = 128 * 1024 * 1024;
 
 pub struct Cover {
     pub hash: Vec<u8>,
@@ -59,23 +63,42 @@ fn normalize(
             _ => anyhow::bail!("unsupported cover format"),
         },
     };
-    let mut reader = ImageReader::with_format(Cursor::new(&*bytes), format);
-    let mut limits = Limits::default();
-    limits.max_image_width = Some(max_side);
-    limits.max_image_height = Some(max_side);
-    limits.max_alloc = Some(64 * 1024 * 1024);
-    reader.limits(limits);
-    if format != ImageFormat::WebP && path(media_dir, &cover).exists() {
-        let (width, height) = reader.into_dimensions()?;
-        ensure!(width <= max_side && height <= max_side, "cover too large");
+    let (width, height) =
+        ImageReader::with_format(Cursor::new(&*bytes), format).into_dimensions()?;
+    let pixels = u64::from(width) * u64::from(height);
+    ensure!(
+        pixels > 0 && pixels <= DECODE_BYTES / 4,
+        "cover decode budget exceeded"
+    );
+    let reduce = width.max(height) > max_side || bytes.len() > max_bytes;
+    if !reduce && format != ImageFormat::WebP && path(media_dir, &cover).exists() {
         return Ok(cover);
     }
-    let picture = reader.decode()?;
-    if format == ImageFormat::WebP {
-        // Keep the existing immutable JPEG/PNG storage and delivery contract.
-        bytes.clear();
-        picture.write_to(&mut Cursor::new(&mut *bytes), ImageFormat::Png)?;
-        ensure!(bytes.len() <= max_bytes, "converted cover too large");
+    let mut reader = ImageReader::with_format(Cursor::new(&*bytes), format);
+    let mut limits = Limits::default();
+    limits.max_alloc = Some(DECODE_BYTES);
+    reader.limits(limits);
+    let mut picture = reader.decode()?;
+    if reduce || format == ImageFormat::WebP {
+        if width.max(height) > max_side {
+            picture = picture.thumbnail(max_side, max_side);
+        }
+        // Retain transparent pixels and the existing JPEG/PNG delivery
+        // contract. Re-encode only conversions or oversized originals.
+        loop {
+            bytes.clear();
+            if format == ImageFormat::Jpeg {
+                JpegEncoder::new_with_quality(&mut *bytes, 88).encode_image(&picture.to_rgb8())?;
+            } else {
+                picture.write_to(&mut Cursor::new(&mut *bytes), ImageFormat::Png)?;
+            }
+            if bytes.len() <= max_bytes {
+                break;
+            }
+            let next = picture.width().max(picture.height()) * 3 / 4;
+            ensure!(next > 0, "image cannot fit thumbnail budget");
+            picture = picture.thumbnail(next, next);
+        }
         cover.size = bytes.len().try_into()?;
         cover.hash = Sha256::digest(&*bytes).to_vec();
     }
@@ -201,7 +224,7 @@ pub(super) async fn find(
     let external = tokio::task::spawn_blocking(move || {
         let mut invalid = false;
         for path in candidates {
-            match files::read_small(&directory, &path, max_bytes) {
+            match files::read_small(&directory, &path, INPUT_BYTES) {
                 Ok(Some(mut file)) => {
                     if let Ok(cover) = normalize(&dir, &mut file.bytes, side, max_bytes) {
                         return Ok(Some((cover, file, path)));
@@ -235,4 +258,50 @@ pub(super) async fn find(
             .map(Some);
     }
     external
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::{RgbImage, RgbaImage};
+
+    #[test]
+    fn large_valid_artwork_yields_a_bounded_deterministic_thumbnail() {
+        let pixels = RgbImage::from_fn(512, 384, |x, y| {
+            image::Rgb([x as u8, y as u8, (x * y) as u8])
+        });
+        let mut original = Vec::new();
+        JpegEncoder::new_with_quality(&mut original, 98)
+            .encode_image(&pixels)
+            .unwrap();
+        assert!(original.len() > 4096);
+        let mut first = original.clone();
+        let dir = Path::new("/nonexistent/cover-test");
+        let cover = normalize(dir, &mut first, 256, 4096).unwrap();
+        assert_eq!(cover.extension, "jpg");
+        assert_eq!(cover.size as usize, first.len());
+        assert!(first.len() <= 4096);
+        let image = image::load_from_memory(&first).unwrap();
+        assert!(image.width() <= 256 && image.height() <= 192);
+        assert_eq!(
+            normalize(dir, &mut original, 256, 4096).unwrap().hash,
+            cover.hash
+        );
+        assert_eq!(original, first);
+    }
+
+    #[test]
+    fn preserve_alpha_and_reject_bad_images() {
+        let dir = Path::new("/nonexistent/cover-test");
+        let mut png = Vec::new();
+        RgbaImage::from_pixel(512, 256, image::Rgba([44, 88, 90, 125]))
+            .write_to(&mut Cursor::new(&mut png), ImageFormat::Png)
+            .unwrap();
+        let cover = normalize(dir, &mut png, 64, 4096).unwrap();
+        assert_eq!(cover.extension, "png");
+        let result = image::load_from_memory(&png).unwrap().into_rgba8();
+        assert_eq!(result.dimensions(), (64, 32));
+        assert_eq!(result.get_pixel(0, 0)[3], 125);
+        assert!(normalize(dir, &mut vec![0, 1, 2], 64, 4096).is_err());
+    }
 }

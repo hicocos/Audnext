@@ -3,11 +3,16 @@ mod input;
 mod listening;
 mod reading;
 
-use std::{fs::OpenOptions, io::Write, os::unix::fs::OpenOptionsExt};
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{BufWriter, Write},
+    os::unix::fs::OpenOptionsExt,
+    path::{Path, PathBuf},
+};
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json, value::RawValue};
+use serde_json::{Value, json};
 use sqlx::{Connection, PgConnection, types::Json};
 use uuid::Uuid;
 
@@ -91,14 +96,24 @@ struct PlanItem<Listening = Value> {
 // the approved identifiers and versions, without rebuilding every JSON report.
 type Approved = PlanItem<serde::de::IgnoredAny>;
 
-#[derive(Deserialize, Serialize)]
-struct Plan<Item = Approved> {
+#[derive(Deserialize)]
+struct Plan {
     format: u8,
     source_instance: Uuid,
     input_sha256: String,
     mapping_sha256: String,
     storage_id: Uuid,
-    items: Vec<Item>,
+    items: Vec<Approved>,
+}
+
+// A failure midway through building a large plan must not leave a truncated
+// plan at the requested destination or overwrite an existing approval.
+struct PendingPlan(PathBuf);
+
+impl Drop for PendingPlan {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
 }
 
 pub async fn cli(args: &[String]) -> Result<()> {
@@ -130,9 +145,25 @@ pub async fn cli(args: &[String]) -> Result<()> {
     match (mode.as_str(), tail) {
         ("preview", []) => {
             let storage_id = storage(&mut conn, &settings).await?;
-            let mut plans = Vec::with_capacity(bundle.items.len());
-            let mut size = 0;
-            for book in &bundle.items {
+            let destination = Path::new(path);
+            ensure!(!destination.try_exists()?, "preview file already exists");
+            let temporary = destination.with_file_name(format!(".abs-plan-{}.tmp", Uuid::new_v4()));
+            let file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&temporary)
+                .context("create new preview file")?;
+            let pending = PendingPlan(temporary);
+            let mut output = BufWriter::new(file);
+            let header = json!({"format":2, "source_instance":bundle.source_instance,
+                "input_sha256":input_sha, "mapping_sha256":mapping_sha, "storage_id":storage_id});
+            writeln!(output, "{{")?;
+            for (field, value) in header.as_object().expect("plan fields") {
+                writeln!(output, "  \"{field}\": {value},")?;
+            }
+            write!(output, "  \"items\": [")?;
+            for (index, book) in bundle.items.iter().enumerate() {
                 let media = reading::inspect(book, &map, &settings).await;
                 let mut tx = conn
                     .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
@@ -140,35 +171,26 @@ pub async fn cli(args: &[String]) -> Result<()> {
                     .map_err(database)?;
                 let row = preview(&mut tx, &bundle, &map, book, media).await?;
                 tx.commit().await.map_err(database)?;
-                // Retain encoded items, not the much larger object trees.
-                // Keep the existing pretty layout inside the plan's items array.
-                let encoded = serde_json::to_string_pretty(&row)?.replace('\n', "\n    ");
-                size += encoded.len();
-                ensure!(size <= input::LIMIT, "preview exceeds 64 MiB limit");
-                plans.push(RawValue::from_string(encoded)?);
+                if index != 0 {
+                    write!(output, ",")?;
+                }
+                writeln!(output)?;
+                serde_json::to_writer_pretty(&mut output, &row)?;
             }
-            let plan = Plan {
-                format: 2,
-                source_instance: bundle.source_instance,
-                input_sha256: input_sha,
-                mapping_sha256: mapping_sha,
-                storage_id,
-                items: plans,
-            };
-            let mut bytes = serde_json::to_vec_pretty(&plan)?;
-            bytes.push(b'\n');
-            ensure!(bytes.len() <= input::LIMIT, "preview exceeds 64 MiB limit");
-            let mut output = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(path)
-                .context("create new preview file")?;
-            output.write_all(&bytes)?;
-            output.sync_all()?;
+            writeln!(output, "\n  ]\n}}")?;
+            output.flush()?;
+            output.get_ref().sync_all()?;
+            // Atomic no-replace publication on the destination filesystem.
+            fs::hard_link(&pending.0, destination).context("publish preview file")?;
+            drop(pending);
+            let parent = destination
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            File::open(parent)?.sync_all()?;
             println!(
                 "{}",
-                json!({"event":"abs_import_preview","items":plan.items.len(),"storage_id":storage_id})
+                json!({"event":"abs_import_preview","items":bundle.items.len(),"storage_id":storage_id})
             );
             Ok(())
         }

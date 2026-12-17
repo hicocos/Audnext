@@ -94,18 +94,7 @@ async fn save(State(api): State<Api>, request: Request) -> Result<Json<Value>, P
     // an invalid JPEG cannot be retried with the same grant.
     geetest::consume_avatar(&mut conn, &principal, token).await?;
     drop(conn);
-    let bytes =
-        crate::http::input::bytes(body, api.runtime.config().body_limit.min(MAX_BYTES)).await?;
-    let permit = DECODERS
-        .acquire()
-        .await
-        .map_err(|_| Problem::Unavailable("avatar"))?;
-    let jpeg = tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        sanitize(&bytes)
-    })
-    .await
-    .map_err(|_| Problem::Unavailable("avatar"))??;
+    let jpeg = read_jpeg(&api, body).await?;
     let mut conn = api.runtime.pg().acquire().await?;
     let mut tx = conn.begin().await.map_err(pg::Error::from)?;
     api.lock_write(&mut tx, &parts.headers, &principal).await?;
@@ -123,6 +112,21 @@ async fn save(State(api): State<Api>, request: Request) -> Result<Json<Value>, P
     Ok(Json(json!({"avatar_id":avatar_id})))
 }
 
+pub(super) async fn read_jpeg(api: &Api, body: axum::body::Body) -> Result<Vec<u8>, Problem> {
+    let bytes =
+        crate::http::input::bytes(body, api.runtime.config().body_limit.min(MAX_BYTES)).await?;
+    let permit = DECODERS
+        .acquire()
+        .await
+        .map_err(|_| Problem::Unavailable("avatar"))?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        sanitize(&bytes)
+    })
+    .await
+    .map_err(|_| Problem::Unavailable("avatar"))?
+}
+
 async fn load(
     State(api): State<Api>,
     headers: HeaderMap,
@@ -138,14 +142,18 @@ async fn load(
             .await
             .map_err(pg::Error::from)?
             .ok_or(Problem::Missing)?;
-    Ok((
+    Ok(jpeg_response(jpeg))
+}
+
+pub(in crate::http) fn jpeg_response(jpeg: Vec<u8>) -> Response {
+    (
         [
             (header::CONTENT_TYPE, "image/jpeg"),
             (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
         ],
         jpeg,
     )
-        .into_response())
+        .into_response()
 }
 
 async fn remove(State(api): State<Api>, headers: HeaderMap) -> Result<StatusCode, Problem> {

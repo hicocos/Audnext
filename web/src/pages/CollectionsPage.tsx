@@ -26,13 +26,14 @@ import { ApiError, describeError } from "@/lib/api";
 import { publicAsset } from "@/lib/assets";
 import { formatClock, formatMonthDay, QUEUE_COLLECTION_ID } from "@/lib/format";
 import { playbackBlock } from "@/lib/books";
-import { nextPlayable, bookLimit, listLimit, saveCollection, type Collections } from "@/lib/collections";
+import { nextPlayable, saveCollection, type Collections } from "@/lib/collections";
 import type { Book, BookDetail, Collection, CollectionEntry, Page, RecentItem } from "@/lib/types";
 import { BookCover, GlassButton, GlassCard, GlassInput, GlassModal } from "@/components/glass";
 import { EmptyState, LoadError } from "@/components/ReaderState";
 import { BookCard, ShelfLoading } from "@/components/BookCard";
 import { SelectionLens } from "@/components/glass/SelectionLens";
 import { CursorPager } from "@/components/CursorPager";
+import { Pager } from "@/components/Pager";
 import { AddBooks } from "@/components/book/AddBooks";
 import { NewList } from "@/components/book/CollectionPicker";
 import "@/styles/collections.css";
@@ -47,14 +48,20 @@ const categories = [
 export function CollectionsPage() {
   const [params, setParams] = useSearchParams();
   const tab = categories.find((c) => c.id === params.get("tab"))?.id || "favorites";
-  const lists = useAccountData<Collections>(
-    tab === "lists" || tab === "queue" ? "/me/collections?preview=true" : null,
-  );
+  const lists = useAccountData<Collections>(tab === "lists" ? "/me/collections?summary=true" : null);
   const named = lists.data?.items.filter((row) => row.name !== null) || [];
-  const selected =
+  const selectedId =
     tab === "queue"
-      ? lists.data?.items.find((i) => i.collection_id === QUEUE_COLLECTION_ID)
-      : named.find((row) => row.collection_id === params.get("list")) || named[0];
+      ? QUEUE_COLLECTION_ID
+      : (named.find((row) => row.collection_id === params.get("list")) || named[0])?.collection_id;
+  const details = useAccountData<Collections>(
+    selectedId ? "/me/collections?preview=true&collection_id=" + selectedId : null,
+  );
+  const selected = details.data?.items.find((row) => row.collection_id === selectedId);
+  const reload = () => {
+    if (tab === "lists") lists.reload();
+    details.reload();
+  };
   const [creating, setCreating] = useState(false);
   return (
     <div className="collection-page">
@@ -66,7 +73,7 @@ export function CollectionsPage() {
             找书
           </Link>
         )}
-        {tab === "lists" && lists.data && named.length > 0 && named.length < listLimit && (
+        {tab === "lists" && lists.data && named.length > 0 && (
           <GlassButton variant="tinted" onClick={() => setCreating(true)}>
             <Plus size={16} />
             新建书单
@@ -88,7 +95,11 @@ export function CollectionsPage() {
       ) : (
         <>
           {lists.error && <LoadError message={lists.error} retry={lists.reload} />}
-          {lists.loading && !lists.data && <Loading />}
+          {details.error && <LoadError message={details.error} retry={reload} />}
+          {((lists.loading && !lists.data) || (details.loading && !details.data)) && <Loading />}
+          {details.data && !details.error && !selected && (
+            <LoadError message="这份书单已变更，请刷新列表。" retry={reload} />
+          )}
           {lists.data && tab === "lists" && !named.length && (
             <EmptyState title="还没有书单" icon={<ListOrdered size={22} />}>
               <p>创建书单后，可以批量选书、调整顺序并连续播放。</p>
@@ -110,7 +121,7 @@ export function CollectionsPage() {
                       <span className="min-w-0 flex-1 truncate" title={item.name || ""}>
                         {item.name}
                       </span>
-                      <span className="text-xs tabular-nums">{item.items.length}</span>
+                      <span className="text-xs tabular-nums">{item.item_count ?? item.items.length}</span>
                     </Link>
                   ))}
                 </nav>
@@ -118,8 +129,8 @@ export function CollectionsPage() {
               <ListEditor
                 list={selected}
                 key={selected.collection_id}
-                busy={lists.loading}
-                reload={lists.reload}
+                busy={lists.loading || details.loading}
+                reload={reload}
                 onDelete={() => {
                   lists.reload();
                   setParams({ tab: "lists" }, { replace: true });
@@ -161,7 +172,7 @@ function Browse() {
 
 function usePagePath(path: string, extra?: Record<string, string>) {
   const [search] = useSearchParams();
-  const params = new URLSearchParams({ limit: "24", ...extra });
+  const params = new URLSearchParams({ limit: "24", include_total: "true", ...extra });
   const cursor = search.get("page");
   if (cursor && cursor.length <= 1024) params.set("cursor", cursor);
   return path + "?" + params;
@@ -228,7 +239,7 @@ function Favorites() {
           ))}
         </div>
       )}
-      <CursorPager next={data?.next_cursor} busy={loading} />
+      <CursorPager data={data} busy={loading} />
     </>
   );
 }
@@ -325,7 +336,7 @@ function Recent() {
           </ol>
         </GlassCard>
       )}
-      <CursorPager next={data?.next_cursor} busy={loading} />
+      <CursorPager data={data} busy={loading} />
     </>
   );
 }
@@ -359,11 +370,11 @@ function EntryLink({ item, progress }: { item: CollectionEntry; progress?: numbe
   const duration = preview?.duration_ms ? formatClock(preview.duration_ms) : "";
   const label =
     preview && !preview.has_audio
-      ? "暂无录音"
+      ? "暂无音频"
       : preview && !preview.playable
         ? "暂不可播放"
         : preview?.version_matches === false
-          ? "录音已更新"
+          ? "音频已更新"
           : progress != null
             ? "已听至 " + formatClock(progress) + (duration ? " / " + duration : "")
             : duration;
@@ -452,10 +463,18 @@ function ListEditor({
     }
   };
   const ids = list.items.map((i) => i.item_id);
+  const [requestedPage, setPage] = useState(0);
+  const pageSize = 50;
+  const last = Math.max(0, Math.ceil(ids.length / pageSize) - 1);
+  const page = Math.min(requestedPage, last);
+  const offset = page * pageSize;
   const move = (from: number, to: number) => {
     const next = ids.slice();
     next.splice(to, 0, ...next.splice(from, 1));
-    void mutate(() => saveCollection(accountRequest, list, next), "顺序已保存");
+    void mutate(async () => {
+      await saveCollection(accountRequest, list, next);
+      setPage(Math.floor(to / pageSize));
+    }, "顺序已保存");
   };
   const rename = () => {
     if (!name.trim() || name.trim() === list.name) return;
@@ -490,7 +509,7 @@ function ListEditor({
         <div className="min-w-0">
           <h2 className="text-lg font-semibold">{title}</h2>
           <p className="mt-1 text-[.8125rem] text-[var(--ink-muted)]">
-            {ids.length} / {bookLimit} 本
+            共 {ids.length} 本
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-1">
@@ -529,63 +548,71 @@ function ListEditor({
             {site?.web_playback && !site.maintenance && first && (
               <StartListening item={first} list={{ id: list.collection_id, name: title }} />
             )}
-            <GlassButton
-              size="sm"
-              onClick={() => setAdding(true)}
-              disabled={disabled || ids.length >= bookLimit}
-            >
+            <GlassButton size="sm" onClick={() => setAdding(true)} disabled={disabled}>
               <Plus size={16} />
               添加书目
             </GlassButton>
             {!!skipped && (
               <p className="text-xs text-[var(--ink-muted)]">
-                {first ? "连播会跳过 " + skipped + " 本暂不可播放的书" : "暂无可播放的录音"}
+                {first ? "连播会跳过 " + skipped + " 本暂不可播放的书" : "暂无可播放的音频"}
               </p>
             )}
           </div>
-          <ol className="list-entries">
-            {list.items.map((row, i) => (
-              <li key={row.item_id}>
-                <span className="list-number">{String(i + 1).padStart(2, "0")}</span>
-                <EntryLink item={row} />
-                <div className="entry-buttons">
-                  {list.items.length > 1 && (
-                    <>
-                      <GlassButton
-                        variant="ghost"
-                        size="icon"
-                        aria-label={"上移《" + row.title + "》"}
-                        title="上移"
-                        disabled={disabled || i === 0}
-                        onClick={() => move(i, i - 1)}
-                      >
-                        <ArrowUp size={16} />
-                      </GlassButton>
-                      <GlassButton
-                        variant="ghost"
-                        size="icon"
-                        aria-label={"下移《" + row.title + "》"}
-                        title="下移"
-                        disabled={disabled || i === ids.length - 1}
-                        onClick={() => move(i, i + 1)}
-                      >
-                        <ArrowDown size={16} />
-                      </GlassButton>
-                    </>
-                  )}
-                  <GlassButton
-                    variant="ghost"
-                    size="icon"
-                    aria-label={"移除《" + row.title + "》"}
-                    title="移除"
-                    disabled={disabled}
-                    onClick={() => setDialog(row)}
-                  >
-                    <X size={16} />
-                  </GlassButton>
-                </div>
-              </li>
-            ))}
+          <Pager
+            label="书单翻页"
+            busy={disabled}
+            current={page + 1}
+            total={last + 1}
+            first={page > 1 ? () => setPage(0) : undefined}
+            previous={page ? () => setPage(page - 1) : undefined}
+            next={page < last ? () => setPage(page + 1) : undefined}
+          />
+          <ol className="list-entries" start={offset + 1}>
+            {list.items.slice(offset, offset + pageSize).map((row, index) => {
+              const i = offset + index;
+              return (
+                <li key={row.item_id}>
+                  <span className="list-number">{String(i + 1).padStart(2, "0")}</span>
+                  <EntryLink item={row} />
+                  <div className="entry-buttons">
+                    {list.items.length > 1 && (
+                      <>
+                        <GlassButton
+                          variant="ghost"
+                          size="icon"
+                          aria-label={"上移《" + row.title + "》"}
+                          title="上移"
+                          disabled={disabled || i === 0}
+                          onClick={() => move(i, i - 1)}
+                        >
+                          <ArrowUp size={16} />
+                        </GlassButton>
+                        <GlassButton
+                          variant="ghost"
+                          size="icon"
+                          aria-label={"下移《" + row.title + "》"}
+                          title="下移"
+                          disabled={disabled || i === ids.length - 1}
+                          onClick={() => move(i, i + 1)}
+                        >
+                          <ArrowDown size={16} />
+                        </GlassButton>
+                      </>
+                    )}
+                    <GlassButton
+                      variant="ghost"
+                      size="icon"
+                      aria-label={"移除《" + row.title + "》"}
+                      title="移除"
+                      disabled={disabled}
+                      onClick={() => setDialog(row)}
+                    >
+                      <X size={16} />
+                    </GlassButton>
+                  </div>
+                </li>
+              );
+            })}
           </ol>
         </>
       ) : (

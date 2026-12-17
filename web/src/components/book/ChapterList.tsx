@@ -25,6 +25,7 @@ interface ChapterListProps {
   shown?: boolean;
   detail?: boolean;
   onSelect?: (ms: number) => void;
+  onClose?: () => void;
   label?: string;
 }
 
@@ -42,6 +43,7 @@ const ChapterTable = memo(function ChapterTable({
   shown = true,
   detail = false,
   onSelect,
+  onClose,
   label = "章节目录",
 }: Omit<ChapterListProps, "current"> & { activeNumber: number; hasPosition: boolean }) {
   const [descending, setDescending] = useState(false);
@@ -81,24 +83,59 @@ const ChapterTable = memo(function ChapterTable({
     </GlassButton>
   );
   useLayoutEffect(() => {
+    // A new search can reuse the same page and list element.
+    if (query && list.current) list.current.scrollTop = 0;
+  }, [query]);
+  useLayoutEffect(() => {
     const root = list.current;
     if (!shown || !root || query || page !== undefined) return;
     const row = root.querySelector<HTMLElement>('[aria-current="true"]');
     if (!row) return;
-    const rowRect = row.getBoundingClientRect();
-    const bounds = root.getBoundingClientRect();
-    if (rowRect.top < bounds.top || rowRect.bottom > bounds.bottom) {
-      // Scroll just the chapter list, without moving the page or the dialog.
-      root.scrollTop += rowRect.top - bounds.top - (root.clientHeight - row.clientHeight) / 2;
-    }
-  }, [active, index, page, query, shown]);
+    let aligned = root.scrollTop;
+    let contentHeight = root.scrollHeight;
+    // Rotating can change row heights and clamp the scroll position.
+    // Only pin the group when the reader scrolls away from playback.
+    const pinIfBrowsing = () => {
+      if (!onClose || chapters.length <= 10 || root.scrollHeight !== contentHeight) return false;
+      const limit = contentHeight - root.clientHeight;
+      if (Math.abs(root.scrollTop - Math.min(aligned, limit)) <= 1) return false;
+      const current = row.getBoundingClientRect();
+      const bounds = root.getBoundingClientRect();
+      if (current.bottom > bounds.top && current.top < bounds.bottom) return false;
+      setPage(index);
+      return true;
+    };
+    const reveal = () => {
+      // Scroll and resize notifications can arrive in the same frame.
+      if (pinIfBrowsing()) return;
+      const rowRect = row.getBoundingClientRect();
+      const bounds = root.getBoundingClientRect();
+      if (rowRect.top < bounds.top - 1 || rowRect.bottom > bounds.bottom + 1) {
+        root.scrollTop += rowRect.top - bounds.top - (root.clientHeight - row.clientHeight) / 2;
+      }
+      aligned = root.scrollTop;
+      contentHeight = root.scrollHeight;
+    };
+    reveal();
+    if (!onClose) return;
+    root.addEventListener("scroll", pinIfBrowsing, { passive: true });
+    const observer = new ResizeObserver(reveal);
+    observer.observe(root);
+    observer.observe(row);
+    return () => {
+      observer.disconnect();
+      root.removeEventListener("scroll", pinIfBrowsing);
+    };
+  }, [active, index, page, query, shown, onClose, chapters.length]);
   return (
     <section className="chapters">
       <div
         className={
-          detail && chapters.length > 10 && pages <= 1
-            ? "sr-only"
-            : "flex flex-wrap items-center justify-between gap-2"
+          onClose
+            ? "player-option-title"
+            : detail && chapters.length > 10 && pages <= 1
+              ? "sr-only"
+              : "flex flex-wrap items-center justify-between gap-2"
         }
       >
         <h2 className="font-semibold">
@@ -143,6 +180,11 @@ const ChapterTable = memo(function ChapterTable({
               <ChevronRight size={15} />
             </GlassButton>
           </div>
+        )}
+        {onClose && (
+          <GlassButton variant="ghost" size="icon" aria-label="关闭章节目录" onClick={onClose}>
+            <X size={19} />
+          </GlassButton>
         )}
       </div>
       {chapters.length > 10 && (
@@ -209,8 +251,8 @@ const ChapterTable = memo(function ChapterTable({
                   {chapterTitle(ch.title, number)}
                 </span>
                 <span className="chapter-clock">
-                  {detail && <span className="sr-only">时长 </span>}
-                  {formatClock(detail ? ch.end_ms - ch.start_ms : ch.start_ms)}
+                  <span className="sr-only">时长 </span>
+                  {formatClock(ch.end_ms - ch.start_ms)}
                 </span>
                 {onSelect && <Play size={14} className="chapter-play" />}
               </>

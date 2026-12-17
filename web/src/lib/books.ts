@@ -28,11 +28,11 @@ export function withFavorite<T extends Page<Book>>(page: T, id: string, favorite
 export function playbackBlock(book: BookDetail, site?: SiteInfo | null) {
   if (site?.maintenance) return "站点维护中，暂时无法播放";
   if (!site) return "未能读取站点播放设置，请刷新后重试";
-  if (!site.web_playback) return "本站暂未开放网页播放";
   if (book.availability === "processing") return "音频处理中";
-  if (!book.media_version_id && !book.timeline?.tracks?.length) return "暂无录音";
-  if (book.availability !== "available") return BOOK_STATUS_LABELS[book.status_reason] || "录音暂不可用";
-  if (!book.timeline?.tracks?.length) return "暂无录音";
+  if (!book.media_version_id && !book.timeline?.tracks?.length) return "暂无音频";
+  if (book.availability !== "available") return BOOK_STATUS_LABELS[book.status_reason] || "音频暂不可用";
+  if (!book.timeline?.tracks?.length) return "暂无音频";
+  if (!site.web_playback) return site.media_notice?.message || "本站暂未开放网页播放";
   if (!book.permissions.play) return "当前账号没有收听权限";
   return "";
 }

@@ -1,20 +1,23 @@
 pub mod abs_import;
+mod automation;
 mod batch;
 pub(crate) mod cover;
 pub(crate) mod execution;
 pub(crate) mod files;
 mod inventory;
+mod local;
 pub(crate) mod media;
 mod object_claims;
 pub(crate) mod objects;
 pub(crate) mod process;
 mod recognition;
+pub(crate) mod source;
 pub(crate) mod store;
 pub(crate) mod track_health;
 mod warm;
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeSet,
     env,
     fs::File,
     io,
@@ -24,11 +27,10 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
 use sqlx::Connection;
 use tokio::{
-    sync::{mpsc, watch},
+    sync::watch,
     time::{Instant, sleep},
 };
 use uuid::Uuid;
@@ -46,7 +48,25 @@ use media::{Probe, ProbeFailure};
 use recognition::Sidecars;
 use store::{Counts, FileDiagnostic, FileDiagnostics, Prepared, Publication, RootCoverage};
 
-const MAX_ENTRIES_PER_BOOK: u32 = 10_000;
+// Operators may opt in to a limit. Zero (or unset) removes the quota;
+// the scanner still reads only one page and one book at a time.
+fn count_limit(name: &str) -> Result<usize> {
+    Ok(match number(name, 0, 0, i32::MAX as u32)? {
+        0 => usize::MAX,
+        n => n as usize,
+    })
+}
+
+fn byte_limit(name: &str) -> Result<u64> {
+    Ok(match number(name, 0, 0, u32::MAX)? {
+        0 => u64::MAX,
+        mib => u64::from(mib) * 1024 * 1024,
+    })
+}
+
+pub(super) fn hash_timeout(base: Duration, bytes: u64) -> Duration {
+    base.saturating_add(Duration::from_secs(bytes / (8 * 1024 * 1024)))
+}
 
 pub(crate) const METADATA_SOURCES: [&str; 6] = [
     "folderStructure",
@@ -62,6 +82,8 @@ pub(crate) struct Settings {
     ffmpeg: PathBuf,
     media_dir: PathBuf,
     scan_entries: usize,
+    copy_tracks: bool,
+    parallelism: usize,
     enumeration_slice: usize,
     max_tracks: usize,
     max_chapters: usize,
@@ -112,24 +134,29 @@ impl Settings {
             ffprobe: PathBuf::from(env::var_os("AB_FFPROBE").unwrap_or_else(|| "ffprobe".into())),
             ffmpeg: PathBuf::from(env::var_os("AB_FFMPEG").unwrap_or_else(|| "ffmpeg".into())),
             media_dir: media_dir(),
-            scan_entries: number("AB_SCAN_MAX_ENTRIES", 40_000, 1, 200_000)? as usize,
+            scan_entries: count_limit("AB_SCAN_MAX_ENTRIES")?,
+            copy_tracks: number("AB_SCAN_COPY_TRACKS", 0, 0, 1)? == 1,
+            parallelism: number(
+                "AB_SCAN_PARALLELISM",
+                std::thread::available_parallelism().map_or(1, |n| n.get().min(4)) as u32,
+                1,
+                process::MAX_PROBES,
+            )? as usize,
             enumeration_slice: number("AB_SCAN_ENUMERATION_SLICE", 512, 16, 4096)? as usize,
-            max_tracks: number("AB_SCAN_MAX_TRACKS", 4096, 1, MAX_ENTRIES_PER_BOOK)? as usize,
-            max_chapters: number("AB_SCAN_MAX_CHAPTERS", 4096, 1, MAX_ENTRIES_PER_BOOK)? as usize,
+            max_tracks: count_limit("AB_SCAN_MAX_TRACKS")?,
+            max_chapters: count_limit("AB_SCAN_MAX_CHAPTERS")?,
             max_cover_bytes: number("AB_SCAN_COVER_BYTES", 2_097_152, 1024, 8_388_608)? as usize,
             max_cover_side: number("AB_SCAN_COVER_SIDE", 2500, 64, 4096)?,
-            max_file_bytes: u64::from(number("AB_SCAN_FILE_MIB", 8192, 1, 65_536)?) * 1024 * 1024,
+            max_file_bytes: byte_limit("AB_SCAN_FILE_MIB")?,
             track_budget: objects::Budget {
-                bytes: u64::from(number("AB_TRACK_STORE_MIB", 65_536, 1, 16_777_216)?)
-                    * 1024
-                    * 1024,
-                objects: number("AB_TRACK_STORE_OBJECTS", 100_000, 1, 1_000_000)? as usize,
+                bytes: byte_limit("AB_TRACK_STORE_MIB")?,
+                objects: count_limit("AB_TRACK_STORE_OBJECTS")?,
             },
             cover_budget: objects::Budget {
-                bytes: u64::from(number("AB_COVER_STORE_MIB", 1024, 1, 65_536)?) * 1024 * 1024,
-                objects: number("AB_COVER_STORE_OBJECTS", 100_000, 1, 1_000_000)? as usize,
+                bytes: byte_limit("AB_COVER_STORE_MIB")?,
+                objects: count_limit("AB_COVER_STORE_OBJECTS")?,
             },
-            probe_bytes: number("AB_SCAN_PROBE_BYTES", 1_048_576, 4096, 8_388_608)? as usize,
+            probe_bytes: number("AB_SCAN_PROBE_BYTES", 0, 0, u32::MAX)? as usize,
             probe_timeout: millis("AB_SCAN_PROBE_MS", 15_000, 100, 120_000)?,
             probe_grace: millis("AB_SCAN_PROBE_TERM_MS", 200, 20, 2_000)?,
             policy: Policy {
@@ -277,17 +304,32 @@ pub fn validate_settings() -> Result<()> {
     Settings::from_env().map(|_| ())
 }
 
-pub async fn run(runtime: Runtime, mut stop: watch::Receiver<bool>) -> Result<()> {
+pub async fn run(runtime: Runtime, stop: watch::Receiver<bool>) -> Result<()> {
+    let settings = Settings::from_env()?;
+    let monitor = automation::start(&runtime, &settings).await;
+    // Monitoring and inventory collection must keep progressing while the
+    // scanner is waiting on a long book. All three share the same bounded pool.
+    tokio::try_join!(
+        consume(&runtime, &settings, stop.clone()),
+        automation::run(monitor, &runtime, &settings, stop.clone()),
+        inventory::cleanup(&runtime, stop),
+    )?;
+    Ok(())
+}
+
+async fn consume(
+    runtime: &Runtime,
+    settings: &Settings,
+    mut stop: watch::Receiver<bool>,
+) -> Result<()> {
     const CLEANUP_INTERVAL: Duration = Duration::from_secs(2);
 
-    let settings = Settings::from_env()?;
     let pg = runtime.pg();
     let interval = runtime.config().probe_interval;
     let ttl = (interval.as_secs() * 4 + 3).max(3) as i64;
     let mut delay = interval;
     let mut last_ready = false;
     let worker = Uuid::new_v4();
-    let mut changes = Changes::new();
     let mut storage_id = None;
     let mut storage_prepared = false;
     let mut cleanup_after = Instant::now();
@@ -321,7 +363,7 @@ pub async fn run(runtime: Runtime, mut stop: watch::Receiver<bool>) -> Result<()
                 storage_prepared = reap_objects(pg, &settings.media_dir).await;
                 cleanup_after = Instant::now() + CLEANUP_INTERVAL;
             }
-            store::heartbeat(pg, worker, true, ttl).await?;
+            store::heartbeat(pg, worker, Some(settings.reconcile_seconds), ttl).await?;
             Ok(id)
         }
         .await;
@@ -333,7 +375,7 @@ pub async fn run(runtime: Runtime, mut stop: watch::Receiver<bool>) -> Result<()
                 storage_prepared = false;
             }
             if last_ready {
-                let _ = store::heartbeat(pg, worker, false, ttl).await;
+                let _ = store::heartbeat(pg, worker, None, ttl).await;
             }
             tracing::warn!(
                 event = "worker_probe_failed",
@@ -348,26 +390,6 @@ pub async fn run(runtime: Runtime, mut stop: watch::Receiver<bool>) -> Result<()
         if let Ok(volume) = result
             && !runtime.is_draining()
         {
-            if settings.reconcile_seconds > 0 {
-                changes
-                    .refresh(pg, settings.watch_dirs, settings.scan_entries)
-                    .await;
-                changes.collect();
-                let hints: Vec<Uuid> = changes.dirty.iter().copied().collect();
-                match store::schedule(
-                    pg,
-                    &hints,
-                    settings.reconcile_seconds.into(),
-                    settings.max_queue,
-                )
-                .await
-                {
-                    Ok(scheduled) => changes.dirty.retain(|id| !scheduled.contains(id)),
-                    Err(error) => {
-                        tracing::warn!(event = "scan_schedule_failed", cause = error.category())
-                    }
-                }
-            }
             match execution::recover(pg, &settings.media_dir, settings.policy).await {
                 Ok(recovered) if recovered > 0 => {
                     runtime.metrics().scan_event("expired", recovered);
@@ -388,7 +410,7 @@ pub async fn run(runtime: Runtime, mut stop: watch::Receiver<bool>) -> Result<()
             }
             let started = Instant::now();
             let deadline = process::clock_ms() + settings.policy.lease.as_millis() as u64;
-            match execution::claim(&runtime, worker, settings.policy).await {
+            match execution::claim(runtime, worker, settings.policy).await {
                 Ok(Some(claim)) => {
                     let job = claim.execution;
                     runtime.metrics().scan_claimed(claim.wait_seconds);
@@ -398,7 +420,7 @@ pub async fn run(runtime: Runtime, mut stop: watch::Receiver<bool>) -> Result<()
                     let (outcome, _) = tokio::join!(
                         async {
                             let outcome =
-                                scan(pg, &settings, job, interrupted, &lease, &claim.kind).await;
+                                scan(pg, settings, job, interrupted, &lease, &claim.kind).await;
                             let _ = done.send(());
                             outcome
                         },
@@ -407,10 +429,10 @@ pub async fn run(runtime: Runtime, mut stop: watch::Receiver<bool>) -> Result<()
                                 biased;
                                 _ = async { let _ = stop.wait_for(|value| *value).await; } => {
                                     cancel.send_replace(true);
-                                    let _ = store::heartbeat(pg, worker, false, ttl).await;
+                                    let _ = store::heartbeat(pg, worker, None, ttl).await;
                                 },
                                 _ = finished => {},
-                                _ = monitor(&runtime, job, &settings, volume, &cancel, &renewed, ttl) => {},
+                                _ = monitor(runtime, job, settings, volume, &cancel, &renewed, ttl) => {},
                             }
                         }
                     );
@@ -419,7 +441,7 @@ pub async fn run(runtime: Runtime, mut stop: watch::Receiver<bool>) -> Result<()
                     if !process::volume_matches(&settings.media_dir, volume).await {
                         runtime.set_worker_ready(false);
                         storage_prepared = false;
-                        let _ = store::heartbeat(pg, worker, false, ttl).await;
+                        let _ = store::heartbeat(pg, worker, None, ttl).await;
                         tracing::warn!(event="scan_volume_changed", job_id=%job.job_id);
                         continue;
                     }
@@ -459,6 +481,9 @@ pub async fn run(runtime: Runtime, mut stop: watch::Receiver<bool>) -> Result<()
                     ]);
                     match result {
                         Ok(state) => {
+                            if runtime.config().thumbnail_prebuild && counts.catalog_writes > 0 {
+                                crate::thumbnails::worker::refresh();
+                            }
                             runtime.metrics().scan_finished(&state, started.elapsed());
                             reap_objects(pg, &settings.media_dir).await;
                             cleanup_after = Instant::now() + CLEANUP_INTERVAL;
@@ -479,19 +504,13 @@ pub async fn run(runtime: Runtime, mut stop: watch::Receiver<bool>) -> Result<()
             _ = sleep(delay) => {},
         }
     }
-    let _ = store::heartbeat(pg, worker, false, ttl).await;
+    let _ = store::heartbeat(pg, worker, None, ttl).await;
     runtime.set_worker_ready(false);
     tracing::info!(event = "worker_probe_stopped");
     Ok(())
 }
 
 async fn reap_objects(pg: &Pg, media_dir: &Path) -> bool {
-    if let Err(error) = inventory::reap(pg).await {
-        tracing::warn!(
-            event = "scan_inventory_cleanup_failed",
-            cause = error.category()
-        );
-    }
     match objects::reap(pg, media_dir).await {
         Ok(()) => true,
         Err(error) => {
@@ -549,7 +568,7 @@ async fn monitor(
                 if !process::volume_matches(&settings.media_dir, volume).await {
                     return Err(Error::MediaStore);
                 }
-                store::heartbeat(pg, job.worker_id, true, ttl).await
+                store::heartbeat(pg, job.worker_id, Some(settings.reconcile_seconds), ttl).await
             })
             .await;
             if matches!(beat, Ok(Err(Error::MediaStore))) {
@@ -561,100 +580,6 @@ async fn monitor(
     }
     cancel.send_replace(true);
     runtime.metrics().scan_event("monitor_stopped", 1);
-}
-
-struct Changes {
-    watcher: Option<RecommendedWatcher>,
-    events: mpsc::Receiver<Event>,
-    watched: BTreeMap<PathBuf, Uuid>,
-    dirty: BTreeSet<Uuid>,
-    refreshed: Option<Instant>,
-}
-
-impl Changes {
-    fn new() -> Self {
-        let (sender, events) = mpsc::channel(256);
-        let watcher = notify::recommended_watcher(move |result: notify::Result<Event>| {
-            if let Ok(event) = result
-                && matches!(
-                    event.kind,
-                    EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_)
-                )
-            {
-                let _ = sender.try_send(event);
-            }
-        })
-        .ok();
-        Self {
-            watcher,
-            events,
-            watched: BTreeMap::new(),
-            dirty: BTreeSet::new(),
-            refreshed: None,
-        }
-    }
-
-    async fn refresh(&mut self, pg: &Pg, watch_limit: usize, mut scan_limit: usize) {
-        if self
-            .refreshed
-            .is_some_and(|last| last.elapsed() < Duration::from_secs(5))
-        {
-            return;
-        }
-        self.refreshed = Some(Instant::now());
-        let Some(mut watcher) = self.watcher.take() else {
-            return;
-        };
-        let Ok(roots) = store::root_list(pg).await else {
-            self.watcher = Some(watcher);
-            return;
-        };
-        let watched = std::mem::take(&mut self.watched);
-        if let Ok((returned, registered)) = tokio::task::spawn_blocking(move || {
-            let mut desired = BTreeMap::new();
-            for root in roots.into_iter().take(1024) {
-                if desired.len() >= watch_limit {
-                    break;
-                }
-                let base = PathBuf::from(&root.absolute_path);
-                if let Ok(pin) = root.open() {
-                    for directory in
-                        files::watch_paths(&pin, watch_limit - desired.len(), &mut scan_limit)
-                    {
-                        desired.insert(base.join(directory), root.root_id);
-                    }
-                }
-            }
-            for path in watched.keys().filter(|path| !desired.contains_key(*path)) {
-                let _ = watcher.unwatch(path);
-            }
-            desired.retain(|path, _| {
-                watched.contains_key(path)
-                    || watcher.watch(path, RecursiveMode::NonRecursive).is_ok()
-            });
-            (watcher, desired)
-        })
-        .await
-        {
-            self.watcher = Some(returned);
-            self.watched = registered;
-            self.dirty
-                .retain(|id| self.watched.values().any(|known| known == id));
-        }
-    }
-
-    fn collect(&mut self) {
-        for _ in 0..256 {
-            let Ok(event) = self.events.try_recv() else {
-                break;
-            };
-            for path in event.paths {
-                if let Some(id) = path.ancestors().find_map(|dir| self.watched.get(dir)) {
-                    self.dirty.insert(*id);
-                }
-            }
-        }
-    }
 }
 
 struct ScanOutcome {
@@ -685,7 +610,12 @@ async fn scan(
         Err(Error::Scan(code)) => Some(code),
         Err(error) => {
             tracing::warn!(event = "scan_failed", job_id = %job.job_id, generation=job.generation, cause = error.category());
-            Some("SCAN_DATABASE_ERROR")
+            Some(match error.category() {
+                "pool_timeout" => "SCAN_POOL_TIMEOUT",
+                "lock_timeout" => "SCAN_LOCK_TIMEOUT",
+                "statement_timeout" => "SCAN_STATEMENT_TIMEOUT",
+                _ => "SCAN_DATABASE_ERROR",
+            })
         }
     };
     let stopped = *stop.borrow();
@@ -704,7 +634,8 @@ async fn scan_library(
     stop: &mut watch::Receiver<bool>,
     counts: &mut Counts,
 ) -> Result<Option<&'static str>, Error> {
-    let target = store::target_for_job(pg, job).await?;
+    let scope = store::scope(pg, job).await?;
+    let target = scope.target_item_id;
     let roots = store::roots_for_job(pg, job, target).await?;
     if roots.is_empty() {
         return Ok(Some(if target.is_some() {
@@ -717,7 +648,8 @@ async fn scan_library(
     // relocation pass and all roots in the job.
     let policy = store::recognition(pg, job.library_id).await?;
     let mut issue = None;
-    for root in roots {
+    let mut roots = roots.into_iter().peekable();
+    while let Some(root) = roots.next() {
         if *stop.borrow() {
             return Ok(None);
         }
@@ -737,9 +669,13 @@ async fn scan_library(
                     lease,
                     root: &root,
                     directory: &pin,
+                    automatic: scope.automatic,
                     verify_snapshots: target.is_some(),
+                    last_root: roots.peek().is_none(),
                 };
-                if let Some(target) = target {
+                if let Some(paths) = &scope.local_paths {
+                    local::scan(pg, input, paths, stop, counts).await?
+                } else if let Some(target) = target {
                     let path = store::target_path(pg, root.root_id, target).await?;
                     let Some(path) = path else {
                         store::finish_target(
@@ -775,20 +711,34 @@ async fn scan_library(
                             Some("COVERAGE_INTERRUPTED")
                         }
                     }
-                } else if checkpoint
-                    .walk(
-                        &pin,
-                        settings.scan_entries,
-                        settings.enumeration_slice,
-                        stop,
-                    )
-                    .await?
-                {
-                    scan_inventory(pg, input, checkpoint, stop, counts).await?
-                } else if *stop.borrow() {
-                    return Ok(None);
                 } else {
-                    finish_inventory(pg, input, false, false, None, counts).await?
+                    let mut skipped = automation::ActivePaths::default();
+                    match checkpoint.walk(input, &mut skipped, stop).await {
+                        _ if *stop.borrow() => return Ok(None),
+                        Ok(true) => {
+                            scan_inventory(pg, input, checkpoint, &skipped, stop, counts).await?
+                        }
+                        Ok(false) => {
+                            finish_inventory(pg, input, false, false, None, counts).await?
+                        }
+                        Err(Error::Scan(automation::CHANGED)) => {
+                            finish_inventory(
+                                pg,
+                                input,
+                                false,
+                                false,
+                                Some(automation::CHANGED),
+                                counts,
+                            )
+                            .await?
+                        }
+                        Err(Error::Scan(code)) => {
+                            // A partial walk must never mark unvisited books missing.
+                            finish_inventory(pg, input, false, false, None, counts).await?;
+                            Some(code)
+                        }
+                        Err(error) => return Err(error),
+                    }
                 }
             }
             _ if *stop.borrow() => return Ok(None),
@@ -798,19 +748,22 @@ async fn scan_library(
                         .await?;
                 } else {
                     let (coverage, _) =
-                        store::finish_root(pg, job, &root, RootCoverage::Offline, false).await?;
+                        store::finish_root(pg, job, &root, RootCoverage::Offline, false, false)
+                            .await?;
                     issue = coverage.error().or(issue);
                     continue;
                 }
                 Some("ROOT_OFFLINE")
             }
         };
-        if let Some(error) = scan_error {
+        if let Some(error) = scan_error
+            && (!matches!(error, automation::CHANGED | automation::RECONCILE) || issue.is_none())
+        {
             issue = Some(error);
         }
     }
     store::progress(pg, job, counts, true).await?;
-    Ok(issue.or(counts.storage_issue))
+    Ok(counts.storage_issue.or(issue))
 }
 
 async fn scan_target(
@@ -830,12 +783,16 @@ async fn scan_target(
         return Ok(Some("SCAN_TARGET_NEEDS_FULL_RECONCILIATION"));
     }
     counts.enumerated += inventory.total;
+    store::progress(pg, input.job, counts, input.last_root).await?;
     let prepared = prepare(pg, input, inventory, stop, counts, &mut diagnostics).await?;
     if *stop.borrow() {
         return Ok(None);
     }
     let issue = match prepared {
-        None => Some("SIDECAR_UNREADABLE"),
+        None => {
+            counts.books.pending += 1;
+            Some("SIDECAR_UNREADABLE")
+        }
         Some(mut data) => {
             if input.root.trust_local_moves
                 && stage_group(pg, input.root, inventory, &mut data)
@@ -886,6 +843,7 @@ async fn scan_inventory(
     pg: &Pg,
     input: ScanInput<'_>,
     checkpoint: Checkpoint<'_>,
+    skipped: &automation::ActivePaths,
     stop: &mut watch::Receiver<bool>,
     counts: &mut Counts,
 ) -> Result<Option<&'static str>, Error> {
@@ -897,11 +855,15 @@ async fn scan_inventory(
         ..
     } = input;
     counts.enumerated += checkpoint.make_groups().await?;
-    store::progress(pg, job, counts, false).await?;
-    let mut issue = None;
-    let mut coverage_changed = false;
+    // Publish the final denominator as soon as the last root is enumerated.
+    store::progress(pg, job, counts, input.last_root).await?;
+    // A skipped subtree stays excluded for this entire attempt even if
+    // its debounce timer expires while we are probing a different book.
+    let mut coverage_changed = skipped.len() > 0;
+    let mut issue = coverage_changed.then_some(automation::CHANGED);
+    counts.books.pending += skipped.len() as i64;
     let mut unresolved = false;
-    let mut has_staged = false;
+    let mut staged_count = 0;
     let mut progress = (counts.processed, Instant::now());
     let mut after = 0;
     while !*stop.borrow() {
@@ -909,11 +871,44 @@ async fn scan_inventory(
         if groups.is_empty() {
             break;
         }
+        let active = automation::active(pg, input).await?;
         for group in groups {
             after = group.group_id;
+            if skipped.contains(&group.group_path) {
+                continue;
+            }
+            if active.contains(&group.group_path) {
+                coverage_changed = true;
+                counts.books.pending += 1;
+                issue.get_or_insert(automation::CHANGED);
+                continue;
+            }
             let inventory = checkpoint.book(&group, settings.max_tracks).await?;
+            if input.automatic && inventory.changed(directory) {
+                coverage_changed = true;
+                counts.books.pending += 1;
+                issue.get_or_insert(automation::CHANGED);
+                continue;
+            }
             let mut diagnostics = FileDiagnostics::new();
+            let started = Instant::now();
             let prepared = prepare(pg, input, &inventory, stop, counts, &mut diagnostics).await?;
+            if input.automatic
+                && (inventory.changed(directory)
+                    || diagnostics
+                        .values()
+                        .any(|issue| issue.code == automation::CHANGED)
+                    || ((started.elapsed() >= Duration::from_millis(500)
+                        || !diagnostics.is_empty())
+                        && automation::active(pg, input)
+                            .await?
+                            .contains(&group.group_path)))
+            {
+                coverage_changed = true;
+                counts.books.pending += 1;
+                issue.get_or_insert(automation::CHANGED);
+                continue;
+            }
             if *stop.borrow() {
                 return Ok(None);
             }
@@ -922,16 +917,36 @@ async fn scan_inventory(
             }
             if let Some(mut prepared) = prepared {
                 unresolved |= prepared.state == "pending";
+                if prepared.state != "available"
+                    && diagnostics.is_empty()
+                    && let Some(code) = prepared.diagnostic
+                {
+                    diagnostics.insert(
+                        group.group_path.clone(),
+                        FileDiagnostic {
+                            state: prepared.state,
+                            code,
+                        },
+                    );
+                }
                 if let Some(staged) = stage_group(pg, root, &inventory, &mut prepared).await? {
                     checkpoint.stage(&group, &staged, &prepared.files).await?;
-                    has_staged = true;
+                    staged_count += 1;
                 } else {
                     coverage_changed |=
                         !publish_observed(pg, input, &inventory, prepared, counts).await?;
                 }
             } else {
                 unresolved = true;
-                issue.get_or_insert("SIDECAR_UNREADABLE");
+                counts.books.pending += 1;
+                issue = Some("SIDECAR_UNREADABLE");
+                diagnostics.insert(
+                    group.group_path.clone(),
+                    FileDiagnostic {
+                        state: "pending",
+                        code: "SIDECAR_UNREADABLE",
+                    },
+                );
                 counts.catalog_writes +=
                     store::record_recheck(pg, job, root, &group.group_path, "SIDECAR_UNREADABLE")
                         .await?;
@@ -948,8 +963,9 @@ async fn scan_inventory(
         return Ok(None);
     }
     let complete = !coverage_changed && checkpoint.current(directory, stop).await?;
-    if has_staged {
+    if staged_count > 0 {
         if !complete {
+            counts.books.pending += staged_count;
             counts.catalog_writes += checkpoint.mark_staged_for_recheck().await?;
         } else {
             let moved = checkpoint.relocate(stop).await?;
@@ -969,6 +985,7 @@ async fn scan_inventory(
                     let inventory = checkpoint.book(&group, settings.max_tracks).await?;
                     let mut diagnostics = FileDiagnostics::new();
                     if moved.is_none() && group.has_origin {
+                        counts.books.pending += 1;
                         for path in inventory.paths {
                             diagnostics.insert(
                                 path,
@@ -989,6 +1006,7 @@ async fn scan_inventory(
                                 || prepared.move_identity != group.identity
                             {
                                 unresolved = true;
+                                counts.books.pending += 1;
                             } else if !unresolved
                                 || group.has_origin
                                 || store::continues_claim(
@@ -1002,10 +1020,27 @@ async fn scan_inventory(
                                 coverage_changed |=
                                     !publish_observed(pg, input, &inventory, prepared, counts)
                                         .await?;
+                            } else {
+                                counts.books.pending += 1;
+                                diagnostics.insert(
+                                    group.group_path.clone(),
+                                    FileDiagnostic {
+                                        state: "pending",
+                                        code: "SOURCE_SET_CHANGED",
+                                    },
+                                );
                             }
                         } else {
                             unresolved = true;
-                            issue.get_or_insert("SIDECAR_UNREADABLE");
+                            counts.books.pending += 1;
+                            issue = Some("SIDECAR_UNREADABLE");
+                            diagnostics.insert(
+                                group.group_path.clone(),
+                                FileDiagnostic {
+                                    state: "pending",
+                                    code: "SIDECAR_UNREADABLE",
+                                },
+                            );
                         }
                     }
                     checkpoint.diagnostics(&diagnostics).await?;
@@ -1018,7 +1053,7 @@ async fn scan_inventory(
     }
     let complete = complete
         && !coverage_changed
-        && (!has_staged || checkpoint.current(directory, stop).await?);
+        && (staged_count == 0 || checkpoint.current(directory, stop).await?);
     if *stop.borrow() {
         return Ok(None);
     }
@@ -1041,13 +1076,23 @@ async fn finish_inventory(
     issue: Option<&'static str>,
     counts: &mut Counts,
 ) -> Result<Option<&'static str>, Error> {
+    let changing = input.automatic && issue.is_none_or(|e| e == automation::CHANGED);
     let proposed = if complete {
         RootCoverage::Complete
+    } else if changing && issue == Some(automation::CHANGED) {
+        RootCoverage::Changed
     } else {
         RootCoverage::Interrupted
     };
-    let (coverage, written) =
-        store::finish_root(pg, input.job, input.root, proposed, settle_missing).await?;
+    let (coverage, written) = store::finish_root(
+        pg,
+        input.job,
+        input.root,
+        proposed,
+        settle_missing,
+        changing,
+    )
+    .await?;
     counts.catalog_writes += written;
     Ok(coverage.error().or(issue))
 }
@@ -1140,21 +1185,37 @@ async fn publish_observed(
     counts: &mut Counts,
 ) -> Result<bool, Error> {
     let path = &inventory.group;
-    let publication = store::publish(pg, input.job, input.root, path, prepared, |data| {
-        input.root.open().is_ok_and(|pin| {
-            sources_match(&pin, &data.files, &data.source_stamps, &data.sidecars)
-                && data
-                    .cover_source
-                    .as_ref()
-                    .is_none_or(|(path, stamp)| files::path_matches(&pin, path, false, Some(stamp)))
-                && inventory.current(&pin)
-        })
-    })
+    let state = prepared.state;
+    let publication = store::publish(
+        pg,
+        input.job,
+        input.root,
+        path,
+        prepared,
+        input.settings.copy_tracks,
+        |data| {
+            input.root.open().is_ok_and(|pin| {
+                sources_match(&pin, &data.files, &data.source_stamps, &data.sidecars)
+                    && data.cover_source.as_ref().is_none_or(|(path, stamp)| {
+                        files::path_matches(&pin, path, false, Some(stamp))
+                    })
+                    && inventory.current(&pin)
+            })
+        },
+    )
     .await?;
     match publication {
-        Publication::Written(written) => counts.catalog_writes += written,
-        Publication::Deferred => {}
+        Publication::Written(written) => {
+            counts.catalog_writes += written;
+            match state {
+                "available" => counts.books.available += 1,
+                "invalid" => counts.books.invalid += 1,
+                _ => counts.books.pending += 1,
+            }
+        }
+        Publication::Deferred => counts.books.pending += 1,
         Publication::Changed => {
+            counts.books.pending += 1;
             counts.catalog_writes +=
                 store::record_recheck(pg, input.job, input.root, path, "SOURCE_SET_CHANGED")
                     .await?;
@@ -1165,6 +1226,7 @@ async fn publish_observed(
 }
 
 struct Verified {
+    cache_key: Option<String>,
     stamp: Stamp,
     snapshot: objects::Verification,
     hash: Vec<u8>,
@@ -1180,7 +1242,9 @@ struct ScanInput<'a> {
     lease: &'a watch::Receiver<u64>,
     root: &'a Root,
     directory: &'a File,
+    automatic: bool,
     verify_snapshots: bool,
+    last_root: bool,
 }
 
 enum VerifyError {
@@ -1199,7 +1263,12 @@ fn probe_key(stamp: &Stamp, settings: &Settings) -> String {
         "{}:probe-v4:{}:{}",
         stamp.key(),
         settings.max_chapters,
-        settings.probe_bytes
+        // Retain existing, verified results across the streaming upgrade.
+        if settings.probe_bytes == 0 {
+            1_048_576
+        } else {
+            settings.probe_bytes
+        }
     )
 }
 
@@ -1207,6 +1276,7 @@ async fn verify(
     pg: &Pg,
     input: ScanInput<'_>,
     path: &str,
+    lane: usize,
     stop: &mut watch::Receiver<bool>,
     counts: &mut Counts,
 ) -> Result<Verified, VerifyError> {
@@ -1220,10 +1290,17 @@ async fn verify(
     };
     let stamp = Stamp::from(meta);
     if !stamp.old_enough(settings.stability) {
-        return Err(VerifyError::Pending("SOURCE_PENDING"));
+        return Err(VerifyError::Pending(
+            if input.automatic && stamp.old_enough(Duration::ZERO) {
+                automation::CHANGED
+            } else {
+                "SOURCE_PENDING"
+            },
+        ));
     }
     if stamp.size() > settings.max_file_bytes {
         return Ok(Verified {
+            cache_key: None,
             stamp,
             snapshot: objects::Verification::Unchecked,
             hash: Vec::new(),
@@ -1231,10 +1308,19 @@ async fn verify(
             probe: Probe::Invalid("FILE_SIZE_LIMIT".into()),
         });
     }
-    let fingerprint = probe_key(&stamp, settings);
-    let (hash, size, mut probe) = if let Some((hash, size, cached)) =
-        store::cached(pg, input.root.root_id, &fingerprint).await?
+    let mut fingerprint = probe_key(&stamp, settings);
+    let mut cached = store::cached(pg, input.root.root_id, &fingerprint).await?;
+    // Cache rows are immutable. Retry only former output-limit failures and
+    // keep their new result separately, without re-probing a healthy library.
+    if settings.probe_bytes == 0
+        && matches!(&cached, Some((_, _, probe))
+        if matches!(&probe.0, Probe::Invalid(code) if code == "PROBE_OUTPUT_LIMIT"))
     {
+        fingerprint.push_str(":stream");
+        cached = store::cached(pg, input.root.root_id, &fingerprint).await?;
+    }
+    let mut cache_key = None;
+    let (hash, size, mut probe) = if let Some((hash, size, cached)) = cached {
         // A staged move can re-open an already counted source for validation.
         if counts.processed < counts.enumerated {
             counts.cache_hits += 1;
@@ -1245,7 +1331,7 @@ async fn verify(
             return Err(VerifyError::Pending("SOURCE_PENDING"));
         };
         let Ok(Ok((hash, size))) = tokio::time::timeout(
-            settings.probe_timeout,
+            hash_timeout(settings.probe_timeout, stamp.size()),
             media::hash(clone, settings.max_file_bytes, stop),
         )
         .await
@@ -1253,18 +1339,11 @@ async fn verify(
             return Err(VerifyError::Pending("SOURCE_PENDING"));
         };
         if !matches_stamp(&file, &stamp) || size as u64 != stamp.size() {
-            return Err(VerifyError::Pending("SOURCE_PENDING"));
+            return Err(VerifyError::Pending(source_change_code(
+                input, path, &stamp,
+            )));
         }
-        let probe = match media::probe(
-            pg,
-            &file,
-            settings,
-            input.job,
-            &mut counts.probe_calls,
-            stop,
-            input.lease,
-        )
-        .await
+        let probe = match media::probe(pg, &file, input, lane, &mut counts.probe_calls, stop).await
         {
             Ok(probe) => probe,
             Err(ProbeFailure::Retry("PROBE_TIMEOUT")) => {
@@ -1282,9 +1361,30 @@ async fn verify(
             }
         };
         if !matches_stamp(&file, &stamp) || !open().is_ok_and(|new| matches_stamp(&new, &stamp)) {
-            return Err(VerifyError::Pending("SOURCE_PENDING"));
+            return Err(VerifyError::Pending(source_change_code(
+                input, path, &stamp,
+            )));
         }
-        store::cache(pg, input.job, input.root, &fingerprint, &hash, size, &probe).await?;
+        // Only the legacy publisher needs an immediate media row. Raw
+        // ADTS also keeps the unmodified probe before duration correction.
+        if settings.copy_tracks
+            || matches!(&probe, Probe::Valid(audio)
+            if audio.format.as_ref().is_some_and(|f| f.container == "aac"))
+        {
+            store::cache(
+                pg,
+                input,
+                &[store::CacheEntry {
+                    key: &fingerprint,
+                    hash: &hash,
+                    size,
+                    probe: &probe,
+                }],
+            )
+            .await?;
+        } else {
+            cache_key = Some(fingerprint);
+        }
         (hash, size, probe)
     };
     if let Probe::Valid(audio) = &mut probe
@@ -1316,7 +1416,9 @@ async fn verify(
             _ => return Err(VerifyError::Pending("SOURCE_PENDING")),
         }
     }
-    let snapshot = if matches!(&probe, Probe::Valid(audio) if audio.format.is_some()) {
+    let snapshot = if settings.copy_tracks
+        && matches!(&probe, Probe::Valid(audio) if audio.format.is_some())
+    {
         let result = async {
             let source = open()?;
             if !matches_stamp(&source, &stamp) {
@@ -1367,6 +1469,7 @@ async fn verify(
         objects::Verification::Unchecked
     };
     Ok(Verified {
+        cache_key,
         stamp,
         snapshot,
         hash,
@@ -1375,9 +1478,125 @@ async fn verify(
     })
 }
 
+// An in-place replacement changes the track stamp even when the parent
+// directory never changes and the event was lost. I/O errors alone are
+// insufficient evidence to suppress the original pending diagnostic.
+fn source_change_code(input: ScanInput<'_>, path: &str, expected: &Stamp) -> &'static str {
+    if input.automatic
+        && files::relative(input.directory, Path::new(path), false)
+            .and_then(|f| f.metadata())
+            .is_ok_and(|m| Stamp::from(m) != *expected)
+    {
+        automation::CHANGED
+    } else {
+        "SOURCE_PENDING"
+    }
+}
+
 fn matches_stamp(file: &File, stamp: &Stamp) -> bool {
     file.metadata()
         .is_ok_and(|metadata| Stamp::from(metadata) == *stamp)
+}
+
+// Assign the next file as soon as a supervised probe finishes. A single
+// slow disk or track should not stall the other lanes. Never reuse a lock
+// until its probe has been reaped, including on cancellation or error.
+async fn verify_window(
+    pg: &Pg,
+    input: ScanInput<'_>,
+    window: &[String],
+    stop: &watch::Receiver<bool>,
+    counts: &mut Counts,
+    last_update: &mut Instant,
+) -> Result<Vec<Result<Verified, &'static str>>, Error> {
+    use futures_util::{StreamExt, stream::FuturesUnordered};
+
+    let first_pass = counts.processed < counts.enumerated;
+    let mut hits = warm::lookup(pg, input, window).await?;
+    // The legacy copy journal is serialized. For originals, interleave reads
+    // within one small window, since nearby episodes often share one disk.
+    let width = if input.settings.copy_tracks {
+        1
+    } else {
+        input.settings.parallelism
+    };
+    let stride = window.len().div_ceil(width);
+    let mut pending = (0..stride).flat_map(|start| (start..window.len()).step_by(stride));
+    let mut next = |lane| {
+        let index = pending.next()?;
+        let hit = hits.get_mut(index).and_then(Option::take);
+        let mut cancel = stop.clone();
+        Some(async move {
+            let mut local = Counts {
+                enumerated: i64::from(first_pass),
+                ..Counts::default()
+            };
+            let result = if let Some(file) = hit {
+                local.cache_hits = i64::from(first_pass);
+                Ok(file)
+            } else {
+                verify(pg, input, &window[index], lane, &mut cancel, &mut local).await
+            };
+            (lane, index, result, local)
+        })
+    };
+    let mut running: FuturesUnordered<_> = (0..width).filter_map(&mut next).collect();
+    let mut results = Vec::with_capacity(window.len());
+    let mut abort = None;
+    while let Some((lane, index, result, local)) = running.next().await {
+        counts.cache_hits += local.cache_hits;
+        counts.probe_calls += local.probe_calls;
+        if let Some(issue) = local.storage_issue {
+            counts.storage_issue.get_or_insert(issue);
+        }
+        match result {
+            Ok(file) => results.push((index, Ok(file))),
+            Err(VerifyError::Pending(code)) => results.push((index, Err(code))),
+            Err(VerifyError::Abort(error)) => {
+                abort.get_or_insert(error);
+                continue;
+            }
+        }
+        if first_pass {
+            counts.processed += 1;
+        }
+        if abort.is_some() || *stop.borrow() {
+            continue;
+        }
+        if let Some(check) = next(lane) {
+            running.push(check);
+        }
+    }
+    if let Some(error) = abort {
+        return Err(error);
+    }
+    // FuturesUnordered is polled by this task. Acquiring another connection
+    // mid-window could suspend the futures that hold the pool and job lock.
+    if !*stop.borrow() {
+        let mut fresh: Vec<_> = results
+            .iter()
+            .filter_map(|(_, result)| {
+                let file = result.as_ref().ok()?;
+                Some(store::CacheEntry {
+                    key: file.cache_key.as_deref()?,
+                    hash: &file.hash,
+                    size: file.size,
+                    probe: &file.probe,
+                })
+            })
+            .collect();
+        if !fresh.is_empty() {
+            // Consistent order for shared content across concurrent roots.
+            fresh.sort_unstable_by_key(|row| (row.hash, row.size, row.key));
+            store::cache(pg, input, &fresh).await?;
+        }
+        if first_pass && last_update.elapsed() >= Duration::from_secs(1) {
+            store::progress(pg, input.job, counts, false).await?;
+            *last_update = Instant::now();
+        }
+    }
+    results.sort_unstable_by_key(|(index, _)| *index);
+    Ok(results.into_iter().map(|(_, result)| result).collect())
 }
 
 async fn prepare(
@@ -1429,92 +1648,65 @@ async fn prepare(
     let mut pending = None;
     let mut last_update = Instant::now();
     let mut chapter_table = None;
-    let mut chapter_count = 0;
-    let mut warm = Vec::new().into_iter();
-    for (index, path) in paths.iter().enumerate() {
-        if index % warm::WINDOW == 0 {
-            let end = (index + warm::WINDOW).min(paths.len());
-            warm = warm::lookup(pg, input, &paths[index..end])
-                .await?
-                .into_iter();
-        }
-        let result = if let Some(Some(file)) = warm.next() {
-            if first_pass {
-                counts.cache_hits += 1;
-            }
-            Ok(file)
-        } else {
-            verify(pg, input, path, stop, counts).await
-        };
-        match result {
-            Ok(mut file) => {
-                if let Probe::Valid(audio) = &mut file.probe {
-                    // Book tags are consumed only from the winning track.
-                    // Thousands of copies of an embedded synopsis can be large.
-                    if !known.is_empty() {
-                        audio.tags = Default::default();
-                    }
-                    // Some multipart files repeat one complete chapter table.
-                    // Retain a single copy and bound distinct raw chapter data
-                    // before merging track-local chapters into the timeline.
-                    if !audio.chapters.is_empty() {
-                        if let Some(first) = &chapter_table
-                            && *first == audio.chapters
-                        {
-                            audio.chapters.clone_from(first);
-                        } else {
-                            chapter_count += audio.chapters.len();
-                            chapter_table.get_or_insert_with(|| audio.chapters.clone());
-                        }
-                    }
-                    chapter_count += audio.markers.as_ref().map_or(0, Vec::len);
-                    if chapter_count > 2 * MAX_ENTRIES_PER_BOOK as usize {
-                        if first_pass {
-                            counts.processed += inventory.total - known.len() as i64;
-                        }
-                        prepared.state = "invalid";
-                        prepared.diagnostic = Some("CHAPTER_LIMIT");
-                        return Ok(Some(prepared));
-                    }
-                }
-                if let Probe::Invalid(code) = &file.probe {
-                    diagnostics.insert(
-                        path.clone(),
-                        FileDiagnostic {
-                            state: "invalid",
-                            code: invalid_diagnostic(code),
-                        },
-                    );
-                }
-                known.push((path, file));
-            }
-            Err(VerifyError::Pending(code)) => {
-                let state = if code == "SOURCE_PENDING" {
-                    "pending"
-                } else {
-                    "retryable"
-                };
-                diagnostics.insert(path.clone(), FileDiagnostic { state, code });
-                pending.get_or_insert(code);
-            }
-            Err(VerifyError::Abort(error)) => return Err(error),
-        }
-        if first_pass {
-            counts.processed += 1;
-            if last_update.elapsed() >= Duration::from_secs(1) {
-                store::progress(pg, input.job, counts, false).await?;
-                last_update = Instant::now();
-            }
-        }
+    for window in paths.chunks(warm::WINDOW) {
         if *stop.borrow() {
             return Ok(Some(prepared));
+        }
+        let results = verify_window(pg, input, window, stop, counts, &mut last_update).await?;
+        if *stop.borrow() {
+            return Ok(Some(prepared));
+        }
+        for (path, result) in window.iter().zip(results) {
+            match result {
+                Ok(mut file) => {
+                    // The window commit has consumed the fingerprint.
+                    file.cache_key = None;
+                    if let Probe::Valid(audio) = &mut file.probe {
+                        // Book tags are consumed only from the winning track.
+                        // Thousands of copies of an embedded synopsis can be large.
+                        if !known.is_empty() {
+                            audio.tags = Default::default();
+                        }
+                        // Some multipart files repeat one complete chapter table.
+                        // Retain one shared copy before merging the timeline.
+                        if !audio.chapters.is_empty() {
+                            if let Some(first) = &chapter_table
+                                && *first == audio.chapters
+                            {
+                                audio.chapters.clone_from(first);
+                            } else {
+                                chapter_table.get_or_insert_with(|| audio.chapters.clone());
+                            }
+                        }
+                    }
+                    if let Probe::Invalid(code) = &file.probe {
+                        diagnostics.insert(
+                            path.clone(),
+                            FileDiagnostic {
+                                state: "invalid",
+                                code: invalid_diagnostic(code),
+                            },
+                        );
+                    }
+                    known.push((path, file));
+                }
+                Err(code) => {
+                    let state = if code == "SOURCE_PENDING" {
+                        "pending"
+                    } else {
+                        "retryable"
+                    };
+                    diagnostics.insert(path.clone(), FileDiagnostic { state, code });
+                    pending.get_or_insert(code);
+                }
+            }
         }
     }
     if let Some(code) = pending {
         prepared.diagnostic = Some(code);
         return Ok(Some(prepared));
     }
-    recognition::order_tracks(&prepared.metadata, &mut known);
+    recognition::order_tracks(&prepared.metadata, &inventory.group, &mut known);
     if let Some((path, file)) = known
         .iter_mut()
         .find(|(_, file)| matches!(file.probe, Probe::Valid(_)))
@@ -1645,7 +1837,7 @@ async fn prepare(
                 path.clone(),
                 FileDiagnostic {
                     state: "pending",
-                    code: "SOURCE_PENDING",
+                    code: source_change_code(input, path, &file.stamp),
                 },
             );
             source_changed = true;

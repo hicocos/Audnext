@@ -47,7 +47,7 @@ def subsets(cmap):
         WEB / "src/components/glass/PasswordToggle.tsx",
         WEB / "src/components/glass/GlassButton.tsx",
     ])
-    public.update(map(ord, "当前本馆书库提供书目与封面暂无已导入的有声书录音欢迎使用"))
+    public.update(map(ord, "当前本馆书库提供书目与封面暂无已导入的有声书音频欢迎使用"))
     public &= cmap
     site = (cmap - public) & characters([*WEB.glob("src/**/*.ts"), *WEB.glob("src/**/*.tsx")])
     # Partition first so changes to UI copy don't resize every block. Titles

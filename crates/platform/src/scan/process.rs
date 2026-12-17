@@ -23,7 +23,19 @@ use uuid::Uuid;
 const JOB_SLOT_COUNT: i16 = 96;
 const SCAN_SLOT_COUNT: i16 = 32;
 pub(super) const IMPORT_SLOT: i16 = 2 * JOB_SLOT_COUNT - SCAN_SLOT_COUNT + 1;
-const SLOT_COUNT: i16 = IMPORT_SLOT;
+// Existing job, validation and import slot numbers remain stable. Each
+// additional concurrent probe gets its own supervised process group and lock.
+pub(super) const MAX_PROBES: u32 = 8;
+const SLOT_COUNT: i16 = IMPORT_SLOT + (MAX_PROBES as i16 - 1) * SCAN_SLOT_COUNT;
+
+pub(super) fn scan_slot(slot: i16, lane: usize) -> i16 {
+    debug_assert!((1..=SCAN_SLOT_COUNT).contains(&slot) && lane < MAX_PROBES as usize);
+    if lane == 0 {
+        slot
+    } else {
+        IMPORT_SLOT + (lane as i16 - 1) * SCAN_SLOT_COUNT + slot
+    }
+}
 
 pub(crate) fn validation_slot(slot: i16) -> i16 {
     debug_assert!((SCAN_SLOT_COUNT + 1..=JOB_SLOT_COUNT).contains(&slot));
@@ -116,16 +128,29 @@ pub fn try_slot(media: &Path, slot: i16) -> io::Result<Option<File>> {
     Ok((dirty == *b"0").then_some(file))
 }
 
-// A derived attempt can encode and validate concurrently. Keep both
-// locks until the attempt is settled so recovery cannot inherit live tools.
-pub(crate) fn try_job_slots(media: &Path, slot: i16) -> io::Result<Option<(File, Option<File>)>> {
-    let Some(encoder) = try_slot(media, slot)? else {
-        return Ok(None);
+// Recovery must fence every process that could belong to the previous
+// attempt, including after a restart with fewer parallel probes configured.
+pub(crate) fn try_job_slots(media: &Path, slot: i16) -> io::Result<Option<Vec<File>>> {
+    let mut locks = Vec::new();
+    let count = if slot <= SCAN_SLOT_COUNT {
+        MAX_PROBES as usize
+    } else {
+        2
     };
-    if slot <= SCAN_SLOT_COUNT {
-        return Ok(Some((encoder, None)));
+    for lane in 0..count {
+        let id = if slot <= SCAN_SLOT_COUNT {
+            scan_slot(slot, lane)
+        } else if lane == 0 {
+            slot
+        } else {
+            validation_slot(slot)
+        };
+        let Some(lock) = try_slot(media, id)? else {
+            return Ok(None);
+        };
+        locks.push(lock);
     }
-    Ok(try_slot(media, validation_slot(slot))?.map(|decoder| (encoder, Some(decoder))))
+    Ok(Some(locks))
 }
 
 pub fn clock_ms() -> u64 {
@@ -279,8 +304,15 @@ fn supervise(args: Vec<OsString>) -> io::Result<i32> {
     let slot = i16::try_from(number(slot)?).map_err(io::Error::other)?;
     let timeout = number(timeout)?;
     let grace = number(grace)?;
+    // Only derived media lanes accept a duration-scaled deadline. Keep the
+    // existing short upper bound for probes and imports.
+    let max_timeout = if (SCAN_SLOT_COUNT + 1..IMPORT_SLOT).contains(&slot) {
+        crate::pg::catalog::MAX_SAFE as u64
+    } else {
+        120_000
+    };
     if !(1..=SLOT_COUNT).contains(&slot)
-        || !(100..=120_000).contains(&timeout)
+        || !(100..=max_timeout).contains(&timeout)
         || !(20..=2_000).contains(&grace)
     {
         return Err(io::ErrorKind::InvalidInput.into());
@@ -424,5 +456,39 @@ fn reap_tree(grace: u64) -> io::Result<()> {
             }
         }
         thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scan_lanes_never_share_supervisor_locks() {
+        let mut slots = std::collections::HashSet::new();
+        for id in 1..=SCAN_SLOT_COUNT {
+            for lane in 0..MAX_PROBES as usize {
+                assert!(slots.insert(scan_slot(id, lane)));
+            }
+        }
+        for id in SCAN_SLOT_COUNT + 1..=JOB_SLOT_COUNT {
+            assert!(slots.insert(id));
+            assert!(slots.insert(validation_slot(id)));
+        }
+        assert!(slots.insert(IMPORT_SLOT));
+        assert_eq!(slots.len(), SLOT_COUNT as usize);
+        assert!(slots.into_iter().all(|id| (1..=SLOT_COUNT).contains(&id)));
+    }
+
+    #[test]
+    fn settlement_waits_for_all_lanes() {
+        let dir = std::env::temp_dir().join(format!("ab-slots-{}", Uuid::new_v4()));
+        prepare(&dir).unwrap();
+        let lane = try_slot(&dir, scan_slot(1, 3)).unwrap().unwrap();
+        assert!(try_job_slots(&dir, 1).unwrap().is_none());
+        assert!(try_job_slots(&dir, 2).unwrap().is_some());
+        drop(lane);
+        assert!(try_job_slots(&dir, 1).unwrap().is_some());
+        fs::remove_dir_all(dir).unwrap();
     }
 }

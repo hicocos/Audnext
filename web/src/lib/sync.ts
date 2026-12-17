@@ -521,6 +521,9 @@ export class Branch {
   }
 
   refresh(session: Session): void {
+    // A timer can release this branch before a seek or renewal replies.
+    // Never recreate a completed local record after its last receipt.
+    if (this.finished) return;
     this.persist({
       ...this.record,
       session: this.historyOnly ? { ...session, branch_mode: "history_only" } : session,

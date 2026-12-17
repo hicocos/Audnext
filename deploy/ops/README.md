@@ -31,7 +31,7 @@ ab config
 | 发布 SHA、Docker 项目名、数据、配置、秘密路径 | `ops.env`。确保不同实例端口及目录独立。容器采用 `linux/amd64`。 |
 | TLS 主机、监听、证书与私钥 | `EDGE_NAME`、`EDGE_LISTEN` 和 `AB_PUBLIC_ORIGIN` 一致。将服务器证书和密钥写入 `AB_CONFIG_ROOT/tls-cert.pem`、`AB_SECRET_ROOT/tls-key.pem`。 |
 | PostgreSQL 持久卷和三类 DSN | `AB_DATA_ROOT/pg`、`AB_PG_PORT`，持久配置 [postgresql.conf](../postgresql.conf)。`pg-admin` 文件只供镜像初次引导，所有者为镜像 `postgres` UID。给 `api-dsn`、`worker-dsn`、`migration-dsn` 分别设置 UID 18001、18002、18003 和 0400。每个进程只挂载所需凭据。 |
-| 原始书库与媒体卷 | `AB_DATA_ROOT/library` 只读挂载到 `/srv/audiobook/library`，创建权限 0444 的根 UUID 标记。`AB_DATA_ROOT/media` 挂载到 `/srv/audiobook/media`。`tracks`、`covers`、`derived/objects` 和 `derived/staging` 由 UID 18002/GID 18001 写入。前三个供服务读取和遍历，暂存目录 0700。模型要求本地 Linux 文件系统的锁、硬链接、原子重命名和同步落盘。 |
+| 原始书库与媒体卷 | `AB_DATA_ROOT/library` 只读挂载到 `/srv/audiobook/library`，创建权限 0444 的根 UUID 标记。`AB_DATA_ROOT/media` 挂载到 `/srv/audiobook/media`。`tracks`、`covers`、`derived/objects` 和 `derived/staging` 由 UID 18002/GID 18001 写入。前三个供服务读取和遍历，暂存目录 0700。默认开启缩略图预生成，`thumbnails` 子目录可放在同一块盘，由同一 worker 写入，API 只读。模型要求本地 Linux 文件系统的锁、硬链接、原子重命名和同步落盘。 |
 | 库连接、鉴权与 API 资源 | `AB_DB_*`、实例数、角色连接上限、`AB_HTTP_*`、凭据期限、密码任务、健康与排空参数。所有池和预留总和须落在数据库容量内。 |
 | 分发资源 | `EDGE_*`、`AB_RETRY_AFTER_SECONDS`。Nginx 请求体必须与 API 一致，上游超时须覆盖 API 截止时间，控制和媒体连接共用实际描述符预算。 |
 | 扫描与媒体预算 | `AB_SCAN_*`、`scan_limits`、`AB_TRACK_STORE_*` 和 `AB_COVER_STORE_*`。确认探测工具与安装路径，磁盘留出备份和版本增长余量。 |
@@ -155,7 +155,7 @@ python3 "$RELEASE/release/deploy/ops/observe.py" replay "$SAMPLES"
 | --- | --- |
 | API 延迟、成功率、拒绝及池等待 | `ab_http_request_seconds`、`ab_http_requests_total`、`ab_http_waiting` 和 `ab_pg_acquire_seconds`。以计数器变化除窗口。Nginx 任一 `source_limit` 或 `site_limit` 为 `REJECTED` 时才计入 `edge_rejections_per_s`，每条日志最多计一次。其余 429/503 单列在 `non_limit_429_503`，按请求 ID 与 API 记录关联，区分应用准入拒绝、数据库池等待和代理错误。 |
 | SQL/锁、PostgreSQL IO | `ab_pg_operation_seconds`、活跃锁等待数量及其查询年龄、`pg_stat_database`。共享缓冲命中、提交、读写累计时间、死锁和临时字节都可按窗口取差。锁等待查询年龄是定点代理，短锁可能错过一秒采样。 |
-| 任务、扫描、派生缓存 | worker 的等待年龄、在途和 `ab_scan_work_total`，PG 补齐 worker 停止时的队列年龄。`ab_derived_cache` 提供驻留量，结构化 `derived_*` 提供命中、合并及冷提交与第一次 HLS 快照之间的等待。首次已完成的 MP4 用实际客户端等待测量。 |
+| 任务、扫描、派生缓存 | worker 的等待年龄、在途和 `ab_scan_work_total`。查看 `ab_scan_backlog{unit="paths"}` 了解待扫路径数，`inventories` 和 `entries` 分别统计待回收清单和这些清单原始的遍历项数。事件溢出可查 `ab_scan_events_total{event="watch_overflow"}`，PG 补齐 worker 停止时的队列年龄。`ab_derived_cache` 提供驻留量，结构化 `derived_*` 提供命中、合并及冷提交与第一次 HLS 快照之间的等待。首次已完成的 MP4 用实际客户端等待测量。 |
 | 进程、主机、磁盘、网络 | `/proc` 的进程树、FD、RSS、CPU ticks、磁盘累计完成量及耗时、接口字节、HTTPS ESTABLISHED，以及 `statvfs` 剩余空间。短生命周期子进程可能落在采样间隙，共享 RSS 求和会重复计入共享页。设备名要对应数据卷。 |
 
 [告警配置](alerts.json) 为代表环境的初始阈值与排查动作。就绪和队列连续异常才报警，实际触发最少跨两个采样点。PID 文件为空、卷目录暂时不可用或本地日志不可读时，采样继续，`missing` 标出缺失信号，持续缺失触发 `LocalTelemetryMissing`。卷空间缺失时 `media_free_fraction` 为 null。边缘日志不可读或区间被截断时拒绝速率为 null。未知采样停止计时，已有告警等有效恢复值解除。监控进程自身停机由其管理器观测。磁盘阈值为临时容量保护，速率和超时阈值按该机试验强度校准。日志截断和轮转期间可能丢失事件。原始 JSONL 中不包含监控凭据，归档需维持受控访问。

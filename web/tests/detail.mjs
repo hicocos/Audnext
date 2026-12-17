@@ -6,6 +6,16 @@ export async function testBookDetail({ page, go, button, check, id, book }) {
   const pattern = "**/api/v1/**";
   const entry = "/api/v1/items/" + id(6010);
   const title = "渡口";
+  const synopsis = [
+    '<p class="source" style="color:red" onclick="void 0">　　<strong>《渡口》</strong>是一部旅行随笔。</p>',
+    "<h3>沿途风景</h3>",
+    "<p>山间 &amp; 溪流<br>清晨的<em>渡船</em></p>",
+    "<blockquote>云散了，天亮了。</blockquote>",
+    "<ul><li>山路</li><li>小溪</li></ul>",
+    '<p><a href="https://example.org/book">作品主页</a> · <a href="javascript:void(0)">作者</a></p>',
+    '<script>隐藏脚本</script><style>隐藏样式</style><img src="/unexpected-cover.png">',
+    '<iframe src="/unexpected-frame"></iframe><svg><text>隐藏图形</text></svg>',
+  ].join("\n");
   const cover = "/api/v1/media/" + id(5) + "/covers/" + id(6014);
   const widths = [320, 390, 1024];
   let shape = "portrait";
@@ -17,6 +27,7 @@ export async function testBookDetail({ page, go, button, check, id, book }) {
     ...book,
     item_id: id(6010),
     title,
+    description: synopsis,
     authors: [{ id: id(6011), name: "丁遥" }],
     narrators: [{ id: id(6012), name: "季风" }],
     cover: { url: cover },
@@ -107,12 +118,13 @@ export async function testBookDetail({ page, go, button, check, id, book }) {
       covers.push(path);
       if (shape === "missing") return route.fulfill({ status: 404 });
       const w = shape === "portrait" ? 420 : shape === "square" ? 600 : 1000;
+      const color = { portrait: "#1e4d45", square: "#3a617e", wide: "#6d5b7e" }[shape];
       return route.fulfill({
         contentType: "image/svg+xml",
         body:
           '<svg xmlns="http://www.w3.org/2000/svg" width="' +
           w +
-          '" height="600"><rect width="100%" height="100%" fill="#d9e8e4"/><circle cx="216" cy="296" r="151" fill="#204853"/></svg>',
+          '" height="600"><rect width="100%" height="100%" fill="' + color + '"/></svg>',
       });
     }
     return route.fallback();
@@ -128,7 +140,59 @@ export async function testBookDetail({ page, go, button, check, id, book }) {
       .evaluate((i) => i.decode());
     await button("重试读取进度").waitFor();
     await waitForLayout(page);
-    assert.equal(await button("展开全部信息").count(), 0, "短书名和署名未截断时无需展开");
+    // The book, its controls and the dock must follow the same theme as home.
+    // Switch in place so this also covers a system change while reading.
+    async function palette(scheme) {
+      await page.emulateMedia({ colorScheme: scheme });
+      await page.waitForFunction((value) => document.documentElement.dataset.theme === value, scheme);
+      await waitForLayout(page);
+      const colors = await page.evaluate(() => {
+        const style = (selector) => getComputedStyle(document.querySelector(selector));
+        return {
+          scheme: style(".detail-page").colorScheme,
+          canvas: style(".reader-shell").backgroundColor,
+          title: style(".detail-title").color,
+          text: style(".synopsis").color,
+          play: style(".detail-play").backgroundColor,
+          selected: style('.detail-tabs [aria-selected="true"]').backgroundColor,
+          dock: style(".liquid-dock-shell").getPropertyValue("--prism-ink"),
+        };
+      });
+      assert.equal(colors.scheme, scheme);
+      return colors;
+    }
+    const light = await palette("light");
+    await page.locator('.book-art[data-tone="pine"]').waitFor();
+    await check("浅色详情与播放操作", widths);
+    const dark = await palette("dark");
+    assert.equal(await page.locator(".book-art").getAttribute("data-tone"), "pine");
+    for (const key of Object.keys(light)) assert.notEqual(light[key], dark[key], key);
+    await page.setViewportSize({ width: 320, height: 568 });
+    await waitForLayout(page);
+    const intro = page.locator(".detail-description");
+    const prose = intro.locator(".synopsis");
+    const collapsed = await prose.evaluate((node) => node.clientHeight);
+    assert.equal(await prose.getByRole("link").count(), 0, "折叠部分不应留下隐藏的键盘焦点");
+    await button("展开全文").click();
+    assert.equal(await button("收起简介").getAttribute("aria-expanded"), "true");
+    assert((await prose.evaluate((node) => node.clientHeight)) > collapsed);
+    assert.equal(await prose.locator("p strong").innerText(), "《渡口》");
+    assert.equal(await prose.locator("h3").innerText(), "沿途风景");
+    assert.match(await prose.innerText(), /山间 & 溪流\n清晨的渡船/);
+    assert.equal(await prose.locator("em").innerText(), "渡船");
+    assert.equal(await prose.locator("blockquote").innerText(), "云散了，天亮了。");
+    assert.deepEqual(await prose.locator("li").allTextContents(), ["山路", "小溪"]);
+    assert.equal(await prose.locator("script,style,img,iframe,svg,[style],[onclick],.source").count(), 0);
+    assert.doesNotMatch(await prose.innerText(), /隐藏|<p>|&amp;/);
+    const link = prose.getByRole("link");
+    assert.equal(await link.getAttribute("href"), "https://example.org/book");
+    assert.equal(await link.getAttribute("rel"), "noopener noreferrer");
+    assert.match(await prose.innerText(), /作者/);
+    await check("简介排版、换行、引用、列表和链接", widths);
+    await button("收起简介").click();
+    await page.setViewportSize({ width: 320, height: 568 });
+    await button("展开全文").waitFor();
+    assert.equal(await page.locator(".detail-credits .detail-expand").count(), 0, "短书名和署名无需收起");
     const creditsFit = await page.evaluate(() => {
       if (!matchMedia("(pointer: coarse)").matches) return true;
       const { style } = document.documentElement;
@@ -184,6 +248,7 @@ export async function testBookDetail({ page, go, button, check, id, book }) {
     await more.getByRole("button", { name: "编辑书目元数据" }).click();
     const edit = page.getByRole("dialog", { name: "编辑书目元数据" });
     assert.equal(await edit.getByRole("textbox", { name: "书名", exact: true }).inputValue(), title);
+    assert.equal(await edit.getByRole("textbox", { name: "简介", exact: true }).inputValue(), synopsis);
     await edit.getByRole("button", { name: "关闭弹窗" }).click();
     await page.getByRole("tab", { name: "章节" }).click();
     await page.locator('.chapter[aria-current="true"]').filter({ hasText: "旅程 954" }).waitFor();
@@ -253,7 +318,10 @@ export async function testBookDetail({ page, go, button, check, id, book }) {
     for (shape of ["square", "wide", "missing"]) {
       await page.reload();
       if (shape === "missing") await page.locator(".book-standin .book-jacket").waitFor();
-      else await page.locator('.book-art[data-shape="' + shape + '"]').waitFor();
+      else {
+        const tone = shape === "square" ? "fjord" : "iris";
+        await page.locator(`.book-art[data-shape="${shape}"][data-tone="${tone}"]`).waitFor();
+      }
       await button("开始收听").waitFor();
       await page.getByRole("tab", { name: "章节" }).click();
       assert.equal(await page.locator('.chapter[aria-current="true"]').count(), 0);

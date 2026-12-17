@@ -19,7 +19,9 @@ def check(work, env, sql):
         folder.mkdir(parents=True)
     (root / ".audiobook-root").write_text(str(uuid.uuid4()))
     for i in range(1, 4):
-        run(FFMPEG, "-v", "error", "-f", "lavfi", "-i", f"sine=frequency={220*i}:duration=7",
+        # Track 2 has exactly two windows of audio plus MP3 encoder padding.
+        duration = 8 if i == 2 else 7
+        run(FFMPEG, "-v", "error", "-f", "lavfi", "-i", f"sine=frequency={220*i}:duration={duration}",
             "-c:a", "libmp3lame", root / "Example" / f"{i}.mp3")
     password = secrets.token_urlsafe(24)
     run(api, "bootstrap-user", "operator", "--operator", env=env, input=password)
@@ -120,7 +122,15 @@ os.execv({FFMPEG!r}, [{FFMPEG!r}, *sys.argv[1:]])
             next_window = ready(target)
             assert private.request(session + "/playback", token, body=dict(position=pos), headers=target_key) == target
             assert next_window[0]["time_origin_ms"] == track["offset_ms"] + 4000
+            assert 8000 < track["duration_ms"] <= 8120
             assert next_window[0]["window_end_ms"] == track["offset_ms"] + track["duration_ms"]
+            # Seeking into the reported padding must resolve to the same
+            # decodable window, never an empty third transcode.
+            tail = dict(pos, track_ms=8000, book_ms=track["offset_ms"] + 8000)
+            last = private.request(session + "/playback", token, body=dict(position=tail),
+                                   headers={"Idempotency-Key": str(uuid.uuid4())})
+            assert last["job_id"] == target["job_id"]
+            assert ready(last)[0]["time_origin_ms"] == track["offset_ms"] + 4000
             private.raw(first[0]["url"], token, status=410)
             private.request(session + "/close", token, method="POST")
             private.raw(next_window[0]["url"], token, status=410)

@@ -1,6 +1,7 @@
 mod abs;
 mod accounts;
 mod auth;
+mod avatar_search;
 mod books;
 mod catalog;
 mod cleanup;
@@ -8,8 +9,11 @@ mod geetest;
 mod input;
 mod listening;
 mod media;
+mod media_access;
 mod playback;
 mod plugin_packages;
+pub(crate) mod telegram;
+pub use plugin_packages::install_package;
 
 use std::{
     sync::{
@@ -29,7 +33,10 @@ use axum::{
     routing::get,
 };
 use serde_json::json;
-use tokio::{sync::Semaphore, time::timeout};
+use tokio::{
+    sync::{Mutex, Semaphore},
+    time::timeout,
+};
 use uuid::Uuid;
 
 use crate::{
@@ -40,6 +47,36 @@ use crate::{
 
 #[derive(Clone)]
 pub struct Runtime(Arc<Service>);
+
+#[derive(Clone, Copy)]
+struct ProbeResult {
+    finished: Instant,
+    result: Result<(), Problem>,
+}
+
+#[derive(Default)]
+struct SharedProbe(Mutex<Option<ProbeResult>>);
+
+impl SharedProbe {
+    // Docker, the edge and local monitoring can all arrive together. Share
+    // only a check that completed during this request. The next independent
+    // request must see a fresh grant, storage, or recovery result.
+    async fn run(&self, check: impl Future<Output = Result<(), Problem>>) -> Result<(), Problem> {
+        let arrived = Instant::now();
+        let mut last = self.0.lock().await;
+        if let Some(probe) = *last
+            && probe.finished > arrived
+        {
+            return probe.result;
+        }
+        let result = check.await;
+        *last = Some(ProbeResult {
+            finished: Instant::now(),
+            result,
+        });
+        result
+    }
+}
 
 struct Service {
     config: Config,
@@ -54,9 +91,11 @@ struct Service {
     download_edge: Option<pg::transfers::Edge>,
     notification_relay: Option<pg::notifications::Relay>,
     smtp_key: Option<crate::smtp::Key>,
+    telegram: Option<telegram::Service>,
     active: Semaphore,
     waiting: Semaphore,
-    readiness: Semaphore,
+    readiness: SharedProbe,
+    queue_scrape: SharedProbe,
 }
 
 impl Runtime {
@@ -75,9 +114,15 @@ impl Runtime {
         Ok(Self(Arc::new(Service {
             notification_relay: pg::notifications::Relay::from_env()?,
             smtp_key: crate::smtp::Key::from_env()?,
+            telegram: if worker {
+                None
+            } else {
+                Some(telegram::Service::new()?)
+            },
             active: Semaphore::new(config.inflight),
             waiting: Semaphore::new(config.waiting),
-            readiness: Semaphore::new(1),
+            readiness: SharedProbe::default(),
+            queue_scrape: SharedProbe::default(),
             config,
             derived: crate::derived::Settings::from_env()?,
             derived_integrity: crate::derived::integrity::Verifier::default(),
@@ -104,6 +149,10 @@ impl Runtime {
 
     pub(crate) fn notification_relay(&self) -> Option<&pg::notifications::Relay> {
         self.0.notification_relay.as_ref()
+    }
+
+    fn telegram(&self) -> &telegram::Service {
+        self.0.telegram.as_ref().expect("Telegram is API-only")
     }
 
     pub(crate) fn smtp_key(&self) -> Option<&crate::smtp::Key> {
@@ -183,17 +232,15 @@ pub fn router(runtime: Runtime, origin: Option<String>) -> anyhow::Result<Router
 pub(crate) struct AppChannel;
 
 async fn worker_metrics(State(runtime): State<Runtime>) -> Result<Response, Problem> {
-    let _scrape = runtime
-        .0
-        .readiness
-        .try_acquire()
-        .map_err(|_| Problem::Unavailable("metrics_busy"))?;
-    // A scrape reports a current queue snapshot. Bound the total wait so a
-    // busy single-connection worker can still renew and complete its work.
-    tokio::time::timeout(Duration::from_millis(250), async {
-        crate::scan::execution::report_queue(runtime.pg()).await?;
-        crate::derived::cache::metrics(runtime.pg()).await
-    })
+    // Bound the entire wait, including joining another monitor's query.
+    timeout(
+        Duration::from_millis(250),
+        runtime.0.queue_scrape.run(async {
+            crate::scan::execution::report_queue(runtime.pg()).await?;
+            crate::derived::cache::metrics(runtime.pg()).await?;
+            Ok(())
+        }),
+    )
     .await
     .map_err(|_| Problem::Unavailable("metrics_queue"))??;
     runtime.pg().report_pool();
@@ -220,15 +267,17 @@ async fn ready(State(runtime): State<Runtime>) -> Result<Json<serde_json::Value>
             return Err(Problem::Unavailable("worker_probe"));
         }
     } else {
-        let _probe = runtime
+        runtime
             .0
             .readiness
-            .try_acquire()
-            .map_err(|_| Problem::Unavailable("probe_busy"))?;
-        runtime.pg().ready().await?;
-        if !crate::scan::track_store_ready(false).await {
-            return Err(Problem::Unavailable("track_store"));
-        }
+            .run(async {
+                runtime.pg().ready().await?;
+                if !crate::scan::track_store_ready(false).await {
+                    return Err(Problem::Unavailable("track_store"));
+                }
+                Ok(())
+            })
+            .await?;
         if runtime.is_draining() {
             return Err(Problem::Unavailable("draining"));
         }
@@ -294,8 +343,36 @@ async fn request_context(
     ) && request.method() == Method::POST
     {
         runtime.config().request + crate::smtp::SEND_TIMEOUT
+    } else if route == "/abs/hls/{id}/{file}" {
+        runtime.config().request + std::time::Duration::from_secs(12)
+    } else if route.starts_with("/api/v1/admin/telegram")
+        && matches!(*request.method(), Method::PUT | Method::POST)
+    {
+        runtime.config().request + telegram::ADMIN_TIMEOUT
+    } else if route == "/api/v1/admin/plugin-packages/inspect/link"
+        && request.method() == Method::POST
+    {
+        runtime.config().request + plugin_packages::remote::TIMEOUT
+    } else if (route == "/api/v1/admin/entities/{entity_id}/avatar/search"
+        && request.method() == Method::POST)
+        || (route == "/api/v1/admin/entities/{entity_id}/avatar/previews/{preview_id}"
+            && request.method() == Method::GET)
+    {
+        runtime.config().request + avatar_search::TIMEOUT
     } else {
         runtime.config().request
+    };
+    let request_budget = if request.method() == Method::POST
+        && matches!(
+            route,
+            "/api/v1/auth/login"
+                | "/api/v1/auth/join"
+                | "/api/v1/auth/telegram"
+                | "/api/v1/auth/registration-code"
+        ) {
+        request_budget + telegram::COMMUNITY_TIMEOUT
+    } else {
+        request_budget
     };
     let verify_request = request.method() == Method::POST
         && matches!(
@@ -384,7 +461,10 @@ async fn request_context(
     if http1_body
         && (matches!(
             status,
-            StatusCode::PAYLOAD_TOO_LARGE | StatusCode::UNSUPPORTED_MEDIA_TYPE
+            StatusCode::UNAUTHORIZED
+                | StatusCode::FORBIDDEN
+                | StatusCode::PAYLOAD_TOO_LARGE
+                | StatusCode::UNSUPPORTED_MEDIA_TYPE
         ) || matches!(
             cause,
             Some("http_capacity" | "queue_timeout" | "request_timeout" | "draining")
@@ -461,6 +541,26 @@ impl From<pg::Error> for Problem {
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "EMAIL_RESTRICTED",
                 "此邮箱不符合本站的邮箱限制，请换一个邮箱",
+            ),
+            pg::Error::TelegramRequired => Self::Domain(
+                StatusCode::FORBIDDEN,
+                "TELEGRAM_BINDING_REQUIRED",
+                "请先在网站使用 Telegram 绑定码完成绑定，未绑定的读者账号暂时冻结",
+            ),
+            pg::Error::TelegramCommunity => Self::Domain(
+                StatusCode::FORBIDDEN,
+                "TELEGRAM_COMMUNITY_REQUIRED",
+                "请回到 Telegram 机器人，加入要求的频道或群组并点击「我已加入，重新检查」，再用原账号登录或继续注册。",
+            ),
+            pg::Error::TelegramExpired => Self::Domain(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "TELEGRAM_PROOF_INVALID",
+                "绑定码或链接无效、已使用或已过期，请回到机器人重新获取",
+            ),
+            pg::Error::TelegramBound => Self::Domain(
+                StatusCode::CONFLICT,
+                "TELEGRAM_ALREADY_BOUND",
+                "账号已绑定或无需绑定，请直接登录。如需换绑，请联系管理员",
             ),
             pg::Error::MembershipExpired => Self::Domain(
                 StatusCode::FORBIDDEN,

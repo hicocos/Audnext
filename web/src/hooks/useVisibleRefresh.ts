@@ -6,7 +6,11 @@ export function useVisibleRefresh(
   enabled: boolean | string,
   reload: () => void,
   interval = 30_000,
-  { immediate = false, minInterval = 0 }: { immediate?: boolean; minInterval?: number } = {},
+  {
+    immediate = false,
+    minInterval = 0,
+    onFocus = false,
+  }: { immediate?: boolean; minInterval?: number; onFocus?: boolean } = {},
 ) {
   const refresh = useEffectEvent(reload);
   useEffect(() => {
@@ -23,17 +27,19 @@ export function useVisibleRefresh(
       }
       timer = window.setTimeout(() => schedule(true), interval - (now - last));
     }
-    const visibility = () => schedule(performance.now() - last >= Math.min(10_000, interval));
+    const visibility = () => schedule(onFocus || performance.now() - last >= Math.min(10_000, interval));
     const reconnect = () => schedule(true);
     schedule();
     document.addEventListener("visibilitychange", visibility);
+    if (onFocus) window.addEventListener("focus", reconnect);
     window.addEventListener("online", reconnect);
     window.addEventListener("offline", visibility);
     return () => {
       window.clearTimeout(timer);
       document.removeEventListener("visibilitychange", visibility);
+      if (onFocus) window.removeEventListener("focus", reconnect);
       window.removeEventListener("online", reconnect);
       window.removeEventListener("offline", visibility);
     };
-  }, [enabled, interval, immediate, minInterval]);
+  }, [enabled, interval, immediate, minInterval, onFocus]);
 }

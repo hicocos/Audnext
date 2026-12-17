@@ -1,0 +1,108 @@
+.app-link.glass-button > span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.app-qr-pending {
+  display: grid;
+  place-items: center;
+  width: min(252px, 100%);
+  aspect-ratio: 1;
+  color: var(--ink-secondary);
+  font-size: 0.875rem;
+}
+.app-link.glass-button {
+  white-space: normal;
+  max-width: 100%;
+}
+.glass-tabs.app-link-choices > button {
+  font-size: 0.78rem;
+  padding-inline: 0.3rem;
+  min-width: 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+@container reader (width < 26rem) {
+  .detail-actions:has(.app-link-wide) {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+  }
+  .detail-actions:has(.app-link-wide) > .glass-button.app-link:not(.button-icon) {
+    grid-column: 2;
+    width: 100%;
+    max-width: none;
+    min-width: 0;
+  }
+}
+.app-qr-preview {
+  position: relative;
+  max-width: 100%;
+}
+.app-qr-preview button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.38rem;
+  font-size: 0.8125rem;
+  min-height: 44px;
+}
+.app-qr-preview button::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: 1rem;
+}
+.app-qr-preview button:focus-visible::after {
+  outline: 2px solid var(--accent);
+  outline-offset: 3px;
+}
+.audnext-dialog.app-qr-viewer[open] {
+  align-items: center;
+  justify-content: center;
+  flex-direction: column;
+  background: var(--sheet);
+  gap: 12px;
+  padding: max(12px, env(safe-area-inset-top)) max(12px, env(safe-area-inset-right))
+    max(12px, env(safe-area-inset-bottom)) max(12px, env(safe-area-inset-left));
+}
+.app-qr-stage {
+  display: grid;
+  place-items: center;
+  container-type: size;
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  width: 100%;
+  max-height: 640px;
+}
+.app-qr-stage svg {
+  width: min(640px, 100cqw, 100cqh);
+  height: auto;
+  background: white;
+}
+.app-qr-caption {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  text-align: center;
+  overflow-wrap: anywhere;
+  font-size: 0.875rem;
+}
+.app-qr-caption bdi {
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+@media (orientation: landscape) and (height < 32rem) {
+  .audnext-dialog.app-qr-viewer[open] {
+    flex-direction: row;
+  }
+  .app-qr-stage {
+    height: 100%;
+    max-width: 640px;
+  }
+  .app-qr-caption {
+    max-width: 34vw;
+  }
+}

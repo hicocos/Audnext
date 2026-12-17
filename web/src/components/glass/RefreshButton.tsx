@@ -39,9 +39,9 @@ export function RefreshButton({ children, failed, loading, onClick, className, .
       loading={loading}
       onClick={refresh}
       pendingIcon={RefreshCw}
-      pendingLabel={children && "刷新中"}
+      pendingLabel={props.pendingLabel ?? (children && "刷新中")}
       result={result}
-      successLabel="已刷新"
+      successLabel={props.successLabel ?? "已刷新"}
       errorLabel="重试"
     >
       <RefreshCw size={16} aria-hidden="true" />

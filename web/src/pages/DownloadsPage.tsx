@@ -1,6 +1,7 @@
 import { RemoveRecords } from "@/components/RemoveRecords";
 import { DownloadButton } from "@/components/book/DownloadButton";
-import { useState } from "react";
+import { ReaderAppLinks } from "@/components/book/ReaderAppLinks";
+import { useEffect, useState } from "react";
 import { Link } from "react-router";
 import { ArrowRight, Download, FileJson } from "lucide-react";
 import { useApp } from "@/contexts/AppContext";
@@ -27,6 +28,10 @@ export function DownloadsPage() {
   const [releasing, setReleasing] = useState<DownloadRecord>();
   const [pending, setPending] = useState(false);
   const [released, setReleased] = useState<string[]>([]);
+  useEffect(() => {
+    // Removing the download action aborts its request before its completion callback.
+    if (site?.web_download === false) setDownloading(undefined);
+  }, [site?.web_download]);
   const release = async () => {
     if (!releasing || pending || downloading) return;
     setPending(true);
@@ -54,13 +59,20 @@ export function DownloadsPage() {
           )}
         </div>
         <p className="mt-2 text-sm leading-relaxed text-[var(--ink-muted)]">
-          {profile?.limits && <>同时可下载 {profile.limits.download_limit} 项。</>}
+          {site?.web_download === false
+            ? "本站未开放网页音频下载。"
+            : profile?.limits && <>同时可下载 {profile.limits.download_limit} 项。</>}
           此标签页保留最近 30 条记录，已保存的文件请在浏览器下载列表中查看。
         </p>
+        {site?.web_download === false && !site.maintenance && site.media_notice && (
+          <div className="mt-3 flex items-center gap-2 flex-wrap">
+            <ReaderAppLinks notice={site.media_notice} />
+          </div>
+        )}
       </div>
       {!items.length ? (
         <EmptyState title="暂无下载记录" icon={<Download size={22} />}>
-          <p>有下载权限的书目可在详情页选择音轨下载。</p>
+          {site?.web_download !== false && <p>有下载权限的书目可在详情页选择音轨下载。</p>}
           <Link to="/reader/catalog" className="glass-button button-subtle button-md">
             浏览书架
             <ArrowRight size={15} />
@@ -95,28 +107,30 @@ export function DownloadsPage() {
                         释放下载名额
                       </GlassButton>
                     )}
-                  <DownloadButton
-                    entry={row}
-                    again
-                    disabled={!site || site.maintenance || !!downloading}
-                    source={async (signal) => {
-                      const manifest = await accountRequest<unknown>(
-                        "/items/" + row.item_id + "/media-versions/" + row.version + "/download",
-                        "GET",
-                        undefined,
-                        undefined,
-                        signal,
-                      );
-                      const file = attachments(manifest, row.item_id, row.version)[row.index];
-                      if (!file) throw new Error("该音轨已更新，请打开书目重新选择");
-                      return file;
-                    }}
-                    onBusy={(active) => setDownloading(active ? row : undefined)}
-                    onDone={() => {
-                      setReleased((prev) => prev.filter((version) => version !== row.version));
-                      if (identity) setItems(downloadRecords(identity));
-                    }}
-                  />
+                  {site?.web_download !== false && (
+                    <DownloadButton
+                      entry={row}
+                      again
+                      disabled={!site || site.maintenance || !!downloading}
+                      source={async (signal) => {
+                        const manifest = await accountRequest<unknown>(
+                          "/items/" + row.item_id + "/media-versions/" + row.version + "/download",
+                          "GET",
+                          undefined,
+                          undefined,
+                          signal,
+                        );
+                        const file = attachments(manifest, row.item_id, row.version)[row.index];
+                        if (!file) throw new Error("该音轨已更新，请打开书目重新选择");
+                        return file;
+                      }}
+                      onBusy={(active) => setDownloading(active ? row : undefined)}
+                      onDone={() => {
+                        setReleased((prev) => prev.filter((version) => version !== row.version));
+                        if (identity) setItems(downloadRecords(identity));
+                      }}
+                    />
+                  )}
                   {identity && (
                     <RemoveRecords
                       title="删除下载记录"

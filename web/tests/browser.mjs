@@ -8,7 +8,10 @@ import { chromium, firefox, webkit } from "playwright-core";
 
 const dist = new URL("../dist/", import.meta.url);
 const read = (name) => readFile(new URL(name, dist));
-const framePolicy = String(await readFile(new URL("../../deploy/render-nginx.py", import.meta.url))).match(
+const nginx = String(await readFile(new URL("../../deploy/render-nginx.py", import.meta.url)));
+const appPolicy = nginx.match(/Content-Security-Policy "(default-src 'self'.+?frame-ancestors 'none')"/)?.[1];
+assert(appPolicy);
+const framePolicy = nginx.match(
   /Content-Security-Policy "(default-src 'none'.+?sandbox allow-scripts)"/,
 )?.[1];
 assert(framePolicy);
@@ -36,6 +39,21 @@ for (const [path, digest] of Object.entries(shell)) {
   );
 }
 for (const [, path] of entry.matchAll(/(?:src|href)="([^"]+)"/g)) assert(Object.hasOwn(shell, path), path);
+for (const [rel, file] of [
+  ["icon", "favicon.ico"],
+  ["apple-touch-icon", "apple-touch-icon.png"],
+]) {
+  assert(entry.includes(`rel="${rel}" href="${assets}${file}"`), file);
+  assert(inventory.has(file), file);
+  assert.deepEqual(await read(file), await read(assets.slice(1) + file), file);
+}
+for (const size of [32, 64]) {
+  const file = `favicon-${size}x${size}.png`;
+  assert(entry.includes(`rel="icon" href="${assets}${file}"`), file);
+  const png = await read(assets.slice(1) + file);
+  assert.equal(png.readUInt32BE(16), size);
+  assert.equal(png.readUInt32BE(20), size);
+}
 assert(String(await read("sw.js")).includes(assets + "shell.json"));
 console.log("✓ 入口与静态资源清单一致", release);
 
@@ -44,6 +62,7 @@ const types = {
   ".js": "application/javascript",
   ".css": "text/css",
   ".svg": "image/svg+xml",
+  ".ico": "image/x-icon",
   ".png": "image/png",
   ".woff2": "font/woff2",
   ".webp": "image/webp",
@@ -75,9 +94,7 @@ export async function serveBuild(handleAPI) {
         ...(name.endsWith(".woff2") ? { "Access-Control-Allow-Origin": "*" } : {}),
         "Cache-Control": name.startsWith("assets/") ? "public, max-age=31536000, immutable" : "no-cache",
         "Content-Type": types[extname(name)] || "application/octet-stream",
-        "Content-Security-Policy": name.endsWith("/geetest-frame.html")
-          ? framePolicy
-          : "default-src 'self'; media-src 'self' blob:; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
+        "Content-Security-Policy": name.endsWith("/geetest-frame.html") ? framePolicy : appPolicy,
         "X-Content-Type-Options": "nosniff",
       })
       .end(await read(name));
