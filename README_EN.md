@@ -1,0 +1,109 @@
+<div align="center">
+
+<img src="https://raw.githubusercontent.com/hicocos/Audnext/main/web/public/apple-touch-icon.png" alt="Audnext Logo" width="132" />
+
+# Audnext
+
+**A self-hosted audiobook server with a web player and listening progress that follows you across devices**
+
+<p>
+  <a href="https://github.com/hicocos/Audnext/releases/latest"><img src="https://img.shields.io/badge/release-v0.2.0-326fe8?style=flat-square" alt="Release v0.2.0" /></a>
+  <a href="https://docs.audnext.com/"><img src="https://img.shields.io/badge/docs-docs.audnext.com-27a979?style=flat-square" alt="Documentation" /></a>
+  <a href="https://github.com/hicocos/Audnext/actions/workflows/docker.yml"><img src="https://img.shields.io/badge/docker-amd64%20%7C%20arm64-2496ed?style=flat-square&logo=docker&logoColor=white" alt="Docker amd64 / arm64" /></a>
+  <a href="docs/plugins/audiobookshelf.md"><img src="https://img.shields.io/badge/Audiobookshelf-API-6e56cf?style=flat-square" alt="Audiobookshelf API" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-475569?style=flat-square" alt="AGPL-3.0" /></a>
+</p>
+
+<p>
+  <a href="README.md">简体中文</a> · <strong>English</strong>
+</p>
+
+<p>
+  <a href="https://docs.audnext.com/">Docs (中文)</a> ·
+  <a href="#-quick-start">Quick start</a> ·
+  <a href="#-library-layout">Library layout</a> ·
+  <a href="#-clients">Clients</a> ·
+  <a href="CHANGELOG.md">Changelog (中文)</a> ·
+  <a href="https://github.com/hicocos/Audnext/releases">Releases</a>
+</p>
+
+</div>
+
+## ✨ Features
+
+| Feature | What you can do |
+| :--- | :--- |
+| **📚&nbsp;Libraries** | Mount your audio folders read-only. Audnext indexes files in place and picks up chapters, cover art and series order. Each book can be scanned as soon as its upload finishes. |
+| **🔎&nbsp;Discovery** | Search by title, alias, author, narrator or series. Open an author or narrator to see their other books in your library. |
+| **🎧&nbsp;Web player** | Stream the original audio or use HLS transcoding. Jump to a chapter, bookmark a passage, adjust the speed or stop after a few episodes. |
+| **🔖&nbsp;Continue listening** | Pick up on your phone where you left off on your computer. Put a series in a playlist to listen in order. |
+| **📱&nbsp;Audiobookshelf** | Connect a compatible client to manage bookmarks and playlists, sync offline listening and download books when allowed. |
+| **👥&nbsp;Access** | Set library access, download rights, device limits and concurrent streams by group. Manage invitations, email verification, points and memberships. |
+| **🤖&nbsp;Telegram** | Let readers register or link an account in a private chat, check in, see weekly listening stats and subscribe to renewal reminders. |
+
+## 🚀 Quick start
+
+On a Linux amd64 or arm64 host, install Docker Engine with the Compose plugin, Git, Bash, curl and Python 3. Run these commands to start the prebuilt release.
+
+```bash
+git clone --branch v0.2.0 https://github.com/hicocos/Audnext.git
+cd Audnext
+mkdir -p library
+bash deploy/docker/pull-image.sh && docker compose up -d
+docker compose ps -a
+```
+
+1. [Create the first administrator](deploy/docker/README.md#创建首位管理员) with a password of at least 12 characters.
+2. Open [https://localhost:8443](https://localhost:8443) on the host. The default setup listens on loopback and generates a self-signed certificate. For remote access, [configure your domain and TLS certificate](deploy/docker/README.md#换端口或使用域名).
+3. Add a book under `library/`. Follow the [first library guide](deploy/docker/README.md#放入第一本书) to create the root marker, bind the folder and run a scan.
+
+For an existing installation, read the [backup and restore guide](deploy/docker/backup.md) before following the [upgrade steps](deploy/docker/README.md#日常维护).
+
+## 📂 Library layout
+
+Use one folder per book. Number the audio tracks in playback order. Cover art and a description can go in the same folder.
+
+```text
+library/
+└── Fiction/
+    └── Jane Austen/
+        └── Persuasion/
+            ├── cover.jpg
+            ├── desc.txt
+            ├── 01 Chapter One.mp3
+            └── 02 Chapter Two.mp3
+```
+
+If you already have a library, set `AB_LIBRARY_DIR` in `.env` to its absolute path and run `docker compose up -d` again. The default mount is read-only and the scanner keeps the audio in place. See [naming and metadata](docs/audiobook-scanning.md) or [importing from Audiobookshelf](docs/abs-import.md).
+
+## 📱 Clients
+
+| Client | How to connect | Guide |
+| :--- | :--- | :--- |
+| **Web** | Open your site's HTTPS address on a phone or computer. | [Player controls](https://docs.audnext.com/docs/reader/player/) |
+| **Audiobookshelf** | Enable the compatibility plugin in the admin panel. Visit `/abs` on your site, copy the full URL into your client and sign in with a reader account. | [Supported features and devices](docs/plugins/audiobookshelf.md) |
+| **Custom app** | Sign in and browse with the native API. Playback uses a separate endpoint with a client certificate. | [API example](docs/develop/api.md) · [Playback and sync](docs/develop/playback.md) |
+| **Linux offline client** | Download an authorized book, listen offline and sync when reconnected. | [Reference client](clients/offline/README.md) |
+
+## 🔌 Extensions
+
+- **[Avatar search](docs/plugins/avatar-search.md)** lets admins look up authors and narrators, check their works and crop a portrait. Uploads and HTTPS image links are also supported.
+- **[Telegram bot](docs/telegram.md)** supports custom menus, listening goals and optional membership checks for a channel or group.
+- **[Plugins](docs/develop/plugins.md)** can be installed from a file or an HTTPS URL. Start with the [catalog export example](docs/plugins/catalog-export.abplugin.json) or configure playback and download policies by client.
+
+## 📚 Documentation
+
+The detailed guides are in Simplified Chinese.
+
+| Guide | Topics |
+| :--- | :--- |
+| **[Online docs](https://docs.audnext.com/docs/)** · [Reader quick reference](https://docs.audnext.com/audnext-reader.pdf) | Search, playback, downloads and sync |
+| **[Docker](deploy/docker/README.md)** · [Native deployment](deploy/README.md) | Installation, storage, domains, certificates and database upgrades |
+| **[Accounts](docs/accounts.md)** | Invitations, groups, rewards, verification and email |
+| **[Integration guides](docs/develop/README.md)** · [API directory](docs/develop/reference.md) | [Native OpenAPI](api/openapi.json), [Audiobookshelf OpenAPI](api/audiobookshelf.openapi.json) and offline docs |
+| **[Rust backend](docs/backend.md)** · [Web frontend](web/README.md) | Building from source, development and troubleshooting |
+| **[Operations](deploy/ops/README.md)** | [Docker builds](https://github.com/hicocos/Audnext/actions/workflows/docker.yml), [releases](https://github.com/hicocos/Audnext/actions/workflows/release.yml), monitoring and recovery |
+
+## 📄 License
+
+[GNU AGPL v3.0](LICENSE) · [hicocos/Audnext](https://github.com/hicocos/Audnext)

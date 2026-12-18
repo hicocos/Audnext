@@ -24,24 +24,34 @@ jobs:
           version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
           test "$GITHUB_REF_NAME" = "v$version"
           test "$(jq -r .version web/package.json)" = "$version"
+          for spec in api/openapi.json api/audiobookshelf.openapi.json; do
+            test "$(jq -r .info.version "$spec")" = "$version"
+          done
           test "$(git rev-parse "$GITHUB_REF^{commit}")" = "$GITHUB_SHA"
           git cat-file -e "$GITHUB_REF^{tag}"
           git for-each-ref --format='%(contents)' "$GITHUB_REF" > "$RUNNER_TEMP/notes.md"
           test -s "$RUNNER_TEMP/notes.md"
-      - name: Verify both archives from the tested main build
+      - name: Archive the exact images from the tested main build
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          set -o pipefail
           mkdir "$RUNNER_TEMP/images"
           cd "$RUNNER_TEMP/images"
-          gh release download "docker-$GITHUB_SHA" --repo "$GITHUB_REPOSITORY" --pattern 'audnext-linux-*'
+          registry="ghcr.io/${GITHUB_REPOSITORY,,}"
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker buildx imagetools inspect --raw "$registry:sha-$GITHUB_SHA" > index.json
+          jq -e '[.manifests[].platform | select(.os == "linux") | .architecture] | sort == ["amd64","arm64"]' index.json
           for arch in amd64 arm64; do
-            archive="audnext-linux-$arch.tar.gz"
-            test "$(sha256sum "$archive")" = "$(cat "$archive.sha256")"
-            docker image load --input "$archive"
-            ref="ghcr.io/${GITHUB_REPOSITORY,,}:sha-$GITHUB_SHA-$arch"
+            digest=$(jq -er --arg arch "$arch" '.manifests[] | select(.platform.os == "linux" and .platform.architecture == $arch) | .digest' index.json)
+            ref="$registry:sha-$GITHUB_SHA-$arch"
+            docker pull --platform "linux/$arch" "$registry@$digest"
+            docker tag "$registry@$digest" "$ref"
             actual=$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}} {{.Os}}/{{.Architecture}}' "$ref")
             test "$actual" = "$GITHUB_SHA linux/$arch"
+            archive="audnext-linux-$arch.tar.gz"
+            docker image save "$ref" | gzip -1 > "$archive"
+            sha256sum "$archive" > "$archive.sha256"
           done
       - name: Tag the tested image index and publish the release
         env:
@@ -50,12 +60,10 @@ jobs:
           set -o pipefail
           cd "$RUNNER_TEMP/images"
           registry="ghcr.io/${GITHUB_REPOSITORY,,}"
-          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-          docker buildx imagetools inspect --raw "$registry:sha-$GITHUB_SHA" > index.json
-          jq -e '[.manifests[].platform | select(.os == "linux") | .architecture] | sort == ["amd64","arm64"]' index.json
+          sha256sum --check audnext-linux-{amd64,arm64}.tar.gz.sha256
           digest="sha256:$(sha256sum index.json | cut -d' ' -f1)"
           docker buildx imagetools create --tag "$registry:$GITHUB_REF_NAME" "$registry@$digest"
           docker buildx imagetools inspect --raw "$registry:$GITHUB_REF_NAME" | cmp index.json -
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
-            --title "Audnext $GITHUB_REF_NAME" --notes-file "$RUNNER_TEMP/notes.md" \
+            --title "$GITHUB_REF_NAME" --notes-file "$RUNNER_TEMP/notes.md" \
             audnext-linux-{amd64,arm64}.tar.gz{,.sha256}

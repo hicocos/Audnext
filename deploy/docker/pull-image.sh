@@ -27,15 +27,20 @@ if matches_checkout "$destination"; then
 fi
 if ! matches_checkout "$ref"; then
     if ! docker pull --platform "$platform" "$ref" 2>/dev/null; then
-        printf '从 GitHub Release 下载 %s 预构建镜像。\n' "$platform"
+        tag=$(git describe --tags --exact-match --match 'v[0-9]*' "$revision" 2>/dev/null || true)
+        if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            printf '无法从 GHCR 拉取当前提交的镜像。请检查 GitHub Actions 构建状态，或切换到正式版标签后重试。\n' >&2
+            exit 1
+        fi
+        printf '从 GitHub Release %s 下载 %s 预构建镜像。\n' "$tag" "$platform"
         temp_dir=$(mktemp -d)
         trap 'rm -rf -- "$temp_dir"' EXIT
         cd "$temp_dir"
         asset="audnext-linux-$arch.tar.gz"
-        release="https://github.com/hicocos/Audnext/releases/download/docker-$revision"
+        release="https://github.com/hicocos/Audnext/releases/download/$tag"
         for file in "$asset.sha256" "$asset"; do
             curl --fail --location --silent --show-error --retry 3 "$release/$file" --output "$file" || {
-                printf '请在 GitHub Actions 检查此提交的 Publish Docker images 是否已成功。\n' >&2
+                printf '请在 GitHub Releases 检查 %s 的镜像文件是否已发布。\n' "$tag" >&2
                 exit 1
             }
         done

@@ -5,7 +5,7 @@
 ## 启动
 
 ```bash
-git clone https://github.com/hicocos/Audnext.git
+git clone --branch v0.2.0 https://github.com/hicocos/Audnext.git
 cd Audnext
 mkdir -p library
 bash deploy/docker/pull-image.sh && docker compose up -d
@@ -16,9 +16,9 @@ docker compose ps -a
 
 在安装 Docker 的机器上打开 [https://localhost:8443](https://localhost:8443)。默认监听本机回环地址，首次安装使用为该实例生成的自签名证书，浏览器会提示核对证书。若 Docker 跑在远程 Linux 主机，可从自己电脑用 SSH 转发 8443 端口后访问 localhost，或按下文配置域名。
 
-安装脚本优先使用与当前 Git 提交对应的 GHCR 镜像，注册表不可用时从公开的 GitHub Release 下载并校验 SHA-256。重复执行会复用已校验提交和架构的本地镜像。已有源码版实例可在原项目目录按下方「从 GitHub 更新」操作。[镜像构建记录](https://github.com/hicocos/Audnext/actions/workflows/docker.yml)
+安装脚本优先使用与当前 Git 提交对应的 GHCR 镜像。使用[正式版标签](https://github.com/hicocos/Audnext/releases)时，若无法从 GHCR 拉取镜像，脚本会从该版本的 GitHub Release 下载镜像并校验 SHA-256。重复执行会复用已校验提交和架构的本地镜像。
 
-要固定[正式版](https://github.com/hicocos/Audnext/releases/latest)，可在首次克隆时使用 `git clone --branch v0.1.0 https://github.com/hicocos/Audnext.git`。安装脚本会匹配该版本的提交。升级时用 `git fetch --tags` 和 `git switch --detach 新版本标签` 切到目标版本，再运行安装脚本及 `docker compose up -d`。也可在配套的 Compose 配置中指定版本镜像，例如 `AUDNEXT_IMAGE=ghcr.io/hicocos/audnext:v0.1.0`，升级时一起更新该值。
+如需跟踪开发版，首次克隆时去掉 `--branch v0.2.0`。`main` 分支的每次构建都会向 GHCR 发布镜像，未打正式版标签的提交没有独立的 Release 下载包。[镜像构建记录](https://github.com/hicocos/Audnext/actions/workflows/docker.yml)
 
 ## 创建首位管理员
 
@@ -126,7 +126,10 @@ AB_APP_PORT=8444
 | 查看服务及初始化任务 | `docker compose ps -a` |
 | 查看启动故障 | `docker compose logs --tail=80` |
 | 停止，再使用原有数据启动 | `docker compose down`，随后 `docker compose up -d` |
-| 从 GitHub 更新 | 完成备份后在原项目目录执行 `git pull --ff-only && bash deploy/docker/pull-image.sh && docker compose up -d` |
+| 升级到 v0.2.0 正式版 | 完成停机备份后，在原项目目录执行 `git fetch --tags origin && git switch --detach v0.2.0 && bash deploy/docker/pull-image.sh && docker compose up -d` |
+| 更新 main 分支 | 完成停机备份后，在原项目目录执行 `git pull --ff-only && bash deploy/docker/pull-image.sh && docker compose up -d` |
+
+如果 `.env` 显式固定了 `AUDNEXT_IMAGE`，请同步更新镜像版本，例如 `ghcr.io/hicocos/audnext:v0.2.0`。升级后执行 `docker compose ps -a`，核对迁移任务已成功退出，API、worker 和入口服务均已就绪。
 
 请在同一项目目录、使用同一 Compose 项目名管理实例。原音频保留在书库挂载中。数据库、封面、转码产物、旧版音轨对象和安装密钥保存在 Docker 命名卷中。`docker compose down -v` 会删除该项目的命名卷。做停机备份时，保留该项目的命名卷，尤其是 `pg-data`、`media` 和各密钥卷，同时保存原始书库、`.env` 与自有证书。[源码部署的停机备份与恢复步骤](backup.md)
 
@@ -136,4 +139,4 @@ AB_APP_PORT=8444
 
 ## 发布正式版
 
-维护者先更新 Rust 和 Web 的包版本及锁文件，等待目标提交的 `Publish Docker images` 成功。再为该提交创建带注释的 `v主版本.次版本.修订号` 标签，把发布说明写入标签注释，单独推送该标签。[发布流程](https://github.com/hicocos/Audnext/actions/workflows/release.yml)会校验版本、两个架构的压缩包和镜像来源，为同一份镜像索引添加版本标签，并将压缩包和 SHA-256 文件附在 GitHub Release 中。
+维护者先更新 Rust、Web、锁文件和两份 OpenAPI 中的版本号，在[更新日志](../../CHANGELOG.md)记录新增功能和修复。等待目标提交的 `Publish Docker images` 成功，再为该提交创建带注释的 `v主版本.次版本.修订号` 标签。将该版本的更新日志写入标签注释，使用 `git tag --cleanup=verbatim -F` 保留 Markdown 标题，单独推送该标签。[发布流程](https://github.com/hicocos/Audnext/actions/workflows/release.yml)会校验版本，从同一份镜像索引按摘要拉取两个架构的镜像并核对提交号和架构，然后为该索引添加版本标签，将镜像压缩包和 SHA-256 文件附在 GitHub Release 中。
