@@ -138,9 +138,21 @@
         "operationId": "postAbsLogin",
         "tags": ["连接与凭据"],
         "summary": "以普通读者账号登录",
-        "description": "每次登录登记一个 Audiobookshelf 设备，受账号服务期及设备数限制。仅当 x-return-tokens 的值为 true 时在 JSON 返回 refreshToken。默认通过 Set-Cookie 设置 refresh_token，user.refreshToken 为 null。两种模式都在 user.accessToken 返回访问令牌。登录和刷新时 user.token 为同一短期令牌，兼容旧版客户端。Cookie 模式如果提供 Origin，必须与部署配置的站点 Origin 完全一致。 站点开启登录验证后，触发时需提供 geetest。未适配的客户端将无法完成此登录。启用 Telegram 强制绑定后，未绑定读者须先在网站完成绑定。",
+        "description": "同一账号和安装 ID 可复用未撤销的 Audiobookshelf 设备，受账号服务期和设备数限制。推荐保存随机安装 ID，每次登录在 X-Device-Id 头或 deviceId 字段中提交。多处提交的 ID 须一致。也可通过设备 Cookie 或原有 ABS 凭据匹配。无标识的 ABS 登录按账号共用一个设备名额，不受登录间隔、网络或客户端变化影响。每次登录独立续期、退出和播放。登录和续期可设置仅用于登记的 __Secure-audnext-abs-device Cookie，不能用它代替认证。429 响应里 details.reason 为 devices 时请释放设备名额，authentication_rate 表示登录过于频繁。仅当 x-return-tokens 的值为 true 时在 JSON 返回 refreshToken。默认通过 Set-Cookie 设置 refresh_token，user.refreshToken 为 null。两种模式都在 user.accessToken 返回访问令牌。登录和刷新时 user.token 为同一短期令牌，兼容旧版客户端。Cookie 模式如果提供 Origin，必须与部署配置的站点 Origin 完全一致。 站点开启登录验证后，触发时需提供 geetest。未适配的客户端将无法完成此登录。启用 Telegram 强制绑定后，未绑定读者须先在网站完成绑定。",
         "security": [],
         "parameters": [
+          {
+            "name": "X-Device-Id",
+            "in": "header",
+            "description": "每次安装生成并保存的随机 ID，可改用 JSON 的 deviceId。仅用于匹配同账号的设备。",
+            "schema": {"$ref": "#/components/schemas/InstallationId"}
+          },
+          {
+            "name": "X-ABS-Device-Id",
+            "in": "header",
+            "description": "X-Device-Id 的别名。",
+            "schema": {"$ref": "#/components/schemas/InstallationId"}
+          },
           {
             "name": "x-return-tokens",
             "in": "header",
@@ -220,8 +232,8 @@
       "post": {
         "operationId": "postAbsLogout",
         "tags": ["连接与凭据"],
-        "summary": "退出并撤销当前设备会话",
-        "description": "无需正文。依次选择 x-refresh-token、refresh_token Cookie、Authorization Bearer。选择 Cookie 时要求精确同源 Origin。选中的凭据无效时直接返回错误。",
+        "summary": "退出当前兼容登录",
+        "description": "无需正文。依次选择 x-refresh-token、refresh_token Cookie、Authorization Bearer。选择 Cookie 时要求精确同源 Origin。选中的凭据无效时直接返回错误。共享名额下只退出本次登录，最后一次有效登录退出时释放名额。已提供安装 ID 的设备按安装退出。",
         "security": [{"absRefreshHeader": []}, {"absRefreshCookie": []}, {"absAccessBearer": []}],
         "parameters": [
           {
@@ -1931,7 +1943,7 @@
         },
         "responses": {
           "200": {
-            "description": "当前设备的直接播放会话。",
+            "description": "当前登录的直接播放会话。",
             "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}},
             "content": {"application/json": {"schema": {"$ref": "#/components/schemas/PlaybackSession"}}}
           },
@@ -2617,7 +2629,8 @@
       ],
       "get": {
         "operationId": "getAbsLoginSessions",
-        "summary": "列出本人有效的兼容设备会话",
+        "summary": "列出本人有效的兼容登录会话",
+        "description": "共享名额下每次登录独立列出，带安装 ID 的设备按安装列出。total 统计会话列表的条目数。",
         "tags": ["连接与凭据"],
         "security": [{"absAccessBearer": []}, {"absAccessQuery": []}],
         "responses": {
@@ -2648,7 +2661,7 @@
       },
       "head": {
         "operationId": "headAbsLoginSessions",
-        "summary": "列出本人有效的兼容设备会话的响应头",
+        "summary": "列出本人有效的兼容登录会话的响应头",
         "tags": ["连接与凭据"],
         "security": [{"absAccessBearer": []}, {"absAccessQuery": []}],
         "responses": {
@@ -2672,7 +2685,7 @@
       ],
       "delete": {
         "operationId": "deleteAbsLoginSession",
-        "summary": "撤销本人指定的兼容设备会话",
+        "summary": "撤销本人指定的兼容登录会话",
         "tags": ["连接与凭据"],
         "responses": {
           "200": {"description": "操作成功，空正文。", "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}}},
@@ -2692,7 +2705,7 @@
         "operationId": "patchAbsPassword",
         "summary": "用当前密码修改本人密码",
         "tags": ["连接与凭据"],
-        "description": "遵循本站口令校验和频率限制。成功时旧凭据失效。带同设备有效的 x-refresh-token 时返回新令牌。通过同源刷新 Cookie 请求时更新 Cookie。其他成功响应为空正文。",
+        "description": "遵循本站口令校验和频率限制。成功时旧凭据失效。带同一次登录的有效 x-refresh-token 时返回新令牌。通过同源刷新 Cookie 请求时更新 Cookie。其他成功响应为空正文。",
         "requestBody": {
           "required": true,
           "content": {
@@ -3561,7 +3574,7 @@
         "operationId": "getAbsFile",
         "tags": ["书库与书目"],
         "summary": "读取当前音轨",
-        "description": "同设备的有效直放会话可读取当前书目的音轨。没有相应会话时按下载授权和名额处理。",
+        "description": "同一次登录的有效直放会话可读取当前书目的音轨。没有相应会话时按下载授权和名额处理。",
         "security": [{"absAccessBearer": []}, {"absAccessQuery": []}],
         "responses": {
           "200": {
@@ -3629,7 +3642,7 @@
         "summary": "读取当前音轨的响应头",
         "tags": ["书库与书目"],
         "security": [{"absAccessBearer": []}, {"absAccessQuery": []}],
-        "description": "同设备的有效直放会话可读取当前书目的音轨。没有相应会话时按下载授权和名额处理。",
+        "description": "同一次登录的有效直放会话可读取当前书目的音轨。没有相应会话时按下载授权和名额处理。",
         "responses": {
           "200": {
             "description": "请求成功，无正文。",
@@ -4427,11 +4440,26 @@
           }
         }
       },
+      "InstallationId": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 256,
+        "description": "去掉首尾空白后为 1 至 256 个 UTF-8 字节，不含控制字符。建议使用随机 UUID。"
+      },
       "Login": {
         "type": "object",
         "required": ["username", "password"],
         "properties": {
           "geetest": {"$ref": "#/components/schemas/GeetestProof"},
+          "deviceId": {"$ref": "#/components/schemas/InstallationId"},
+          "device_id": {"$ref": "#/components/schemas/InstallationId"},
+          "deviceInfo": {
+            "type": "object",
+            "properties": {
+              "deviceId": {"$ref": "#/components/schemas/InstallationId"},
+              "device_id": {"$ref": "#/components/schemas/InstallationId"}
+            }
+          },
           "username": {"type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[^\\u0000]+$"},
           "password": {"type": "string", "minLength": 1, "maxLength": 1024, "pattern": "^[^\\u0000]+$", "writeOnly": true}
         },

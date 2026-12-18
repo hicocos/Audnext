@@ -334,8 +334,8 @@ pub(super) async fn change_password(
     api.lock_write(&mut tx, headers, &principal).await?;
     let (account, hash) = verified?;
     if let Some(credential) = abs_refresh
-        && identity::abs_refresh_device(&mut tx, credential).await?
-            != (principal.user_id, principal.device_id)
+        && identity::abs_refresh_login(&mut tx, credential).await?
+            != (principal.user_id, principal.device_id, principal.family_id)
     {
         return Err(Problem::Unauthorized);
     }
@@ -348,8 +348,8 @@ pub(super) async fn change_password(
     )
     .await?;
     if api.is_audiobookshelf() {
-        // ABS has no native device-id login. Invalidated ABS devices cannot
-        // sign back in, and must not consume the remaining device slots.
+        // An ABS client may have no persistent installation identifier.
+        // Do not leave invalidated devices occupying its remaining slots.
         let keep = abs_refresh.map(|_| principal.device_id);
         sqlx::query(
             "UPDATE devices SET revoked_at=clock_timestamp()
@@ -375,7 +375,7 @@ pub(super) async fn change_password(
                     account: &account,
                     device_id: Some(principal.device_id),
                     device_name: "Audiobookshelf",
-                    channel: SignInChannel::Audiobookshelf,
+                    channel: SignInChannel::Audiobookshelf(identity::AbsDevice::Shared),
                     telegram: None,
                     access_ttl: config.access_ttl,
                     family_ttl: config.refresh_ttl,

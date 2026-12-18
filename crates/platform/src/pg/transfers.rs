@@ -192,9 +192,17 @@ async fn end_transfers(
 ) -> Result<(), Error> {
     let mut tx = conn.begin().await?;
     accounts::lock_user(&mut tx, user).await?;
-    let transfers: Vec<(Uuid, Uuid, Uuid, Option<i64>)> = sqlx::query_as(
+    #[derive(sqlx::FromRow)]
+    struct Finished {
+        request_id: Uuid,
+        device_id: Uuid,
+        version_id: Uuid,
+        abs_family_id: Option<Uuid>,
+        full_bytes: Option<i64>,
+    }
+    let transfers: Vec<Finished> = sqlx::query_as(
         "DELETE FROM download_transfers WHERE request_id=ANY($1) AND edge_id=$2 AND user_id=$3
-         RETURNING request_id,device_id,version_id,full_bytes",
+         RETURNING request_id,device_id,version_id,abs_family_id,full_bytes",
     )
     .bind(requests)
     .bind(edge)
@@ -204,24 +212,35 @@ async fn end_transfers(
     // Parallel range requests share one reservation. Apply the last journal
     // record for each lease, irrespective of UUID or DELETE RETURNING order.
     let mut leases = HashMap::new();
-    for (request, device, version, full) in transfers {
-        let (index, sent) = results[&request];
-        let last = leases.entry((device, version)).or_insert((index, false));
+    for transfer in transfers {
+        let (index, sent) = results[&transfer.request_id];
+        let key = (
+            transfer.device_id,
+            transfer.version_id,
+            transfer.abs_family_id,
+        );
+        let last = leases.entry(key).or_insert((index, false));
         if index >= last.0 {
-            *last = (index, full.is_some() && full == sent);
+            *last = (
+                index,
+                transfer.full_bytes.is_some() && transfer.full_bytes == sent,
+            );
         }
     }
-    for ((device, version), (_, complete)) in leases {
+    for ((device, version, family), (_, complete)) in leases {
         if complete {
             sqlx::query(
                 "DELETE FROM download_leases WHERE (user_id,device_id,version_id)=($1,$2,$3)
-                 AND NOT EXISTS (SELECT FROM download_transfers WHERE (user_id,device_id,version_id)=($1,$2,$3))",
-            ).bind(user).bind(device).bind(version).execute(&mut *tx).await?;
+                 AND abs_family_id IS NOT DISTINCT FROM $4
+                 AND NOT EXISTS (SELECT FROM download_transfers WHERE (user_id,device_id,version_id)=($1,$2,$3)
+                     AND abs_family_id IS NOT DISTINCT FROM $4)",
+            ).bind(user).bind(device).bind(version).bind(family).execute(&mut *tx).await?;
         } else {
             sqlx::query(
                 "UPDATE download_leases SET expires_at=clock_timestamp()+make_interval(secs=>s.download_seconds)
-                 FROM account_limits($1) s WHERE (user_id,device_id,version_id)=($1,$2,$3)",
-            ).bind(user).bind(device).bind(version).execute(&mut *tx).await?;
+                 FROM account_limits($1) s WHERE (user_id,device_id,version_id)=($1,$2,$3)
+                   AND abs_family_id IS NOT DISTINCT FROM $4",
+            ).bind(user).bind(device).bind(version).bind(family).execute(&mut *tx).await?;
         }
     }
     tx.commit().await?;

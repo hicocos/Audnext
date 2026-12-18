@@ -433,6 +433,9 @@ pub(crate) async fn create_session(
                 playback_mode,playback_hls,playback_mp4,media_channel)
             VALUES($1,$2,$3,$4,$5,$6,$7,$8,now()+interval '2 hours',now()+interval '30 days',$9,$8,$10,$11,$12,$13)
             RETURNING *
+         ), abs_owner AS (
+            INSERT INTO abs_playback_logins(session_id,family_id)
+            SELECT session_id,$14 FROM created WHERE media_channel='audiobookshelf'
          ), initialized AS (
             INSERT INTO playback_branch_progress(session_id,base_revision,last_position)
             SELECT session_id,initial_base_revision,start_position FROM created
@@ -448,13 +451,13 @@ pub(crate) async fn create_session(
     .bind(options.session_id).bind(Uuid::new_v4()).bind(principal.user_id).bind(principal.device_id)
     .bind(item).bind(position.media_version_id).bind(revision).bind(Json(position))
     .bind(options.target).bind(options.mode).bind(options.hls).bind(options.mp4).bind(options.channel)
+    .bind(principal.family_id)
     .fetch_optional(conn).await?.ok_or(Error::Missing)
 }
 
 pub async fn session(
     conn: &mut PgConnection,
-    user: Uuid,
-    device: Uuid,
+    principal: &Principal,
     id: Uuid,
     branch: bool,
     lock: bool,
@@ -469,11 +472,15 @@ pub async fn session(
             ELSE 'active' END AS state
          FROM playback_sessions s JOIN playback_branch_progress p USING(session_id) JOIN catalog_items i USING(item_id)
          JOIN library_grants g ON g.library_id=i.library_id AND g.user_id=s.user_id AND g.can_read
-         WHERE s.user_id=$1 AND s.device_id=$2 AND s.{key}=$3 AND NOT i.hidden AND COALESCE(g.can_play,true){locking}"
+         WHERE s.user_id=$1 AND s.device_id=$2 AND s.{key}=$3 AND NOT i.hidden AND COALESCE(g.can_play,true)
+           AND (s.media_channel IS DISTINCT FROM 'audiobookshelf' OR EXISTS (
+               SELECT FROM abs_playback_logins a WHERE a.session_id=s.session_id AND a.family_id=$4
+           )){locking}"
     ))
-    .bind(user)
-    .bind(device)
+    .bind(principal.user_id)
+    .bind(principal.device_id)
     .bind(id)
+    .bind(principal.family_id)
     .fetch_optional(conn)
     .await?
     .ok_or(Error::Missing)

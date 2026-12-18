@@ -596,6 +596,11 @@ impl Problem {
             Self::Number(code, _, _) | Self::Related(code, _, _) => {
                 (S::CONFLICT, code, "当前状态与请求冲突")
             }
+            Self::Quota("devices", ..) => (
+                S::TOO_MANY_REQUESTS,
+                "QUOTA_EXCEEDED",
+                "设备名额已满，请在网页端「我的 → 设备安全」撤销不用的设备后重试",
+            ),
             Self::Quota(..) => (S::TOO_MANY_REQUESTS, "QUOTA_EXCEEDED", "当前用量已达上限"),
             Self::Range(_) => (
                 S::RANGE_NOT_SATISFIABLE,

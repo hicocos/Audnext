@@ -157,16 +157,7 @@ pub(super) async fn receipt(
     let id = path_id(path)?;
     let (mut conn, principal, _) = api.authenticate(&headers, false, false).await?;
     if let Some((session, _, value)) = saved(&mut conn, principal.user_id, id).await? {
-        match store::session(
-            &mut conn,
-            principal.user_id,
-            principal.device_id,
-            session,
-            false,
-            false,
-        )
-        .await
-        {
+        match store::session(&mut conn, &principal, session, false, false).await {
             Ok(_) => return Ok(Json(value.0)),
             Err(pg::Error::Missing) => {} // Retention may have run between the reads.
             Err(error) => return Err(error.into()),
@@ -268,16 +259,7 @@ async fn apply(
     batch: &Batch,
     raw: &Value,
 ) -> Result<Value, Problem> {
-    let session = match store::session(
-        conn,
-        principal.user_id,
-        principal.device_id,
-        batch.branch_id,
-        true,
-        false,
-    )
-    .await
-    {
+    let session = match store::session(conn, principal, batch.branch_id, true, false).await {
         Ok(session) => session,
         Err(pg::Error::Missing) => {
             return Err(archived(conn, principal, batch.batch_id)
@@ -289,15 +271,7 @@ async fn apply(
     user_lock(conn, principal.user_id).await?;
     let digest = catalog::digest(raw);
     if let Some((id, old, value)) = saved(conn, principal.user_id, batch.batch_id).await? {
-        store::session(
-            conn,
-            principal.user_id,
-            principal.device_id,
-            id,
-            false,
-            false,
-        )
-        .await?;
+        store::session(conn, principal, id, false, false).await?;
         if digest != old {
             return Err(conflict_code(
                 "BATCH_KEY_REUSED",
@@ -317,15 +291,7 @@ async fn apply(
     if batch.events.len() > limit as usize {
         return Err(pg::Error::Quota("sync_batch", limit.into(), 1).into());
     }
-    let session = store::session(
-        conn,
-        principal.user_id,
-        principal.device_id,
-        session.session_id,
-        false,
-        false,
-    )
-    .await?;
+    let session = store::session(conn, principal, session.session_id, false, false).await?;
     if !batch.events.iter().all(|event| event.matches(&session)) {
         return Err(Problem::InvalidFields);
     }

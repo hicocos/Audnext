@@ -14,13 +14,19 @@
 curl --fail --silent --show-error https://books.example.org/abs/status
 ```
 
-每次登录登记一个设备，占用读者的设备名额。停用插件会撤销兼容凭据并结束兼容播放会话，重新启用后须重新登录。
+同一账号的同一安装实例可重复登录，只占一个设备名额。停用插件会撤销兼容凭据并结束兼容播放会话，重新启用后须重新登录。
 
 ## 登录和浏览
 
 开启 Telegram 强制绑定的站点，读者首次使用前需要在网站完成绑定。遇到 `TELEGRAM_BINDING_REQUIRED` 时先在网页绑定，再用已有账号登录兼容客户端。
 
 `POST /abs/login` 发送 `{"username":"reader","password":"replace-with-reader-password"}`，请求头带 `Content-Type: application/json` 和 `x-return-tokens: true`。取响应里的 `user.accessToken`、`user.refreshToken`。需要登录验证的站点还须按[极验流程](api.md#登录刷新与退出)提交 `geetest`。
+
+客户端首次安装时生成并保存一个随机 UUID。每次密码登录都把它放在 `X-Device-Id` 头或 JSON 的 `deviceId` 字段，重试、切换网络和升级后继续使用原值。也兼容 `X-ABS-Device-Id`、`device_id` 和 `deviceInfo.deviceId`。同时传多个值时各值须一致，去掉首尾空白后为 1 至 256 个 UTF-8 字节。请勿使用硬件序列号、机型或所有安装共享的固定字符串。安装 ID 只用于匹配已验证账号下的设备，不能用它访问书库。同一安装 ID 占用一个名额，退出该安装会使它的所有登录失效。
+
+没有安装 ID 时，服务器可用 `__Secure-audnext-abs-device` Cookie 或原有的 ABS 凭据匹配已登记的设备。Cookie 只发往 `/abs/login`，不能用于登录或读取书库。没有可用标识的 ABS 客户端，**同一账号合计占用一个共享设备名额**。不限制重登间隔，换网络、换客户端或重启服务都不会增加共享名额。不同账号分别计数，网页端和有安装 ID 的设备各自计数。
+
+同一共享名额下，每次密码登录都获得独立的访问和刷新令牌。播放、进度上报和下载续传要使用发起操作的登录，令牌刷新后仍是同一次登录。一个 App 退出不影响其他登录，最后一次有效登录退出后释放名额。网页「我的 → 设备安全」撤销「Audiobookshelf（共享名额）」会结束该账号全部无标识 ABS 登录。播放和下载继续分别受账号并发上限约束。客户端应优先串行调用 `POST /abs/auth/refresh` 并保存返回的两枚新令牌。
 
 | 操作 | 请求与结果 |
 | --- | --- |
@@ -30,7 +36,7 @@ curl --fail --silent --show-error https://books.example.org/abs/status
 | 搜索 | `GET /abs/api/libraries/{id}/search?q=科幻&limit=10`，对关键词做 URL 编码。`limit` 分别限制各组结果 |
 | 详情与封面 | `GET /abs/api/items/{id}`，有 `media.coverPath` 时按下文拼接，并附访问凭据 |
 | 刷新 | `POST /abs/auth/refresh`，空正文，传 `x-refresh-token: <user.refreshToken>`。成功后同时替换两枚凭据 |
-| 退出 | `POST /abs/logout`，空正文。依次优先使用刷新请求头、刷新 Cookie、访问 Bearer，撤销当前兼容设备 |
+| 退出 | `POST /abs/logout`，空正文。依次优先使用刷新请求头、刷新 Cookie、访问 Bearer，退出当前登录。有安装 ID 时撤销该安装 |
 
 默认登录方式把刷新凭据写到 `refresh_token` Cookie，JSON 中 `user.refreshToken` 为 `null`。使用 Cookie 刷新或退出时需要精确同源的 `Origin`。受保护的 GET、HEAD 缺少 Authorization 时也兼容单个 `token` 查询参数。优先使用请求头，避免令牌进入 URL 和日志。
 
@@ -59,13 +65,13 @@ curl --fail --silent --show-error https://books.example.org/abs/status
 
 从书目详情的 `media.audioFiles[].ino` 或 `libraryFiles[].ino` 取音轨标识，使用 `GET /abs/api/items/{id}/file/{ino}/download`。`id` 是书目 ID，`ino` 是当前版本的音轨 UUID。不要用轨序号或本地文件路径。可用 `HEAD /abs/api/items/{id}/file/{ino}/download` 查看长度和 ETag，再用单段 Range 和 If-Range 续传。完整下载返回 200，部分下载返回 206。
 
-访问 `GET /abs/api/items/{id}/file/{ino}` 时，同设备的有效直放会话可以读取该版本的音轨。没有对应会话时，按下载权限和名额处理。
+访问 `GET /abs/api/items/{id}/file/{ino}` 时，同一次登录的有效直放会话可以读取该版本的音轨。没有对应会话时，按下载权限和名额处理。
 
 `GET /abs/api/items/{id}/download` 返回单个音频文件或多轨 ZIP。`GET /abs/api/libraries/{id}/download?ids=书目UUID,书目UUID` 返回同库多书 ZIP，按书分别占用名额，遇无权书目整批拒绝。ZIP 在线生成，仅含授权音轨，支持 HEAD 查询长度，下载时请使用完整 GET。
 
 ## 播放与上报进度
 
-使用登录时的同一个 HTTPS 地址。会话控制和返回的音轨地址都需要当前设备的兼容访问凭据。书库需要允许收听，站点媒体策略也要允许 `audiobookshelf`。向 `POST /abs/api/items/{id}/play` 发送播放器实际支持的 MIME 类型。
+使用登录时的同一个 HTTPS 地址。会话控制和返回的音轨地址都需要发起播放时的兼容登录凭据。书库需要允许收听，站点媒体策略也要允许 `audiobookshelf`。向 `POST /abs/api/items/{id}/play` 发送播放器实际支持的 MIME 类型。
 
 ```json
 {"supportedMimeTypes":["audio/mpeg","audio/mp4"],"mediaPlayer":"example-player"}
@@ -101,7 +107,7 @@ ABS 播放时间用**整书秒数**。第二轨从 60 秒开始，轨内已经�
 - `GET /abs/api/me/progress/{id}/remove-from-continue-listening` 隐藏单本，单本 PATCH 可设 `hideFromContinueListening: false` 恢复。系列使用 `GET /abs/api/me/series/{id}/remove-from-continue-listening` 或 `readd-to-continue-listening`。这些 GET 会更新个人设置，勿自动预取。
 - `POST /abs/api/session/local` 上传一个离线会话，成功返回 200 空正文。`POST /abs/api/session/local-all` 接收 `{"sessions":[…]}`，逐条查看 `results[].success` 和 `progressSynced`。两种批量写入均受读者同步条数上限约束。单条至少提供稳定的 `id`、`libraryItemId`、`updatedAt` 和 `currentTime`。起止时间用 Unix 毫秒，`timeListening` 是会话累计听时秒数。重复同步不会重复累计，旧记录不会覆盖较新的进度。离线听时只参与个人统计。
 - `GET /abs/api/me/listening-sessions` 和 `GET /abs/api/me/item/listening-sessions/{id}` 支持 `page` 和 `itemsPerPage`。用 `GET /abs/api/me/listening-stats` 和 `GET /abs/api/me/stats/year/{year}` 查看个人汇总及年度情况，按 UTC 统计。
-- `GET /abs/api/me/sessions` 只显示本人兼容会话，`DELETE /abs/api/me/sessions/{id}` 撤销相应设备。向 `PATCH /abs/api/me/password` 提交 `password` 和 `newPassword`。旧凭据全部失效。携带同设备的有效 `x-refresh-token` 时，保存返回的 `user.accessToken` 和 `user.refreshToken`。Cookie 模式使用新的刷新 Cookie，未提交刷新凭据时需要重新登录。
+- `GET /abs/api/me/sessions` 只显示本人兼容会话，`DELETE /abs/api/me/sessions/{id}` 撤销指定登录。共享名额下每次登录单独列出，带安装 ID 的设备按安装列出。向 `PATCH /abs/api/me/password` 提交 `password` 和 `newPassword`。旧凭据全部失效。携带同一登录的有效 `x-refresh-token` 时，保存返回的 `user.accessToken` 和 `user.refreshToken`。Cookie 模式使用新的刷新 Cookie，未提交刷新凭据时需要重新登录。
 
 ## 兼容范围与排查
 
@@ -109,9 +115,10 @@ ABS 播放时间用**整书秒数**。第二轨从 60 秒开始，轨内已经�
 | --- | --- |
 | `404 NOT_FOUND` | 检查地址是否保留 `/abs`、插件是否启用、书目是否仍可见及音轨是否属于当前版本。接口不存在时也会返回同一提示 |
 | 下载返回 403 或 429 | 403 时检查目标书库的下载权限和媒体策略。429 时按 Retry-After 等待下载名额 |
+| 登录返回 429 | `details.reason=devices` 表示设备名额用完，可用已有刷新令牌续期，或在网页「我的 → 设备安全」撤销不用的设备。`authentication_rate` 表示重试过密，按 Retry-After 等待后再试 |
 | 登录成功但封面为空 | 检查 `coverPath` 是否为空，是否保留 `/abs`，图片加载器是否附加了兼容访问凭据 |
 | 可浏览、无法起播 | 检查播放授权、同时播放数量、媒体策略和音频格式。确保客户端保留了地址里的 `/abs`，且使用了本次播放的会话 ID |
 | `409 DIRECT_UNSUPPORTED` | 取消强制直放，提交播放器支持的 MIME 类型 |
-| 登录后频繁掉线 | 检查刷新后是否替换了两枚令牌，以及是否误用原生凭据。优先刷新，避免每次启动都登记新设备 |
+| 登录后频繁掉线 | 检查刷新后是否替换了两枚令牌，以及是否误用原生凭据。优先刷新，避免反复创建登录会话 |
 
 支持有声书目录、个性化书架、搜索、作者详情、封面、个人进度、书签、播放列表、直放、HLS 转码、离线记录和授权下载。播客、电子书、上传、上游管理接口及 Socket.IO 超出兼容范围。完整字段见 [ABS OpenAPI](../../api/audiobookshelf.openapi.json)，导入工具时 `servers.url` 已包含 `/abs`。

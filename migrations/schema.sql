@@ -3391,3 +3391,89 @@ CREATE TRIGGER completion_stamp BEFORE INSERT OR UPDATE OF completed ON user_com
 -- reports its completion once; the observer releases all of them together.
 ALTER TABLE download_transfers DROP CONSTRAINT download_transfers_pkey,
     ADD PRIMARY KEY (request_id,version_id);
+-- migration: 0062_abs_devices
+-- Never infer an installation for existing devices. An active ABS installation
+-- belongs to one account and can be registered again after explicit revocation.
+ALTER TABLE devices
+    ADD COLUMN abs_installation bytea,
+    ADD COLUMN abs_login_burst bytea,
+    ADD CONSTRAINT abs_device_keys CHECK (
+        (abs_installation IS NULL AND abs_login_burst IS NULL) OR
+        (plugin_id IS NOT DISTINCT FROM 'audiobookshelf' AND
+         num_nonnulls(abs_installation,abs_login_burst)=1 AND
+         octet_length(coalesce(abs_installation,abs_login_burst))=32)
+    );
+CREATE UNIQUE INDEX devices_active_abs_installation ON devices(user_id,abs_installation)
+    WHERE abs_installation IS NOT NULL AND revoked_at IS NULL;
+-- migration: 0063_abs_shared_slot
+-- A registration is a quota unit. An ABS login (including all its refreshes)
+-- owns its own playback sessions, even when several logins share one slot.
+CREATE TABLE abs_playback_logins (
+    session_id uuid NOT NULL REFERENCES playback_sessions ON DELETE CASCADE,
+    family_id uuid NOT NULL REFERENCES credential_families ON DELETE CASCADE,
+    PRIMARY KEY(session_id,family_id)
+);
+CREATE INDEX abs_playback_by_login ON abs_playback_logins(family_id,session_id);
+
+-- Capture the old device boundaries before consolidating. Older releases
+-- allowed all live logins on that exact device to use its player tickets.
+INSERT INTO abs_playback_logins(session_id,family_id)
+    SELECT s.session_id,f.family_id
+    FROM playback_sessions s JOIN devices d ON d.device_id=s.device_id AND d.user_id=s.user_id
+    JOIN credential_families f ON f.device_id=d.device_id
+    WHERE s.media_channel='audiobookshelf' AND NOT s.closed
+      AND d.plugin_id='audiobookshelf' AND d.revoked_at IS NULL
+      AND f.revoked_at IS NULL AND f.expires_at>statement_timestamp();
+
+-- Retain one registration per account. Keep device history, closed plays,
+-- receipts and credentials. Move open plays before the device revocation
+-- trigger runs so upgrading never closes them or changes their tickets.
+CREATE TEMP TABLE abs_slot_merges ON COMMIT DROP AS
+    SELECT device_id,first_value(device_id) OVER (
+        PARTITION BY user_id ORDER BY created_at DESC,device_id
+    ) AS slot_id
+    FROM devices WHERE plugin_id='audiobookshelf' AND abs_installation IS NULL
+      AND revoked_at IS NULL;
+
+UPDATE credential_families f SET device_id=m.slot_id
+    FROM abs_slot_merges m WHERE f.device_id=m.device_id AND m.device_id<>m.slot_id
+      AND f.revoked_at IS NULL;
+UPDATE playback_sessions s SET device_id=m.slot_id
+    FROM abs_slot_merges m WHERE s.device_id=m.device_id AND m.device_id<>m.slot_id
+      AND s.media_channel='audiobookshelf' AND NOT s.closed;
+UPDATE devices d SET revoked_at=clock_timestamp()
+    FROM abs_slot_merges m WHERE d.device_id=m.device_id AND m.device_id<>m.slot_id;
+UPDATE devices SET name='Audiobookshelf（共享名额）'
+    WHERE plugin_id='audiobookshelf' AND abs_installation IS NULL
+      AND revoked_at IS NULL AND name='Audiobookshelf';
+CREATE UNIQUE INDEX devices_active_abs_shared ON devices(user_id)
+    WHERE plugin_id='audiobookshelf' AND abs_installation IS NULL AND revoked_at IS NULL;
+
+-- Requests for the same book can resume a reservation only within the same
+-- login on a shared device. Native and identified devices retain one key.
+ALTER TABLE download_leases
+    ADD COLUMN abs_family_id uuid REFERENCES credential_families ON DELETE CASCADE,
+    DROP CONSTRAINT download_leases_pkey,
+    ADD UNIQUE NULLS NOT DISTINCT (user_id,device_id,version_id,abs_family_id);
+ALTER TABLE download_transfers ADD COLUMN abs_family_id uuid;
+CREATE OR REPLACE VIEW active_account_downloads AS
+    SELECT user_id,device_id,version_id,abs_family_id FROM download_leases WHERE expires_at>statement_timestamp()
+    UNION
+    SELECT user_id,device_id,version_id,abs_family_id FROM download_transfers;
+
+CREATE OR REPLACE FUNCTION expire_account_resources() RETURNS void
+LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog, public AS $$
+    DELETE FROM account_exports WHERE export_id IN
+        (SELECT export_id FROM account_exports WHERE expires_at<statement_timestamp() LIMIT 50 FOR UPDATE SKIP LOCKED);
+    DELETE FROM download_leases WHERE ctid IN
+        (SELECT l.ctid FROM download_leases l
+         WHERE l.expires_at<statement_timestamp()
+           AND NOT EXISTS (SELECT FROM download_transfers t
+                           WHERE (t.user_id,t.device_id,t.version_id)=(l.user_id,l.device_id,l.version_id)
+                             AND t.abs_family_id IS NOT DISTINCT FROM l.abs_family_id)
+         LIMIT 100 FOR UPDATE SKIP LOCKED);
+    DELETE FROM account_events WHERE event_id IN
+        (SELECT event_id FROM account_events WHERE occurred_at<statement_timestamp()-interval '180 days' LIMIT 200 FOR UPDATE SKIP LOCKED);
+    DELETE FROM account_tokens WHERE token_hash IN
+        (SELECT token_hash FROM account_tokens WHERE expires_at<statement_timestamp() LIMIT 100 FOR UPDATE SKIP LOCKED);
+$$;

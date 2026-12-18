@@ -590,15 +590,7 @@ pub(super) async fn load(
     id: Uuid,
     lock: bool,
 ) -> Result<Session, Problem> {
-    Ok(store::session(
-        conn,
-        principal.user_id,
-        principal.device_id,
-        id,
-        false,
-        lock,
-    )
-    .await?)
+    Ok(store::session(conn, principal, id, false, lock).await?)
 }
 
 async fn read(

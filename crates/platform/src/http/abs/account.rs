@@ -49,12 +49,8 @@ impl Paging {
         let limit = self.limit();
         json!({"page":self.page,"itemsPerPage":limit,"total":total,"numPages":total.div_ceil(limit),"sessions":items})
     }
-
-    pub fn page(&self, items: Vec<Value>) -> Value {
-        let total = items.len();
-        self.envelope(total, self.slice(&items).to_vec())
-    }
 }
+
 async fn sessions(
     State(api): State<Api>,
     Extension(p): Extension<Principal>,
@@ -62,16 +58,38 @@ async fn sessions(
 ) -> Result<Json<Value>, Problem> {
     let Query(q) = q.map_err(|_| Problem::Invalid)?;
     let mut conn = api.runtime.pg().acquire().await?;
-    let rows=sqlx::query_scalar(
-        "SELECT jsonb_build_object('id',f.family_id,'createdAt',floor(extract(epoch from f.created_at)*1000),
-              'updatedAt',floor(extract(epoch from c.issued_at)*1000),'current',f.family_id=$2,
-              'ipAddress',null,'userAgent',d.name,'deviceInfo',jsonb_build_object('device',d.name))
-         FROM credential_families f JOIN devices d USING(device_id) JOIN credentials c USING(family_id)
-         WHERE d.user_id=$1 AND d.plugin_id='audiobookshelf' AND d.revoked_at IS NULL AND d.removed_at IS NULL
-           AND f.revoked_at IS NULL AND f.expires_at>statement_timestamp() AND c.consumed_at IS NULL
-         ORDER BY c.issued_at DESC,f.family_id",
-    ).bind(p.user_id).bind(p.family_id).fetch_all(&mut *conn).await.map_err(pg::Error::from)?;
-    Ok(Json(q.page(rows)))
+    // Identified installations support device-wide logout. On the shared
+    // slot each login must be visible and independently revocable.
+    let limit = q.limit() as i64;
+    let offset = i64::from(q.page).saturating_mul(limit);
+    let (total, rows): (i64, Vec<Value>) = sqlx::query_as(
+        "WITH logins AS (
+           SELECT DISTINCT ON (d.device_id,CASE WHEN d.abs_installation IS NULL THEN f.family_id END)
+             d.name, f.family_id, c.issued_at,
+             CASE WHEN d.abs_installation IS NULL THEN f.created_at ELSE d.created_at END AS created_at,
+             CASE WHEN d.abs_installation IS NULL THEN f.family_id=$3 ELSE d.device_id=$2 END AS is_current
+           FROM devices d JOIN credential_families f USING(device_id) JOIN credentials c USING(family_id)
+           WHERE d.user_id=$1 AND d.plugin_id='audiobookshelf' AND d.revoked_at IS NULL AND d.removed_at IS NULL
+             AND f.revoked_at IS NULL AND f.expires_at>statement_timestamp() AND c.consumed_at IS NULL
+           ORDER BY d.device_id,CASE WHEN d.abs_installation IS NULL THEN f.family_id END,
+                    c.issued_at DESC,f.family_id
+         )
+         SELECT (SELECT count(*) FROM logins),ARRAY(
+            SELECT jsonb_build_object('id',family_id,'createdAt',floor(extract(epoch from created_at)*1000),
+                'updatedAt',floor(extract(epoch from issued_at)*1000),'current',is_current,
+                'ipAddress',null,'userAgent',name,'deviceInfo',jsonb_build_object('device',name))
+            FROM logins ORDER BY issued_at DESC,family_id LIMIT $4 OFFSET $5
+         )",
+    )
+    .bind(p.user_id)
+    .bind(p.device_id)
+    .bind(p.family_id)
+    .bind(limit)
+    .bind(offset)
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(pg::Error::from)?;
+    Ok(Json(q.envelope(total as usize, rows)))
 }
 
 async fn revoke(
@@ -84,18 +102,7 @@ async fn revoke(
     let mut conn = api.runtime.pg().acquire().await?;
     let mut tx = conn.begin().await.map_err(pg::Error::from)?;
     api.lock_write(&mut tx, &headers, &p).await?;
-    let device = sqlx::query_scalar(
-        "SELECT d.device_id FROM credential_families f JOIN devices d USING(device_id)
-          WHERE f.family_id=$1 AND d.user_id=$2 AND d.plugin_id='audiobookshelf'
-            AND f.revoked_at IS NULL AND d.revoked_at IS NULL AND d.removed_at IS NULL",
-    )
-    .bind(id)
-    .bind(p.user_id)
-    .fetch_optional(&mut *tx)
-    .await
-    .map_err(pg::Error::from)?
-    .ok_or(Problem::Missing)?;
-    identity::revoke(&mut tx, p.user_id, device).await?;
+    identity::revoke_abs_login(&mut tx, p.user_id, id).await?;
     tx.commit().await.map_err(pg::Error::from)?;
     Ok(StatusCode::OK)
 }
@@ -117,8 +124,8 @@ async fn password(
     let refresh = refresh_credential(&api, &headers)?;
     if let Some((credential, _)) = &refresh {
         let mut conn = api.runtime.pg().acquire().await?;
-        let pair = identity::abs_refresh_device(&mut conn, credential).await?;
-        if pair != (principal.user_id, principal.device_id) {
+        let pair = identity::abs_refresh_login(&mut conn, credential).await?;
+        if pair != (principal.user_id, principal.device_id, principal.family_id) {
             return Err(Problem::Unauthorized);
         }
     }

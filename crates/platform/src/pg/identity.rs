@@ -231,15 +231,21 @@ pub(crate) async fn authenticate(
 /// Resolve a player's short-lived ticket only for the device that
 /// opened this ABS session. Audio still goes through the same playback,
 /// library grant, policy and source checks as a bearer-authenticated track.
-pub(crate) async fn abs_player(conn: &mut PgConnection, session: Uuid) -> Result<Principal, Error> {
+pub(crate) async fn abs_player(
+    conn: &mut PgConnection,
+    session: Uuid,
+    family: Option<Uuid>,
+) -> Result<Principal, Error> {
     sqlx::query_as(
         "SELECT u.user_id, f.family_id, d.device_id, u.is_operator, u.membership_expires_at
          FROM playback_sessions s
          JOIN devices d ON d.device_id=s.device_id AND d.user_id=s.user_id
-         JOIN credential_families f ON f.device_id=d.device_id
+         JOIN abs_playback_logins a ON a.session_id=s.session_id
+         JOIN credential_families f ON f.family_id=a.family_id AND f.device_id=d.device_id
          JOIN users u ON u.user_id=d.user_id
          JOIN builtin_plugins b ON b.id=d.plugin_id AND b.enabled
-         WHERE s.session_id=$1 AND s.media_channel=$2 AND (s.playback_mode='direct' OR (s.playback_mode='transcode' AND s.playback_hls))
+         WHERE s.session_id=$1 AND s.media_channel=$2 AND ($3::uuid IS NULL OR f.family_id=$3)
+           AND (s.playback_mode='direct' OR (s.playback_mode='transcode' AND s.playback_hls))
            AND NOT s.closed AND s.active_until>statement_timestamp() AND s.sync_deadline_at>statement_timestamp()
            AND d.plugin_id=$2 AND d.revoked_at IS NULL AND d.removed_at IS NULL
            AND f.transport='bearer' AND f.revoked_at IS NULL AND f.expires_at>statement_timestamp()
@@ -249,14 +255,62 @@ pub(crate) async fn abs_player(conn: &mut PgConnection, session: Uuid) -> Result
     )
     .bind(session)
     .bind(plugins::AUDIOBOOKSHELF)
+    .bind(family)
     .fetch_optional(conn)
     .await?
     .ok_or(Error::Missing)
 }
 
+/// These hints are only considered after password verification, while holding
+/// the account lock. None is a replacement for a credential.
+#[derive(Clone, Copy)]
+pub(crate) enum AbsDevice {
+    Installation([u8; 32]),
+    Remembered(Uuid),
+    Refresh([u8; 32]),
+    Access([u8; 32]),
+    Shared,
+}
+
+impl AbsDevice {
+    async fn resolve(self, conn: &mut PgConnection, user: Uuid) -> Result<Option<Uuid>, Error> {
+        let query = match self {
+            Self::Installation(key) => sqlx::query_scalar(
+                "SELECT device_id FROM devices WHERE user_id=$1 AND plugin_id='audiobookshelf'
+                   AND revoked_at IS NULL AND removed_at IS NULL AND abs_installation=$2",
+            )
+            .bind(user)
+            .bind(key.to_vec()),
+            Self::Remembered(id) => sqlx::query_scalar(
+                "SELECT device_id FROM devices WHERE user_id=$1 AND plugin_id='audiobookshelf'
+                   AND revoked_at IS NULL AND removed_at IS NULL AND device_id=$2",
+            )
+            .bind(user)
+            .bind(id),
+            Self::Refresh(hash) | Self::Access(hash) => sqlx::query_scalar(
+                "SELECT d.device_id FROM credentials c JOIN credential_families f USING(family_id)
+                 JOIN devices d USING(device_id)
+                 WHERE d.user_id=$1 AND d.plugin_id='audiobookshelf' AND d.revoked_at IS NULL
+                   AND d.removed_at IS NULL AND c.consumed_at IS NULL AND f.revoked_at IS NULL
+                   AND f.expires_at>statement_timestamp() AND f.transport='bearer'
+                   AND (($3 AND c.refresh_hash=$2) OR (NOT $3 AND c.access_hash=$2))",
+            )
+            .bind(user)
+            .bind(hash.to_vec())
+            .bind(matches!(self, Self::Refresh(_))),
+            Self::Shared => sqlx::query_scalar(
+                "SELECT device_id FROM devices WHERE user_id=$1 AND plugin_id='audiobookshelf'
+                   AND revoked_at IS NULL AND removed_at IS NULL AND abs_installation IS NULL",
+            )
+            .bind(user),
+        };
+        Ok(query.fetch_optional(conn).await?)
+    }
+}
+
 pub(crate) enum SignInChannel {
     Native(Transport),
-    Audiobookshelf,
+    Audiobookshelf(AbsDevice),
 }
 
 pub(crate) struct SignIn<'a> {
@@ -272,7 +326,7 @@ pub(crate) struct SignIn<'a> {
 pub(crate) async fn login(conn: &mut PgConnection, input: SignIn<'_>) -> Result<Issued, Error> {
     let SignIn {
         account,
-        device_id,
+        mut device_id,
         device_name,
         channel,
         telegram,
@@ -281,9 +335,9 @@ pub(crate) async fn login(conn: &mut PgConnection, input: SignIn<'_>) -> Result<
     } = input;
     let user = account.user_id;
     let mut tx = conn.begin().await?;
-    let kind = match channel {
-        SignInChannel::Native(transport) => CredentialKind::Standard(transport),
-        SignInChannel::Audiobookshelf => CredentialKind::Audiobookshelf,
+    let (kind, abs_device) = match channel {
+        SignInChannel::Native(transport) => (CredentialKind::Standard(transport), None),
+        SignInChannel::Audiobookshelf(hint) => (CredentialKind::Audiobookshelf, Some(hint)),
     };
     let transport = kind.transport();
     let plugin = kind.plugin();
@@ -320,6 +374,21 @@ pub(crate) async fn login(conn: &mut PgConnection, input: SignIn<'_>) -> Result<
         }
         return Err(Error::MembershipExpired);
     }
+    if device_id.is_none()
+        && let Some(hint) = abs_device
+    {
+        device_id = hint.resolve(&mut tx, user).await?;
+        // An invalidated cookie or token can no longer select its old device.
+        // The verified password login uses the account's shared ABS slot.
+        if device_id.is_none()
+            && matches!(
+                hint,
+                AbsDevice::Remembered(_) | AbsDevice::Access(_) | AbsDevice::Refresh(_)
+            )
+        {
+            device_id = AbsDevice::Shared.resolve(&mut tx, user).await?;
+        }
+    }
     let device: Device = if let Some(id) = device_id {
         let mut existing: Device = sqlx::query_as(
             "SELECT device_id, name, created_at, revoked_at FROM devices
@@ -347,19 +416,58 @@ pub(crate) async fn login(conn: &mut PgConnection, input: SignIn<'_>) -> Result<
         }
         existing
     } else {
+        // ABS registrations cannot be resumed once all their refresh
+        // families are dead. Do not mistake a 15-minute access expiry for
+        // the end of a session, or disturb a live stream or transfer.
+        if plugin.is_some() {
+            sqlx::query(
+                "WITH expired AS (
+                   UPDATE devices d SET revoked_at=clock_timestamp()
+                   WHERE d.user_id=$1 AND d.plugin_id=$2 AND d.revoked_at IS NULL
+                     AND NOT EXISTS (SELECT FROM credential_families f WHERE f.device_id=d.device_id
+                       AND f.revoked_at IS NULL AND f.expires_at>statement_timestamp())
+                     AND NOT EXISTS (SELECT FROM playback_sessions s WHERE s.device_id=d.device_id
+                       AND NOT s.closed AND s.active_until>statement_timestamp())
+                     AND NOT EXISTS (SELECT FROM download_leases l WHERE l.device_id=d.device_id
+                       AND l.expires_at>statement_timestamp())
+                     AND NOT EXISTS (SELECT FROM download_transfers t WHERE t.device_id=d.device_id)
+                   RETURNING d.device_id
+                 )
+                 INSERT INTO account_events(subject,action,details)
+                 SELECT $1,'device_revoked',jsonb_build_object('device_id',device_id,'reason','expired')
+                 FROM expired",
+            )
+            .bind(user)
+            .bind(plugin)
+            .execute(&mut *tx)
+            .await?;
+        }
         let (count, limit): (i64, i32) = sqlx::query_as(
             "SELECT (SELECT count(*) FROM devices WHERE user_id=$1 AND revoked_at IS NULL), device_limit FROM account_limits($1)",
         ).bind(user).fetch_one(&mut *tx).await?;
         if count >= i64::from(limit) {
-            return Err(Error::Quota("devices", limit.into(), 1));
+            // Repeating a password login every second cannot release a slot
+            // and can exhaust the reader's separate login budget.
+            return Err(Error::Quota(
+                "devices",
+                limit.into(),
+                if plugin.is_some() { 60 } else { 1 },
+            ));
         }
+        let (device_name, installation) = match abs_device {
+            Some(AbsDevice::Installation(key)) => (device_name, Some(key)),
+            Some(_) => ("Audiobookshelf（共享名额）", None),
+            None => (device_name, None),
+        };
         sqlx::query_as(
-            "INSERT INTO devices (user_id, name, plugin_id) VALUES ($1, $2, $3)
+            "INSERT INTO devices (user_id, name, plugin_id, abs_installation)
+             VALUES ($1, $2, $3, $4)
              RETURNING device_id, name, created_at, revoked_at",
         )
         .bind(user)
         .bind(device_name)
         .bind(plugin)
+        .bind(installation.as_ref().map(|key| key.as_slice()))
         .fetch_one(&mut *tx)
         .await?
     };
@@ -450,12 +558,12 @@ pub(crate) async fn refresh(
     Ok(issued)
 }
 
-pub(crate) async fn abs_refresh_device(
+pub(crate) async fn abs_refresh_login(
     conn: &mut PgConnection,
     refresh: &Credential,
-) -> Result<(Uuid, Uuid), Error> {
+) -> Result<(Uuid, Uuid, Uuid), Error> {
     sqlx::query_as(
-        "SELECT u.user_id, d.device_id
+        "SELECT u.user_id, d.device_id, f.family_id
          FROM credentials c JOIN credential_families f USING (family_id)
          JOIN devices d USING (device_id) JOIN users u USING (user_id)
          JOIN builtin_plugins p ON p.id=d.plugin_id
@@ -545,6 +653,71 @@ pub async fn logout(conn: &mut PgConnection, principal: &Principal) -> Result<()
     .await?;
     tx.commit().await?;
     Ok(())
+}
+
+/// The caller holds the plugin and account locks. On the shared ABS slot a
+/// refresh family is one login. Only its last logout releases the slot.
+pub(crate) async fn revoke_abs_login(
+    conn: &mut PgConnection,
+    user: Uuid,
+    family: Uuid,
+) -> Result<(), Error> {
+    let (device, shared): (Uuid, bool) = sqlx::query_as(
+        "SELECT d.device_id,d.abs_installation IS NULL FROM credential_families f JOIN devices d USING(device_id)
+         WHERE f.family_id=$1 AND d.user_id=$2 AND d.plugin_id='audiobookshelf' AND f.transport='bearer'
+           AND f.revoked_at IS NULL AND f.expires_at>statement_timestamp()
+           AND d.revoked_at IS NULL AND d.removed_at IS NULL",
+    )
+    .bind(family)
+    .bind(user)
+    .fetch_optional(&mut *conn)
+    .await?
+    .ok_or(Error::Missing)?;
+    if !shared {
+        revoke(conn, user, device).await?;
+        return Ok(());
+    }
+    sqlx::query("UPDATE credential_families SET revoked_at=clock_timestamp() WHERE family_id=$1")
+        .bind(family)
+        .execute(&mut *conn)
+        .await?;
+    let another: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT FROM credential_families WHERE device_id=$1
+                       AND revoked_at IS NULL AND expires_at>statement_timestamp())",
+    )
+    .bind(device)
+    .fetch_one(&mut *conn)
+    .await?;
+    if !another {
+        revoke(conn, user, device).await?;
+        return Ok(());
+    }
+    sqlx::query("DELETE FROM download_leases WHERE device_id=$1 AND abs_family_id=$2")
+        .bind(device)
+        .bind(family)
+        .execute(&mut *conn)
+        .await?;
+    // A player opened before the upgrade may have multiple existing owners.
+    sqlx::query(
+        "UPDATE playback_sessions s SET closed=true,target_id=NULL,target_position=NULL,target_job_id=NULL
+         WHERE s.device_id=$1 AND NOT s.closed AND s.media_channel='audiobookshelf'
+           AND EXISTS (SELECT FROM abs_playback_logins a WHERE a.session_id=s.session_id AND a.family_id=$2)
+           AND NOT EXISTS (SELECT FROM abs_playback_logins a JOIN credential_families f USING(family_id)
+               WHERE a.session_id=s.session_id AND f.device_id=$1 AND f.revoked_at IS NULL
+                 AND f.expires_at>statement_timestamp())",
+    )
+    .bind(device)
+    .bind(family)
+    .execute(&mut *conn)
+    .await?;
+    accounts::audit(
+        conn,
+        Some(user),
+        Some(user),
+        "signed_out",
+        json!({"device_id":device}),
+    )
+    .await
 }
 
 pub async fn revoke(conn: &mut PgConnection, user: Uuid, id: Uuid) -> Result<Device, Error> {

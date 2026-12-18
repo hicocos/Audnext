@@ -33,7 +33,7 @@ async fn authorize(
     id: Uuid,
     lock: bool,
 ) -> Result<Session, Problem> {
-    let active = identity::abs_player(conn, id).await?;
+    let active = identity::abs_player(conn, id, Some(p.family_id)).await?;
     if p.device_id != active.device_id
         || p.user_id != active.user_id
         || p.family_id != active.family_id

@@ -1,6 +1,6 @@
 # 连接 Audiobookshelf 客户端
 
-兼容接口默认关闭，管理员可在「管理后台 → 插件中心」启用「Audiobookshelf 协议兼容层」。在浏览器打开站点 HTTPS 地址加 `/abs`，例如 `https://library.example.org/abs`。点击「复制服务器地址」，在听书 App 里添加 Audiobookshelf 服务器，粘贴地址并使用普通读者账号登录。浏览和播放共用这个地址，无需安装设备证书。管理员账号不能在兼容客户端登录。每次登录登记一个设备，使用该读者的服务期和设备额度。接口关闭时，包括匿名状态探测在内的兼容路由返回 `404`。
+兼容接口默认关闭，管理员可在「管理后台 → 插件中心」启用「Audiobookshelf 协议兼容层」。在浏览器打开站点 HTTPS 地址加 `/abs`，例如 `https://library.example.org/abs`。点击「复制服务器地址」，在听书 App 里添加 Audiobookshelf 服务器，粘贴地址并使用普通读者账号登录。浏览和播放共用这个地址，无需安装设备证书。管理员账号不能在兼容客户端登录。同一账号下，能识别为同一次安装的重复登录只占一个设备名额，使用该读者的服务期和设备额度。接口关闭时，包括匿名状态探测在内的兼容路由返回 `404`。
 
 启用[Telegram 强制绑定](../telegram.md)的站点，读者须先在网站完成绑定，再登录兼容客户端。
 
@@ -25,11 +25,19 @@
 
 文件列表优先显示音轨标题和格式后缀，如 `0001 礼物.m4a`。一轨对应一章时，重复的 `Chapter 1` 等占位标题会使用对应音轨名。已有的分章名称、位置、书签和播放进度均保留。若 App 仍显示旧名称，重新加载书目详情以更新本地缓存。
 
+## 设备名额
+
+继续使用原来的 `/abs` 地址。提供安装 ID 的 App 按安装计数。没有可识别的安装 ID 时，同一账号的所有 ABS 客户端合计只占 **1 个设备名额**，与登录间隔、网络地址、客户端版本无关。例如一个网页登录和三台无标识 ABS 手机合计占 2 个名额。播放、下载的并发上限仍按账号执行。
+
+共享名额下，各次登录独立续期、退出。最后一个有效登录退出时释放共享名额。在网页「我的 → 设备安全」撤销「Audiobookshelf（共享名额）」会退出所有无标识 ABS 客户端。只想退出一台时，请在对应 App 内退出。详见[客户端接入](../develop/audiobookshelf.md#登录和浏览)。
+
+若 App 显示旧目录、封面空白或提示书库加载失败，先检查 `/abs/login` 的响应。出现 `429` 且 `details.reason` 为 `devices` 时，在网页「我的 → 设备安全」检查有效设备，撤销不再使用的 Audiobookshelf 登记。撤销会使该设备上的兼容会话全部失效，已同步进度和书签会保留。若原因为 `authentication_rate`，请停止反复刷新，按 Retry-After 等待。
+
 ## 登录和浏览
 
 `POST /abs/login` 接收 `username` 和 `password`。响应始终在 `user.accessToken` 返回访问令牌。为兼容旧版客户端，登录和刷新时 `user.token` 返回同一枚短期令牌。带 `x-return-tokens: true` 登录时，`user.refreshToken` 包含刷新令牌，随后用 `x-refresh-token` 调用 `POST /abs/auth/refresh`。默认通过 `refresh_token` Cookie 返回刷新令牌，响应中的 `user.refreshToken` 为 `null`。发起基于 Cookie 的刷新和退出时，`Origin` 必须与部署配置完全一致。
 
-每次刷新后使用新令牌。访问令牌默认有效 15 分钟，凭据族默认自登录起有效 30 天。用 `POST /abs/api/authorize` 恢复会话信息，或用 `POST /abs/logout` 撤销当前设备会话。
+每次刷新后使用新令牌。访问令牌默认有效 15 分钟，凭据族默认自登录起有效 30 天。用 `POST /abs/api/authorize` 恢复会话信息，或用 `POST /abs/logout` 退出。带安装 ID 的设备会退出该安装的全部登录，共享名额下只退出当前登录。
 
 以下示例需要设置 `ABS_BASE`（如 `https://library.example.org/abs`），并将 `ABS_USERNAME`、`ABS_PASSWORD` 导出到环境。
 

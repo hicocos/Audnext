@@ -374,10 +374,11 @@ pub(in crate::http) async fn abs_download(
         // Some clients construct a file URL instead of using contentUrl. A
         // direct session only covers this device, item and current edition.
         let live:bool=sqlx::query_scalar(
-            "SELECT EXISTS(SELECT FROM playback_sessions WHERE user_id=$1 AND device_id=$2 AND item_id=$3
+            "SELECT EXISTS(SELECT FROM playback_sessions s JOIN abs_playback_logins a USING(session_id)
+              WHERE s.user_id=$1 AND s.device_id=$2 AND s.item_id=$3 AND a.family_id=$5
               AND version_id=$4 AND media_channel='audiobookshelf' AND playback_mode='direct'
               AND NOT closed AND active_until>clock_timestamp() AND sync_deadline_at>clock_timestamp())")
-            .bind(principal.user_id).bind(principal.device_id).bind(item).bind(version)
+            .bind(principal.user_id).bind(principal.device_id).bind(item).bind(version).bind(principal.family_id)
             .fetch_one(&mut *conn).await.map_err(pg::Error::from)?;
         if live {
             Channel::Audiobookshelf.playback(&mut conn).await?;
@@ -589,14 +590,28 @@ async fn admit(
     }
     media_access::lock(&mut tx).await?;
     client.download(&mut tx).await?;
+    let family = if client == Channel::Audiobookshelf {
+        sqlx::query_scalar::<_, Uuid>(
+            "SELECT $2::uuid FROM devices WHERE device_id=$1 AND plugin_id='audiobookshelf'
+               AND abs_installation IS NULL",
+        )
+        .bind(principal.device_id)
+        .bind(principal.family_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(pg::Error::from)?
+    } else {
+        None
+    };
     // Every book in a ZIP consumes exactly the same reservation as a
     // single-book download. No bytes are handed off on partial admission.
     let (limit, seconds, maintenance, occupied, existing): (i32,i32,bool,i64,i64) = sqlx::query_as(
         "SELECT download_limit,download_seconds,maintenance,
             (SELECT count(*) FROM active_account_downloads WHERE user_id=$1),
-            (SELECT count(*) FROM active_account_downloads WHERE user_id=$1 AND device_id=$2 AND version_id=ANY($3))
+            (SELECT count(*) FROM active_account_downloads WHERE user_id=$1 AND device_id=$2 AND version_id=ANY($3)
+               AND abs_family_id IS NOT DISTINCT FROM $4)
          FROM account_limits($1) CROSS JOIN site_rules",
-    ).bind(principal.user_id).bind(principal.device_id).bind(versions)
+    ).bind(principal.user_id).bind(principal.device_id).bind(versions).bind(family)
         .fetch_one(&mut *tx).await.map_err(pg::Error::from)?;
     for version in versions {
         authorize(&mut tx, principal.user_id, *version, None, Some(client)).await?;
@@ -611,9 +626,9 @@ async fn admit(
         }
     }
     sqlx::query(
-        "INSERT INTO download_leases(user_id,device_id,version_id,expires_at,media_channel)
-        SELECT $1,$2,v,statement_timestamp()+make_interval(secs=>$4),$5 FROM unnest($3::uuid[]) v
-        ON CONFLICT(user_id,device_id,version_id) DO UPDATE SET
+        "INSERT INTO download_leases(user_id,device_id,version_id,expires_at,media_channel,abs_family_id)
+        SELECT $1,$2,v,statement_timestamp()+make_interval(secs=>$4),$5,$6 FROM unnest($3::uuid[]) v
+        ON CONFLICT(user_id,device_id,version_id,abs_family_id) DO UPDATE SET
             expires_at=excluded.expires_at,media_channel=excluded.media_channel",
     )
     .bind(principal.user_id)
@@ -621,14 +636,15 @@ async fn admit(
     .bind(versions)
     .bind(f64::from(seconds))
     .bind(client.name())
+    .bind(family)
     .execute(&mut *tx)
     .await
     .map_err(pg::Error::from)?;
     sqlx::query(
-        "INSERT INTO download_transfers(request_id,edge_id,boot_id,worker_pid,worker_start,user_id,device_id,version_id,full_bytes)
-         SELECT $1,$2,$3,$4,$5,$6,$7,v,$9 FROM unnest($8::uuid[]) v",
+        "INSERT INTO download_transfers(request_id,edge_id,boot_id,worker_pid,worker_start,user_id,device_id,version_id,full_bytes,abs_family_id)
+         SELECT $1,$2,$3,$4,$5,$6,$7,v,$9,$10 FROM unnest($8::uuid[]) v",
     ).bind(transfer.id).bind(transfer.edge).bind(transfer.boot).bind(transfer.pid).bind(transfer.start)
-        .bind(principal.user_id).bind(principal.device_id).bind(versions).bind(full_bytes)
+        .bind(principal.user_id).bind(principal.device_id).bind(versions).bind(full_bytes).bind(family)
         .execute(&mut *tx).await.map_err(pg::Error::from)?;
     tx.commit().await.map_err(pg::Error::from)?;
     Ok(())

@@ -2,6 +2,7 @@ mod account;
 mod bookmarks;
 mod catalog;
 mod detail;
+mod device;
 mod history;
 mod hls;
 mod local;
@@ -171,15 +172,22 @@ struct Login {
     geetest: Option<crate::http::geetest::Proof>,
     username: String,
     password: String,
+    #[serde(rename = "deviceId", alias = "device_id")]
+    device_id: Option<String>,
+    #[serde(rename = "deviceInfo")]
+    device_info: Option<device::DeviceInfo>,
 }
 
 async fn login(State(api): State<Api>, request: Request) -> Result<Response, Problem> {
     check_encoding(request.headers())?;
     let return_tokens = single_header(request.headers(), RETURN_TOKENS)? == Some("true");
     // Reject a cross-origin browser login that would otherwise set a cookie.
-    if !return_tokens && request.headers().contains_key(header::ORIGIN) {
-        api.check_origin(request.headers())?;
+    let allow_cookie = !request.headers().contains_key(header::ORIGIN)
+        || api.check_origin(request.headers()).is_ok();
+    if !return_tokens && !allow_cookie {
+        return Err(Problem::Forbidden);
     }
+    let headers = request.headers().clone();
     let Json(input) = Json::<Login>::from_request(request, &())
         .await
         .map_err(json_problem)?;
@@ -194,6 +202,14 @@ async fn login(State(api): State<Api>, request: Request) -> Result<Response, Pro
     )
     .await?;
     let account = api.verify(&input.username, input.password).await?;
+    let hint = device::identify(
+        &api,
+        account.user_id,
+        &headers,
+        input.device_id.as_deref(),
+        input.device_info,
+        allow_cookie,
+    )?;
     let pg = api.runtime.pg();
     let ttl = api.runtime.config();
     let mut conn = pg.acquire().await?;
@@ -207,7 +223,7 @@ async fn login(State(api): State<Api>, request: Request) -> Result<Response, Pro
                     account: &account,
                     device_id: None,
                     device_name: "Audiobookshelf",
-                    channel: SignInChannel::Audiobookshelf,
+                    channel: SignInChannel::Audiobookshelf(hint),
                     telegram: None,
                     access_ttl: ttl.access_ttl,
                     family_ttl: ttl.refresh_ttl,
@@ -215,7 +231,7 @@ async fn login(State(api): State<Api>, request: Request) -> Result<Response, Pro
             ),
         )
         .await?;
-    let response = session_response(&mut tx, issued, return_tokens).await?;
+    let response = session_response(&mut tx, issued, return_tokens, allow_cookie).await?;
     tx.commit().await.map_err(pg::Error::from)?;
     Ok(response)
 }
@@ -244,31 +260,39 @@ async fn refresh(State(api): State<Api>, headers: HeaderMap) -> Result<Response,
     let issued = pg
         .measure("abs_refresh", identity::refresh(&mut tx, &credential, ttl))
         .await?;
-    let response = session_response(&mut tx, issued, return_tokens).await?;
+    let allow_cookie = !headers.contains_key(header::ORIGIN) || api.check_origin(&headers).is_ok();
+    let response = session_response(&mut tx, issued, return_tokens, allow_cookie).await?;
     tx.commit().await.map_err(pg::Error::from)?;
     Ok(response)
 }
 
 async fn logout(State(api): State<Api>, headers: HeaderMap) -> Result<Response, Problem> {
     let pg = api.runtime.pg();
-    let (mut conn, user, device) =
-        if let Some((credential, _)) = refresh_credential(&api, &headers)? {
-            let mut conn = pg.acquire().await?;
-            let (user, device) = pg
-                .measure(
-                    "abs_logout_session",
-                    identity::abs_refresh_device(&mut conn, &credential),
-                )
-                .await?;
-            (conn, user, device)
-        } else {
-            let (conn, principal, _) = api.authenticate(&headers, true, true).await?;
-            (conn, principal.user_id, principal.device_id)
-        };
-    pg.measure("abs_logout", identity::revoke(&mut conn, user, device))
-        .await?;
+    let mut conn = pg.acquire().await?;
+    let mut tx = conn.begin().await.map_err(pg::Error::from)?;
+    plugins::lock_enabled(&mut tx, AUDIOBOOKSHELF).await?;
+    let (user, family) = if let Some((credential, _)) = refresh_credential(&api, &headers)? {
+        let login = identity::abs_refresh_login(&mut tx, &credential).await?;
+        pg::accounts::lock_user(&mut tx, login.0).await?;
+        if identity::abs_refresh_login(&mut tx, &credential).await? != login {
+            return Err(Problem::Unauthorized);
+        }
+        (login.0, login.2)
+    } else {
+        let credential = api.credential(&headers, true, true)?;
+        let principal = api.authenticate_credential(&mut tx, &credential).await?;
+        let p = api.lock_write(&mut tx, &headers, &principal).await?;
+        (p.user_id, p.family_id)
+    };
+    pg.measure(
+        "abs_logout",
+        identity::revoke_abs_login(&mut tx, user, family),
+    )
+    .await?;
+    tx.commit().await.map_err(pg::Error::from)?;
     let mut response = Json(json!({"redirect_url": null})).into_response();
     set_refresh_cookie(&mut response, "", 0);
+    device::set_cookie(&mut response, None, 0);
     Ok(response)
 }
 
@@ -276,6 +300,7 @@ async fn session_response(
     conn: &mut PgConnection,
     issued: Issued,
     return_tokens: bool,
+    allow_cookie: bool,
 ) -> Result<Response, Problem> {
     let mut user = user_payload(conn, issued.auth.user_id).await?;
     user["accessToken"] = json!(issued.access);
@@ -286,6 +311,15 @@ async fn session_response(
     let mut response = Json(login_payload(user)).into_response();
     if !return_tokens {
         set_refresh_cookie(&mut response, &issued.refresh, issued.refresh_max_age);
+    }
+    // A refresh also lets installations from earlier releases remember
+    // their current registration without requiring another password login.
+    if allow_cookie {
+        device::set_cookie(
+            &mut response,
+            Some(issued.auth.device.device_id),
+            issued.refresh_max_age,
+        );
     }
     Ok(response)
 }

@@ -403,4 +403,8 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON scan_changes TO :"worker_role";
 GRANT UPDATE (reconciled_by) ON scan_jobs TO :"worker_role";
 GRANT UPDATE (reconcile_seconds) ON scan_workers TO :"worker_role";
 \endif
+SELECT to_regclass('public.abs_playback_logins') IS NOT NULL AS abs_playback_logins \gset
+\if :abs_playback_logins
+GRANT SELECT, INSERT ON abs_playback_logins TO :"api_role";
+\endif
 COMMIT;

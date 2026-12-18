@@ -111,7 +111,7 @@ async fn player_access(
         return super::require_access(State(api), request, next).await;
     }
     let mut conn = api.runtime.pg().acquire().await?;
-    let principal = identity::abs_player(&mut conn, session_key(uuid(&id)?)).await?;
+    let principal = identity::abs_player(&mut conn, session_key(uuid(&id)?), None).await?;
     drop(conn);
     request.extensions_mut().insert(principal);
     Ok(next.run(request).await)
