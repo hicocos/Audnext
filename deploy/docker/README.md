@@ -103,6 +103,10 @@ AB_LIBRARY_DIR=/srv/audnext/books
 
 将与域名匹配的完整证书链放在 `AB_TLS_DIR/cert.pem`，对应的未加密 PEM 私钥放在 `AB_TLS_DIR/key.pem`。设置目录、续签或更换证书后，运行 `docker compose up -d && docker compose restart edge`，让正在运行的 HTTPS 入口加载新证书。使用外部反向代理时，`AB_PUBLIC_ORIGIN` 填读者浏览器实际访问的 HTTPS 地址，包含非默认端口，末尾省略斜杠。若代理在本机，保留回环绑定，并为代理到容器的 HTTPS 连接配置证书信任。
 
+## 连接 Audiobookshelf 客户端
+
+在「管理后台 → 插件中心」启用 Audiobookshelf 协议兼容层。用浏览器打开站点下的 `/abs`，复制服务器地址，在客户端用普通读者账号登录。兼容端使用网页的 HTTPS 端口，无需配置原生 App 端口或设备证书。若启用了媒体策略，请分别核对播放和下载权限。详见[兼容范围与设备名额](../../docs/plugins/audiobookshelf.md)。
+
 ## 使用原生 App
 
 网页播放使用上面的 HTTPS 入口。原生 App 播放需要独立的 mTLS 端口。先为设备签发客户端证书，将公开的设备 CA 证书链 `ca.pem` 和有效吊销列表 `crl.pem` 放入独立目录。在仓库根目录的 `.env` 中增加：

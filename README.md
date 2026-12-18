@@ -7,7 +7,7 @@ Audnext 是面向个人、家庭和共享书库的自托管有声书服务器。
 - 支持中文书名、作者、演播者和系列检索，可调整元数据来源和卷序。
 - 支持续播、章节跳转、倍速、睡眠定时和书签。下载按书库单独授权。
 - 支持邀请注册、角色组、使用限额、会员积分及邮件通知。
-- 提供原生 API、可选的 [Telegram 注册与读者自助](docs/telegram.md)、[人物头像搜索](docs/plugins/avatar-search.md)、Audiobookshelf 兼容接口和声明式目录插件。
+- 提供原生 API、可选的 [Telegram 注册与读者自助](docs/telegram.md)、[人物头像搜索](docs/plugins/avatar-search.md)、[Audiobookshelf 兼容接口](docs/develop/audiobookshelf.md)和声明式目录插件。
 
 ## 用 Docker 快速启动
 
@@ -40,7 +40,9 @@ bash web/build.sh "$PWD/web/dist"
 
 ## 开发与接入
 
-开发 App 时先用 [Python 联调示例](api/examples/app.py)登录并列出书目，再通过设备证书入口检查播放。只需标准库，密码在终端输入。详情见[原生 API 入门](docs/develop/api.md)。
+使用现有 Audiobookshelf 客户端时，管理员先在插件中心启用兼容层，读者将站点地址加上 `/abs` 后登录。兼容端无需设备证书。详见[设备名额与退出方式](docs/plugins/audiobookshelf.md#设备名额)。
+
+开发原生 App 时先用 [Python 联调示例](api/examples/app.py)登录并列出书目，再通过设备证书入口检查播放。只需标准库，密码在终端输入。详情见[原生 API 入门](docs/develop/api.md)。
 
 ```bash
 python3 api/examples/app.py https://books.example.org reader
@@ -56,7 +58,7 @@ python3 api/examples/app.py https://books.example.org reader
 | 管理账号和访问范围 | [账号、邀请与权限](docs/accounts.md) |
 | 对接 API | [接入指南](api/README.md) · [原生 OpenAPI](api/openapi.json) · [Audiobookshelf OpenAPI](api/audiobookshelf.openapi.json) |
 | 开发客户端与插件 | [Linux 离线参考客户端](clients/offline/README.md) · [插件格式与示例](docs/plugins/README.md) · [Audiobookshelf 兼容范围](docs/plugins/audiobookshelf.md) |
-| 开发与验证 | [Rust 服务和数据库测试](docs/backend.md) · [Web 开发、构建与浏览器测试](web/README.md) |
+| 开发与验证 | [Rust 服务、数据库迁移与排障](docs/backend.md) · [Web 开发与构建](web/README.md) |
 | 打包与运维 | [发行包构建](deploy/release/build.sh) · [安装、监控与恢复](deploy/ops/README.md) |
 
 ## 许可证

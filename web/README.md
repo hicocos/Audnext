@@ -18,34 +18,11 @@ npm run dev
 AUDNEXT_API_TARGET=https://localhost:8443 NODE_EXTRA_CA_CERTS=/path/to/local-ca.pem npm run dev
 ```
 
-## 验证
+## 构建前检查
 
-在 `web/` 内运行 `npm run check`，依次执行单元测试、构建和四组浏览器测试。浏览器测试使用回环 HTTP 服务、模拟接口及合成音频，不需要生产账号。单独运行浏览器测试前先执行 `npm run build`。
+在 `web/` 目录运行 `npm run typecheck` 检查类型及未使用的代码。运行 `npm run build` 会先检查类型，再构建并打包到 `web/dist/`。用 `npm run preview` 可查看构建出的静态资源。
 
-| 命令 | 覆盖范围 |
-| --- | --- |
-| `npm test` | 查询和游标、媒体定位、分享、下载、搜索记录隔离、权限和设置 |
-| `npm run typecheck` | 严格类型检查与未使用代码检查 |
-| `npm run test:ui` | 静态资源、登录、书架、作者及演播者头像上传、直链与按需搜索、通知、管理操作、布局和 axe 规则 |
-| `npm run test:geetest` | 注册、验证码、签到、头像上传和失败恢复 |
-| `npm run test:player` | 浏览器解码、跨轨与切集重试、长目录滚动与翻页、倍速与睡眠定时、触摸手势、进度收据和会话关闭 |
-| `npm run test:resilience` | 断网重试、缓存、后台轮询、跨标签页退出和进度补传 |
-
-跨轨重试测试使用两段合成的 PCM 音频。机器安装了 FFmpeg 且浏览器支持 AAC MediaSource 时，测试还会生成分段 MP4，验证 1.5 倍速切集、响应丢失和下一集首段读取失败时的进度与重试行为。缺少依赖时会明确提示跳过转码测试。
-
-默认依次查找 `CHROMIUM` 指定的浏览器、`/usr/bin/chromium` 和 Playwright 管理的 Chromium。按需安装浏览器。Linux 下测试媒体播放还需对应的解码器和音频输出。
-
-```bash
-./node_modules/.bin/playwright-core install chromium
-npm run check
-
-# 可选的跨浏览器验证
-./node_modules/.bin/playwright-core install firefox webkit
-AUDNEXT_TEST_BROWSER=firefox npm run test:ui
-AUDNEXT_TEST_BROWSER=webkit npm run test:player
-```
-
-联调时使用隔离服务和测试账号，后端环境见[后端验证指南](../docs/backend.md)。
+需要登录、播放或管理操作时，使用 `npm run dev` 连接独立的[本地实例](../deploy/docker/README.md)，用测试账号检查以下场景。
 
 - 在手机、横屏、桌面及放大字号下用触屏和键盘检查登录、中文输入、导航、对话框焦点和播放器。用真机复核读屏与软键盘。
 - 播放超过 40 章的书，打开目录，滑到第 40 章后连续上划。确认末行停在列表底部，标题、搜索和翻页控件保持可见且可用。选播第 40 章，重新打开目录，横竖屏来回切换后检查当前章定位和自动换组。

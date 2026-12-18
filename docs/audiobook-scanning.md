@@ -137,19 +137,8 @@
 - 原生 `book.json`、ABS `metadata.json` 与 FFprobe 结果按流解析。简介保留最多 8,192 个字符，超长 TXT 和 NFO 按需读取字段。OPF 按流跳过媒体清单，单个 XML 标记和保留的书目信息各受 8 MiB 解析保护，书目信息最多 16,384 个节点。无法解析的配套文件会标记为 `INVALID_SIDECAR`，其余有效来源仍可用于入库。文件读取失败、被替换或未稳定时会保留复查状态。
 - `AB_SCAN_PROBE_BYTES=0` 表示不设置 FFprobe 标准输出字节配额。升级后原有探测缓存可以复用。默认配置会重新探测旧版被 `PROBE_OUTPUT_LIMIT` 拒绝的文件，避免健康音轨整体重算。
 
-## 复现扫描测试
+## 核对扫描结果
 
-在 Linux 开发环境安装 PostgreSQL 17、FFmpeg 和 FFprobe，确保 `pg_config` 指向 PostgreSQL 17。以下测试在临时目录启动独立数据库、API 和 worker，生成短音频并检查归书、章节、标签、封面、手工编辑、增量扫描和接口返回。测试结束后回收临时目录。
-
-```bash
-cargo build --locked --workspace
-python3 crates/platform/tests/scan_recognition.py
-```
-
-使用已编译的发布版时，另设 `SCAN_TEST_BIN=target/release`。以下测试在临时目录创建 10,001 轨、10,001 章和 200,001 个额外文件，验证首次扫描、缓存复用、顺序、按字节播放及原文件重新核对。
-
-```bash
-SCAN_SOURCE_TRACKS=10001 SCAN_EXTRA_ENTRIES=200001 python3 crates/platform/tests/source_scan.py
-```
+先选一本多轨书，在独立书库中完成首次扫描。核对书名、作者、音轨顺序、章节起点和封面，再播放首轨与末轨。保持文件不变重新扫描，对照任务的 `scan_counts` 和 [worker 指标](backend.md#排查运行问题)，检查探测缓存是否复用。若书目需要复查，先看任务中的错误码，并确认 API 与 worker 能读取同一目录。
 
 实现对照 [Audiobookshelf 官方书库结构](https://audiobookshelf.org/docs/documentation/libraries/book-library/directory-structure/)、[2.38.0 目录解析](https://github.com/advplyr/audiobookshelf/blob/v2.38.0/server/utils/scandir.js)、[音轨与章节](https://github.com/advplyr/audiobookshelf/blob/v2.38.0/server/scanner/AudioFileScanner.js)及[元数据来源](https://github.com/advplyr/audiobookshelf/blob/v2.38.0/server/scanner/BookScanner.js)。

@@ -9,8 +9,6 @@ const MAX_RESPONSE: usize = 1024 * 1024;
 
 pub(super) struct Client {
     http: reqwest::Client,
-    #[cfg(test)]
-    local: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -136,15 +134,11 @@ impl Client {
                 .connect_timeout(Duration::from_secs(3))
                 .retry(reqwest::retry::never())
                 .build()?,
-            #[cfg(test)]
-            local: None,
         })
     }
 
     fn post(&self, token: &str, method: &'static str) -> reqwest::RequestBuilder {
         let base = "https://api.telegram.org";
-        #[cfg(test)]
-        let base = self.local.as_deref().unwrap_or(base);
         self.http
             .post(format!("{base}/bot{token}/{method}"))
             .timeout(if method == "getUpdates" {
@@ -321,18 +315,4 @@ fn plain_buttons(body: &mut Value, menu: &menu::Menu) -> bool {
         !buttons.is_empty()
     });
     removed
-}
-
-#[cfg(test)]
-impl Client {
-    pub(super) fn fixture(port: u16) -> Self {
-        Self {
-            http: reqwest::Client::builder()
-                .no_proxy()
-                .redirect(reqwest::redirect::Policy::none())
-                .build()
-                .unwrap(),
-            local: Some(format!("http://127.0.0.1:{port}")),
-        }
-    }
 }

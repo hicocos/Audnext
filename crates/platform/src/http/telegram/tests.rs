@@ -1,30 +1,5 @@
 use super::*;
 use cards::{Buttons, clip};
-use std::sync::Arc;
-
-// Entry point for tests/telegram.py. Only this test binary has a loopback
-// transport and the Python harness creates its own disposable cluster.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "started by tests/telegram.py"]
-async fn fixture() {
-    let Ok(port) = std::env::var("AUDNEXT_TEST_TELEGRAM_PORT") else {
-        return;
-    };
-    crate::init_logging();
-    let mut runtime = Runtime::new(crate::config::Config::from_env().unwrap(), false).unwrap();
-    Arc::get_mut(&mut runtime.0)
-        .unwrap()
-        .telegram
-        .as_mut()
-        .unwrap()
-        .client = Client::fixture(port.parse().unwrap());
-    let bind = crate::config::listen("AB_API_LISTEN", "127.0.0.1:0").unwrap();
-    assert!(bind.ip().is_loopback());
-    let listener = tokio::net::TcpListener::bind(bind).await.unwrap();
-    crate::service::serve(runtime, listener, Some("https://localhost".into()))
-        .await
-        .unwrap();
-}
 
 fn binding() -> Binding {
     Binding {

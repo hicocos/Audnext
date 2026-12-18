@@ -21,12 +21,3 @@ python3 -m venv .venv
 打开 `.artifacts/develop/index.html` 即可离线阅读。移动整个目录时保留相对路径。五页位于 `docs/develop/{api,playback,audiobookshelf,plugins,reference}/`，接口深链接形如 `reference/#op-createPlaybackSession`。下载文件放在 `specs/` 和 `examples/`。正文中的补充资料链接指向项目仓库，需联网访问。
 
 速查从 [原生契约](../../api/openapi.json) 和 [ABS 契约](../../api/audiobookshelf.openapi.json) 生成，在浏览器内筛选，不接收账号或向业务服务发请求。修改接口时同步更新契约和示例，再重新构建。正文中单独用反引号标出的 HTTP 方法和路径会自动检查并链接到对应操作。路径占位符须与契约一致。
-
-## 修改后检查
-
-```bash
-.venv/bin/python -m pip install -r docs/develop/requirements-check.txt
-.venv/bin/python docs/develop/check.py
-```
-
-检查包括 OpenAPI 结构、JSON 示例、指南中的请求与契约是否一致、首批事件对应的设备和时间轴、回执摘要、联调脚本在断网后的撤销与回执核对、内部链接和下载文件。检查使用临时输出目录，不会连接业务服务。另见[后端隔离测试](../backend.md#本地检查)。

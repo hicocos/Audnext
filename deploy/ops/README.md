@@ -12,7 +12,7 @@
 | `image` | 额外从固定 Debian 快照下载并校验运行依赖，使用 `deploy/release/images.env` 指定的基础镜像打包单架构 Docker 镜像。 |
 | `v2` | 生成完整的发行清单、原生安装包、应用和 PostgreSQL 镜像。需要脚本中固定摘要的本地镜像、`AB_RELEASE_MEDIA_DEB` 媒体包，以及由 `AB_RELEASE_PREVIOUS` 和 `AB_RELEASE_PREVIOUS_ID` 指定的上一版发行目录和标识。 |
 
-下文的 `release-manifest.py` 和 `ab` 命令使用 `v2` 发行根目录 `RELEASE`、本机配置 `OPS_ENV` 和实例的 Compose 项目名 `PROJECT`。先核对随发行包提供的清单摘要。清单按 SQLx 版本保存 SHA-384 校验和。新版工具按段读取 [schema.sql](../../migrations/schema.sql)，也能验证 v0.1.0 及更早发行包内的独立迁移文件。仍支持旧包的 `deploy/stage8/` 目录，兼容的旧迁移版本为 0027 至 0031、0034 和 0036 至 0049。更新本机脚本路径或 systemd 环境文件时，请使用新版的 `deploy/ops/`。
+下文的 `release-manifest.py` 和 `ab` 命令使用 `v2` 发行根目录 `RELEASE`、本机配置 `OPS_ENV` 和实例的 Compose 项目名 `PROJECT`。先核对随发行包提供的清单摘要。清单按 SQLx 版本保存 SHA-384 校验和。新版工具按段读取 [schema.sql](../../migrations/schema.sql)，也能验证 v0.1.0 及更早发行包内的独立迁移文件。仍支持旧包的 `deploy/stage8/` 目录，兼容的旧迁移版本为 0027 至 0031、0034 和 0036 至[当前迁移版本](../../migrations/schema.sql)。更新本机脚本路径或 systemd 环境文件时，请使用新版的 `deploy/ops/`。
 
 ```bash
 release_tool="$RELEASE/release/deploy/ops/release-manifest.py"
