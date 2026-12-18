@@ -1,6 +1,6 @@
 # 更新日志
 
-## v0.3.0
+## v0.2.1
 
 ### 一键安装
 
@@ -22,7 +22,7 @@ curl -fsSL https://raw.githubusercontent.com/hicocos/Audnext/main/install.sh -o 
 
 ### 从旧版升级
 
-已有手动部署请继续使用原项目目录和 Compose 项目名。先停机备份数据库、密钥、媒体卷和原始书库，再切换到 `v0.3.0` 并更新镜像。已设置 `AUDNEXT_IMAGE` 的实例请同步改为 `ghcr.io/hicocos/audnext:v0.3.0`。
+已有手动部署请继续使用原项目目录和 Compose 项目名。先停机备份数据库、密钥、媒体卷和原始书库，再切换到 `v0.2.1` 并更新镜像。已设置 `AUDNEXT_IMAGE` 的实例请同步改为 `ghcr.io/hicocos/audnext:v0.2.1`。
 
 数据库迁移至 `0064`。Compose 自动执行迁移和授权，原生部署请同步执行 `deploy/grants.sql`。已有管理员、书库挂载和 HTTPS 配置继续保留。
 

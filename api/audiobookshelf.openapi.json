@@ -2,7 +2,7 @@
   "openapi": "3.1.1",
   "info": {
     "title": "Audnext Audiobookshelf 兼容 API",
-    "version": "0.3.0",
+    "version": "0.2.1",
     "description": "Audnext 对照 Audiobookshelf 2.39.0 提供的接口子集。兼容插件默认关闭，管理员在「管理后台 → 插件中心」开启后才可访问。停用时接口返回 404，并撤销该插件发放的设备会话与播放会话。重新开启后需要登录。\n\n连接使用 HTTPS。普通读者使用本地账号密码登录。访问令牌默认有效 15 分钟，凭据族默认自登录起有效 30 天，部署可缩短这两个时限。插件凭据仅可在 /abs 使用，访问、刷新凭据须分别用于对应操作。受保护的 GET 和 HEAD 接受单个 token 查询参数作为兼容方式，Authorization 头始终优先。其他受保护方法使用 Bearer 头，刷新与退出使用各自列出的凭据。\n\n浏览与进度读取遵循 Audnext 的书库读权限。普通读者登录后可通过同一 HTTPS 地址直接播放获准的音轨，无需设备证书。管理播放会话需要有效访问凭据。请保护会话 ID，它也用作播放器读取本次音轨的临时凭据。媒体策略启用时还须允许 audiobookshelf 通道。客户端应将响应中的 coverPath 和 contentUrl 拼接在完整服务器地址（含 /abs）之后。支持作者作品及系列、个人书签、单库播放列表及按授权下载音轨。还支持批量进度、个人合集、离线同步、个人听书统计、整书及同库多书下载和 HLS 转码。未实现播客、电子书、媒体上传、上游管理 API 或实时 Socket.IO。部分上游客户端无法为封面附加访问凭据，可能显示占位图。\n\n应用错误使用 X-Error-Code 和 JSON 对象，X-Request-ID 可用于排查。HEAD 无正文。POST /login 需要 JSON，受部署请求体上限约束（默认 256 KiB）。单次播放控制及单本进度更新的 JSON 上限为 32 KiB，部署可进一步降低。读取正文的接口仅支持 identity 编码。"
   },
   "externalDocs": {"description": "配置指引和请求示例", "url": "../docs/plugins/audiobookshelf.md"},
