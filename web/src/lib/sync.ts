@@ -1,3 +1,4 @@
+import { randomUUID, sha256Hex, tryLock } from "./browser.ts";
 import { anySignal, checkAbort } from "./abort";
 import { ApiError, authorized } from "./api";
 import { Sessions, type BranchMode, type Session, type SessionCreation } from "./session";
@@ -29,10 +30,6 @@ interface Batch {
 const batchBudget = 4096;
 const batchEventLimit = 40;
 const utf8 = new TextEncoder();
-
-function hex(bytes: ArrayBuffer): string {
-  return Array.from(new Uint8Array(bytes), (value) => value.toString(16).padStart(2, "0")).join("");
-}
 
 interface SyncReceipt {
   batch_id: string;
@@ -357,44 +354,42 @@ export class Sync {
     const existing = this.branches.get(key);
     if (existing) return Promise.resolve(existing);
     return new Promise((resolve, reject) => {
-      void navigator.locks
-        .request(key, { ifAvailable: true }, (lock) => {
-          if (!lock || this.signal.signal.aborted) {
-            resolve(undefined);
-            return;
-          }
-          const raw = localStorage.getItem(key);
-          const record = raw ? this.readRecord(key, raw) : initial;
-          if (!record) {
-            resolve(undefined);
-            return;
-          }
-          return new Promise<void>((release) => {
-            const close = () => {
-              this.branches.delete(key);
-              this.signal.signal.removeEventListener("abort", close);
-              release();
-            };
-            const branch = new Branch(
-              key,
-              record,
-              this.identity,
-              this.signal.signal,
-              (item, message) => {
-                this.notifyQueueChanged();
-                this.report(item, message);
-              },
-              close,
-              this.batchRetries,
-              this.batchLimit,
-              () => this.schedule(),
-            );
-            this.branches.set(key, branch);
-            this.signal.signal.addEventListener("abort", close, { once: true });
-            resolve(branch);
-          });
-        })
-        .catch(reject);
+      void tryLock(key, (lock) => {
+        if (!lock || this.signal.signal.aborted) {
+          resolve(undefined);
+          return;
+        }
+        const raw = localStorage.getItem(key);
+        const record = raw ? this.readRecord(key, raw) : initial;
+        if (!record) {
+          resolve(undefined);
+          return;
+        }
+        return new Promise<void>((release) => {
+          const close = () => {
+            this.branches.delete(key);
+            this.signal.signal.removeEventListener("abort", close);
+            release();
+          };
+          const branch = new Branch(
+            key,
+            record,
+            this.identity,
+            this.signal.signal,
+            (item, message) => {
+              this.notifyQueueChanged();
+              this.report(item, message);
+            },
+            close,
+            this.batchRetries,
+            this.batchLimit,
+            () => this.schedule(),
+          );
+          this.branches.set(key, branch);
+          this.signal.signal.addEventListener("abort", close, { once: true });
+          resolve(branch);
+        });
+      }).catch(reject);
     });
   }
 
@@ -536,7 +531,7 @@ export class Branch {
     const sequence = this.record.next;
     const { session_id, device_id, item_id, media_version_id } = this.session;
     const event: SyncEvent = {
-      event_id: crypto.randomUUID(),
+      event_id: randomUUID(),
       session_id,
       device_id,
       item_id,
@@ -669,7 +664,7 @@ export class Branch {
           ? Object.fromEntries(Object.entries(value).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)))
           : value,
       );
-      const digest = hex(await crypto.subtle.digest("SHA-256", utf8.encode(canonical)));
+      const digest = await sha256Hex(utf8.encode(canonical));
       if (
         receipt.durable !== true ||
         receipt.base_revision !== batch.base_revision ||
@@ -727,7 +722,7 @@ export class Branch {
 
   private batch(events: SyncEvent[]): Batch {
     const batch: Batch = {
-      batch_id: crypto.randomUUID(),
+      batch_id: randomUUID(),
       branch_id: this.session.branch_id,
       base_revision: this.record.base,
       events: [],
@@ -771,7 +766,7 @@ export class Branch {
     const batch = this.record.batch;
     if (!batch) return;
     this.batchRetryAt = performance.now() + delayMs;
-    const generation = crypto.randomUUID();
+    const generation = randomUUID();
     this.batchRetries.set(this.key, {
       batchId: batch.batch_id,
       generation: this.record.batchRetry?.generation,

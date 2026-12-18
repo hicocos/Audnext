@@ -11,6 +11,7 @@ export interface Identity {
 }
 
 export interface SiteInfo {
+  setup_required?: boolean;
   telegram_bot?: string;
   telegram_registration?: boolean;
   geetest?: import("./geetest").PublicCaptcha;

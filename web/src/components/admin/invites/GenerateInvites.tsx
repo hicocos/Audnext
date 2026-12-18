@@ -1,3 +1,4 @@
+import { randomUUID } from "@/lib/browser";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { useApp } from "@/contexts/AppContext";
 import { GlassButton, GlassInput, GlassModal, GlassSelect, InfoCallout } from "@/components/glass";
@@ -66,7 +67,7 @@ export function GenerateInvites({ groupId, resume, onClose, onGenerated, reload 
           group_revision: group.revision,
         };
         const payload = JSON.stringify(input);
-        if (receipt.current?.payload !== payload) receipt.current = { payload, key: crypto.randomUUID() };
+        if (receipt.current?.payload !== payload) receipt.current = { payload, key: randomUUID() };
         const start = await accountRequest<InviteProgress>(
           "/admin/invites",
           "POST",

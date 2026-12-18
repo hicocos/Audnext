@@ -16,11 +16,11 @@
 只维护 [migrations/schema.sql](../migrations/schema.sql)。普通界面、业务逻辑和查询调整无需迁移。需要持久变更表、索引、视图、函数或已有数据时才追加一节。
 
 - 同一轮开发中，还没发布、也没应用到需要保留的数据库的关联改动，尽量合在一节。必须分阶段上线或分开提交的改动可分节。
-- 新段从独立一行开始，编号接续文件末段。例如在 0063 之后使用 `-- migration: 0064_short_name`，替换为简短的小写英文名称。编号连续递增，使用 LF 换行，SQL 末尾保留换行。段标记只用于划分版本。
+- 新段从独立一行开始，编号接续文件末段。例如在 0064 之后使用 `-- migration: 0065_short_name`，替换为简短的小写英文名称。编号连续递增，使用 LF 换行，SQL 末尾保留换行。段标记只用于划分版本。
 - 已发布或已部署的段保持原样，包括注释、空行和结尾换行。修正时追加新段。个人开发库已执行过仍在编辑的段时，使用新的临时库复测。
 - 构建时会检查编号和已发布部分的摘要。发布含新迁移的版本前，核对旧段未改，完成下方检查，再将 `crates/platform/build.rs` 的 `PUBLISHED_THROUGH` 与 `PUBLISHED_SHA256` 更新为新的最后版本和 `sha256sum migrations/schema.sql` 的结果。重新构建并验证后发布。
 
-部署使用 `audiobook-api migrate` 或 Compose 的 `migrate` 服务。详见[部署步骤](../deploy/README.md#升级到-0063)。
+部署使用 `audiobook-api migrate` 或 Compose 的 `migrate` 服务。详见[部署步骤](../deploy/README.md#升级到-0064)。
 
 ### 空库初始化与旧库升级
 
@@ -59,4 +59,4 @@ FROM public._sqlx_migrations;
 - 按 `result` 查看 `ab_cover_requests_total`。通过用户权限和封面文件检查后，`hit` 表示内存命中，`coalesced` 表示等候同一缩略图后命中，`validated` 表示仅读磁盘索引就能返回 304，`disk` 表示从持久缓存取图，`miss` 表示需要现场生成。内存命中也可返回 304。
 - 默认开启预生成和磁盘缓存（`AB_THUMBNAIL_PREBUILD=1`）。worker 在就绪后、扫描写入书目后和每 24 小时核对可见书目的当前封面。查找日志事件 `thumbnail_cache_reconciled`，`skipped` 表示超出指定的缓存配额，`failed` 包括封面不可读和解码失败。遇到 `thumbnail_cache_unavailable` 时核对 `cause`、`$AB_MEDIA_DIR/thumbnails` 的权限及可用空间。启动和每日核对会校验各档内容。API 发现损坏时按需回退，保持媒体卷只读。
 - 检查 `ab_scan_work_total` 的文件计数、探测次数和缓存命中数。任务的 `scan_counts.walked_entries` 包括非音频文件和子目录，`enumerated` 只统计音频，`books` 分别报告可用、待复查与无效的书目。出现 `SCAN_POOL_TIMEOUT`、`SCAN_LOCK_TIMEOUT` 或 `SCAN_STATEMENT_TIMEOUT` 时，分别排查连接占用、锁冲突和慢查询。重扫核对原文件属性。原文件绑定不变时保留播放校验标识，修复或变更后更新，旧请求的幂等回执保留当时的标识。
-- 部署升级和回退按[单机部署指南](../deploy/README.md#升级到-0063)执行。
+- 部署升级和回退按[单机部署指南](../deploy/README.md#升级到-0064)执行。

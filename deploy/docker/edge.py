@@ -7,7 +7,7 @@ import signal
 import subprocess
 import sys
 
-from site_config import API_LISTEN, EDGE_LOGS, EDGE_PORT, MEDIA, ROOT, public_origin
+from site_config import API_LISTEN, EDGE_LOGS, EDGE_PORT, HTTP_ONLY, MEDIA, ROOT, public_origin
 
 
 STATE = Path("/run/audiobook-nginx")
@@ -19,6 +19,7 @@ LOG_COPIES = 4
 
 def nginx_config(host):
     conf = STATE / "nginx.conf"
+    transport = ["--http-only"] if HTTP_ONLY else ["--cert", TLS / "cert.pem", "--key", TLS / "key.pem"]
     app = []
     if os.environ.get("AB_APP_SOCKET_DIR"):
         app = ["--app-listen", "0.0.0.0:8444", "--app-ca", "/run/audiobook-app-trust/ca.pem",
@@ -27,7 +28,7 @@ def nginx_config(host):
     subprocess.run(
         [sys.executable, "-B", ROOT / "deploy/render-nginx.py",
          "--listen", f"0.0.0.0:{EDGE_PORT}", "--upstream", API_LISTEN, "--server-name", host,
-         "--state", STATE, "--cert", TLS / "cert.pem", "--key", TLS / "key.pem",
+         "--state", STATE, *transport,
          "--web", ROOT / "web", "--media", MEDIA, "--output", conf, *app],
         check=True,
     )
@@ -82,9 +83,10 @@ def serve(host):
 
 
 def check(host):
+    scheme = "http" if HTTP_ONLY else "https"
     return subprocess.run(
         ["curl", "--fail", "--silent", "--insecure", "--output", "/dev/null",
-         "--header", f"Host: {host}", f"https://127.0.0.1:{EDGE_PORT}/readyz"],
+         "--header", f"Host: {host}", f"{scheme}://127.0.0.1:{EDGE_PORT}/readyz"],
     ).returncode
 
 

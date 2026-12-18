@@ -1,3 +1,4 @@
+import { sha256Hex } from "./browser.ts";
 export const packagePath = "/admin/plugin-packages";
 export const packageLimit = "插件 JSON 最大 16 KiB，ZIP 最大 128 KiB。";
 
@@ -99,19 +100,13 @@ export function checkLocalManifest(raw: string) {
     throw new Error("未找到插件版本、ID 或权限。请选择 .abplugin.json 清单或插件 ZIP。");
 }
 
-async function checksum(data: Uint8Array<ArrayBuffer>) {
-  if (!globalThis.crypto?.subtle) return;
-  const digest = await crypto.subtle.digest("SHA-256", data);
-  return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
-}
-
 export async function verifyLocal(data: Uint8Array<ArrayBuffer>, expected: string) {
-  const computed = await checksum(data);
-  if (computed && expected !== computed)
+  const computed = await sha256Hex(data);
+  if (expected !== computed)
     throw new Error("文件与预期 SHA-256 不一致，已停止上传。请核对来源和版本。");
 }
 
 export async function verifyRaw(raw: string, expected: string) {
-  const computed = await checksum(new TextEncoder().encode(raw));
-  if (computed && expected !== computed) throw new Error("清单内容与服务器摘要不一致，请重新检查。");
+  const computed = await sha256Hex(new TextEncoder().encode(raw));
+  if (expected !== computed) throw new Error("清单内容与服务器摘要不一致，请重新检查。");
 }

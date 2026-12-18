@@ -14,7 +14,7 @@ import subprocess
 import sys
 import tempfile
 
-from site_config import API_UID, EDGE_LOGS, EDGE_UID, GROUP, MEDIA, ROOT, WORKER_UID, public_origin
+from site_config import API_UID, EDGE_LOGS, EDGE_UID, GROUP, HTTP_ONLY, MEDIA, ROOT, WORKER_UID, public_origin
 
 
 SETUP = Path("/run/audiobook-setup")
@@ -198,7 +198,8 @@ def prepare():
         if (SETUP / "app-socket").is_dir():
             directory(SETUP / "app-socket", API_UID, GROUP, 0o2750)
         prepare_credentials(postgres)
-        prepare_tls()
+        if not HTTP_ONLY:
+            prepare_tls()
         directory(MEDIA, 0, GROUP, 0o755)
         directory(MEDIA / "derived", 0, GROUP, 0o755)
         for name in ("tracks", "covers", "derived/objects", "derived/staging"):

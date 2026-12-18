@@ -1,3 +1,4 @@
+import { randomUUID } from "@/lib/browser";
 import { RemoveRecords } from "@/components/RemoveRecords";
 import { RefreshButton } from "@/components/glass";
 import { useState } from "react";
@@ -38,7 +39,7 @@ function Cleanup({ close, onJob }: { close: () => void; onJob: (id: string) => v
   async function submit() {
     setBusy(true);
     try {
-      const job = await accountRequest<Job>("/jobs", "POST", { type: "cleanup", scope }, crypto.randomUUID());
+      const job = await accountRequest<Job>("/jobs", "POST", { type: "cleanup", scope }, randomUUID());
       notify("清理任务已提交", "success");
       onJob(job.job_id);
     } catch (e) {

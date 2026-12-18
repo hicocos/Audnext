@@ -3477,3 +3477,28 @@ LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog, public AS $$
     DELETE FROM account_tokens WHERE token_hash IN
         (SELECT token_hash FROM account_tokens WHERE expires_at<statement_timestamp() LIMIT 100 FOR UPDATE SKIP LOCKED);
 $$;
+-- migration: 0064_web_setup
+INSERT INTO administrator_initialization(singleton)
+    SELECT true WHERE EXISTS (SELECT FROM users WHERE is_operator) ON CONFLICT DO NOTHING;
+-- Share the same one-time row and transaction boundary as bootstrap-user.
+-- The API role never receives INSERT or UPDATE on users.is_operator.
+CREATE FUNCTION initialize_administrator(login_name text, encoded_password text, title text)
+RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER
+SET search_path = pg_catalog, public, pg_temp AS $$
+DECLARE
+    administrator uuid;
+BEGIN
+    INSERT INTO administrator_initialization DEFAULT VALUES ON CONFLICT DO NOTHING;
+    IF NOT FOUND THEN
+        RETURN false;
+    END IF;
+    INSERT INTO users(username, password_hash, is_operator)
+        VALUES (login_name, encoded_password, true) RETURNING user_id INTO administrator;
+    IF title IS NOT NULL THEN
+        UPDATE site_rules SET name = title, version = version + 1 WHERE singleton;
+    END IF;
+    INSERT INTO account_events(subject, action) VALUES (administrator, 'administrator_initialized');
+    RETURN true;
+END;
+$$;
+REVOKE ALL ON FUNCTION initialize_administrator(text,text,text) FROM PUBLIC;

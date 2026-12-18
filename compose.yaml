@@ -16,13 +16,16 @@ x-app: &app
 
 x-origin: &origin
   AB_PUBLIC_ORIGIN: "${AB_PUBLIC_ORIGIN:-}"
-  AB_HTTPS_PORT: "${AB_HTTPS_PORT:-8443}"
+  AB_HTTP_ONLY: "${AB_HTTP_ONLY:-0}"
+  AB_HTTPS_PORT: "${AB_WEB_PORT:-${AB_HTTPS_PORT:-8443}}"
 
 x-library: &library
   type: bind
   source: ${AB_LIBRARY_DIR:-./library}
-  target: /srv/audiobook/library
+  target: ${AB_LIBRARY_TARGET:-/srv/audiobook/library}
   read_only: true
+  bind:
+    create_host_path: false
 
 services:
   prepare:
@@ -105,7 +108,7 @@ services:
     command: [sleep, infinity]
     networks: [frontend, database]
     ports:
-      - "${AB_HTTPS_BIND:-127.0.0.1}:${AB_HTTPS_PORT:-8443}:8443"
+      - "${AB_WEB_BIND:-${AB_HTTPS_BIND:-127.0.0.1}}:${AB_WEB_PORT:-${AB_HTTPS_PORT:-8443}}:8443"
 
   api:
     <<: *app
@@ -117,7 +120,8 @@ services:
       AB_API_LISTEN: 127.0.0.1:8081
       AB_THUMBNAIL_PREBUILD: *thumbnail-prebuild
       AB_THUMBNAIL_MEMORY_MIB: ${AB_THUMBNAIL_MEMORY_MIB:-128}
-      AB_SCAN_BASE_DIR: /srv/audiobook/library
+      AB_SCAN_BASE_DIR: ${AB_LIBRARY_TARGET:-/srv/audiobook/library}
+      AB_WEB_SETUP: "${AB_WEB_SETUP:-1}"
       AB_API_DATABASE_URL_FILE: /run/audiobook-secrets/api/dsn
       AB_INVITE_KEY_FILE: /run/audiobook-secrets/api/invite-key
       AB_SMTP_KEY_FILE: /run/audiobook-secrets/smtp/key
@@ -151,6 +155,7 @@ services:
     environment:
       <<: *origin
       AB_WORKER_LISTEN: 127.0.0.1:8082
+      AB_SCAN_BASE_DIR: ${AB_LIBRARY_TARGET:-/srv/audiobook/library}
       AB_THUMBNAIL_PREBUILD: *thumbnail-prebuild
       AB_THUMBNAIL_CACHE_MIB: ${AB_THUMBNAIL_CACHE_MIB:-8192}
       AB_SCAN_COPY_TRACKS: ${AB_SCAN_COPY_TRACKS:-0}
@@ -227,6 +232,7 @@ services:
     environment:
       AB_MIGRATE_DATABASE_URL_FILE: /run/audiobook-secrets/owner/dsn
       PGHOST: db
+      AB_SCAN_BASE_DIR: ${AB_LIBRARY_TARGET:-/srv/audiobook/library}
       PGUSER: ab_owner
       PGDATABASE: audiobook
       PGPASSFILE: /run/audiobook-secrets/owner/pgpass

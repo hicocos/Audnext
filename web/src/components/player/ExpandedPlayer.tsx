@@ -1,3 +1,4 @@
+import { randomUUID } from "@/lib/browser";
 import { TrailPager } from "@/components/Pager";
 import { RibbonMark } from "@/components/glass/SaveMark";
 import { useActionResult } from "@/hooks/useActionResult";
@@ -322,7 +323,7 @@ function AddBookmark({
   const form = useRef<HTMLFormElement>(null);
   const [note, setNote] = useState(title.slice(0, 1024));
   const [pending, setPending] = useState(false);
-  const [key, setKey] = useState(() => crypto.randomUUID());
+  const [key, setKey] = useState(() => randomUUID());
   const save = async () => {
     if (pending || !note.trim()) return;
     setPending(true);
@@ -361,7 +362,7 @@ function AddBookmark({
           disabled={pending}
           onChange={(e) => {
             setNote(e.target.value);
-            setKey(crypto.randomUUID());
+            setKey(randomUUID());
           }}
         />
       </div>

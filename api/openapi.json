@@ -2,11 +2,11 @@
   "openapi": "3.1.1",
   "info": {
     "title": "Audnext API",
-    "version": "0.2.0",
+    "version": "0.3.0",
     "summary": "Audnext 自托管有声书库的原生业务、媒体和运维接口。",
-    "description": "业务端点位于 /api/v1。Web 登录使用同源 HTTPS Cookie，原生客户端使用设备 Bearer。操作的 security 数组列出可选认证方式，同一个对象内的多个认证条件须同时满足。原生 App 在独立的 mTLS 播放入口读取书目详情、控制会话和访问音频，登录、浏览和进度同步可走站点入口。书库授权与站点媒体策略共同决定播放和下载权限。兼容插件的 /abs 入口与原生会话独立。\n\n原生应用错误返回稳定的 code、面向用户的 message 和 request_id。隐藏的资源可能返回 404。HEAD 仅返回响应头。429 或 503 有 Retry-After 时以秒为单位；遇到固定配额时先调整资源使用。\n\n分页端点的游标、排序与筛选按对应操作传递。需要 Idempotency-Key 的操作在重试同一请求时应复用原键及原请求内容。同键异内容可能返回 409。同步批次与事件分别以 batch_id 和 event_id 去重。原生播放时间轴以毫秒计，日期时间字段使用 RFC 3339。"
+    "description": "业务端点位于 /api/v1。Web 登录使用同源 HttpOnly Cookie，HTTPS 使用 Secure 属性，原生客户端使用设备 Bearer。操作的 security 数组列出可选认证方式，同一个对象内的多个认证条件须同时满足。原生 App 在独立的 mTLS 播放入口读取书目详情、控制会话和访问音频，登录、浏览和进度同步可走站点入口。书库授权与站点媒体策略共同决定播放和下载权限。兼容插件的 /abs 入口与原生会话独立。\n\n原生应用错误返回稳定的 code、面向用户的 message 和 request_id。隐藏的资源可能返回 404。HEAD 仅返回响应头。429 或 503 有 Retry-After 时以秒为单位；遇到固定配额时先调整资源使用。\n\n分页端点的游标、排序与筛选按对应操作传递。需要 Idempotency-Key 的操作在重试同一请求时应复用原键及原请求内容。同键异内容可能返回 409。同步批次与事件分别以 batch_id 和 event_id 去重。原生播放时间轴以毫秒计，日期时间字段使用 RFC 3339。"
   },
-  "servers": [{"url": "/", "description": "路径相对于所选部署的 HTTPS 入口。"}],
+  "servers": [{"url": "/", "description": "路径相对于部署入口。公网请使用 HTTPS。"}],
   "tags": [
     {"name": "身份与设备", "description": "账号、邀请、登录、设备和个人设置。"},
     {"name": "书库与条目", "description": "授权目录、发现、收藏和已启用的目录扩展。"},
@@ -269,9 +269,40 @@
         "operationId": "publicSiteRules",
         "tags": ["身份与设备"],
         "summary": "读取站点规则",
-        "description": "匿名读取站点的注册、维护及验证规则。web_playback 与可选的 web_download 只描述网页入口，不能据此判断原生 App 的权限。请从实际使用的入口读取书目详情。telegram_bot 仅在开启强制绑定后提供。",
+        "description": "匿名读取站点的注册、维护及验证规则。setup_required 为 true 时，网页先引导用户创建首位管理员。web_playback 与可选的 web_download 只描述网页入口，不能据此判断原生 App 的权限。请从实际使用的入口读取书目详情。telegram_bot 仅在开启强制绑定后提供。",
         "security": [],
-        "responses": {"200": {"description": "读取站点规则。", "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}}, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/PublicSiteRules"}, "example": {"version": 1, "name": "示例书库", "announcement": "", "help": "", "contact": "", "registration": "invite", "maintenance": false, "web_playback": true, "registration_email_required": false}}}}, "503": {"$ref": "#/components/responses/Error503"}}
+        "responses": {"200": {"description": "读取站点规则。", "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}}, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/PublicSiteRules"}, "example": {"setup_required": false, "version": 1, "name": "示例书库", "announcement": "", "help": "", "contact": "", "registration": "invite", "maintenance": false, "web_playback": true, "registration_email_required": false}}}}, "503": {"$ref": "#/components/responses/Error503"}}
+      }
+    },
+    "/api/v1/auth/setup": {
+      "post": {
+        "operationId": "initializeAdministrator",
+        "tags": ["身份与设备"],
+        "summary": "首次创建站点管理员",
+        "description": "仅在 /api/v1/site 返回 setup_required 为 true 时可用。填写管理员账号和密码，可选站点名称。首次提交成功后使用 /api/v1/auth/login 登录。已有管理员的站点不会重置账号。",
+        "security": [],
+        "parameters": [{"$ref": "#/components/parameters/account_required_origin"}],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["username", "password"],
+          "properties": {
+            "username": {"type": "string", "minLength": 1, "maxLength": 128},
+            "password": {"type": "string", "format": "password", "writeOnly": true, "minLength": 12, "maxLength": 1024},
+            "site_name": {"type": "string", "minLength": 1, "maxLength": 100}
+          }
+        }}}},
+        "responses": {
+          "204": {"description": "已创建管理员", "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}}},
+          "400": {"$ref": "#/components/responses/Error400"},
+          "403": {"$ref": "#/components/responses/Error403"},
+          "409": {"description": "SETUP_COMPLETE，站点已初始化或网页初始化未开启。", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "413": {"$ref": "#/components/responses/Error413"},
+          "415": {"$ref": "#/components/responses/Error415"},
+          "422": {"$ref": "#/components/responses/Error422"},
+          "429": {"$ref": "#/components/responses/Error429"},
+          "503": {"$ref": "#/components/responses/Error503"}
+        }
       }
     },
     "/api/v1/auth/invite": {
@@ -4750,8 +4781,8 @@
   "components": {
     "securitySchemes": {
       "accessBearer": {"type": "http", "scheme": "bearer", "description": "当前设备的不透明访问凭据。"},
-      "accessCookie": {"type": "apiKey", "in": "cookie", "name": "__Secure-audiobook-access", "description": "浏览器的访问 cookie。写请求须带精确同源 Origin。Authorization 存在时服务端按 Bearer 处理。"},
-      "refreshCookie": {"type": "apiKey", "in": "cookie", "name": "__Secure-audiobook-refresh", "description": "Web 刷新专用 cookie，路径 /api/v1/auth/refresh。须与精确同源 Origin 一起发送，且请求体为空。"},
+      "accessCookie": {"type": "apiKey", "in": "cookie", "name": "__Secure-audiobook-access", "description": "浏览器的访问 cookie。HTTP 直连使用 audiobook-access。写请求须带精确同源 Origin。Authorization 存在时服务端按 Bearer 处理。"},
+      "refreshCookie": {"type": "apiKey", "in": "cookie", "name": "__Secure-audiobook-refresh", "description": "Web 刷新专用 cookie，路径 /api/v1/auth/refresh。HTTP 直连使用 audiobook-refresh。须与精确同源 Origin 一起发送，且请求体为空。"},
       "appMutualTLS": {"type": "mutualTLS", "description": "在管理员提供的独立 App HTTPS 入口出示设备证书。若站点策略仅允许 bound_app，证书主题须精确为 CN=<当前设备 UUID>。证书不能代替访问令牌。"},
       "metricsBearer": {"type": "http", "scheme": "bearer", "description": "独立监控令牌，签发后有效 24 小时。"}
     },
@@ -4839,7 +4870,7 @@
         "description": "对标题、作者、演播者、系列、标签及别名搜索。使用 UTF-8 对查询参数编码。"
       },
       "account_cookie_origin": {"name": "Origin", "in": "header", "schema": {"type": "string", "maxLength": 512}, "description": "使用 access cookie 执行写操作时必填，须与部署配置的站点 Origin 精确匹配。使用 Bearer 时可省略。"},
-      "account_required_origin": {"name": "Origin", "in": "header", "required": true, "schema": {"type": "string", "maxLength": 512}, "description": "必须与部署配置的站点 Origin 精确匹配。"}
+      "account_required_origin": {"name": "Origin", "in": "header", "required": true, "schema": {"type": "string", "maxLength": 512}, "description": "必须与站点来源精确匹配。一键安装未指定站点地址时按访问协议与 Host（含端口）核对。"}
     },
     "headers": {
       "RequestId": {"required": true, "description": "入站生成的请求 UUID，重放分配新请求 ID。", "schema": {"$ref": "#/components/schemas/Id"}},
@@ -5791,6 +5822,7 @@
         "type": "object",
         "additionalProperties": false,
         "properties": {
+          "setup_required": {"type": "boolean", "description": "站点允许通过网页创建首位管理员，且仍未完成初始化。"},
           "telegram_registration": {"type": "boolean", "description": "仅在强制绑定开启时返回。为 false 时隐藏私聊注册入口，网页注册仍按站点规则并使用绑定码。"},
           "telegram_bot": {"type": "string", "pattern": "^[A-Za-z0-9_]{1,64}$", "description": "仅在强制绑定开启时返回。机器人用户名不含 @。"},
           "geetest": {"$ref": "#/components/schemas/GeetestPublic"},
@@ -5806,7 +5838,7 @@
           "web_download": {"type": "boolean", "description": "启用媒体策略时返回，仍须有书库下载权限。"},
           "media_notice": {"$ref": "#/components/schemas/MediaNotice"}
         },
-        "required": ["version", "name", "announcement", "help", "contact", "registration", "maintenance", "web_playback", "registration_email_required"]
+        "required": ["version", "name", "announcement", "help", "contact", "registration", "maintenance", "web_playback", "registration_email_required", "setup_required"]
       },
       "SiteRules": {
         "type": "object",

@@ -26,6 +26,8 @@ const REFRESH_PATH: &str = "/api/v1/auth/refresh";
 pub(super) struct Api {
     pub runtime: Runtime,
     origin: Arc<str>,
+    pub(super) web_setup: bool,
+    dynamic_origin: bool,
     pub(super) invite_key: Arc<ring::hmac::Key>,
     pub(super) geetest: Arc<super::geetest::Service>,
     pub(super) reporting_zones: Arc<pg::operations::ReportingZones>,
@@ -52,7 +54,9 @@ pub(super) fn routes(runtime: Runtime, origin: String) -> anyhow::Result<Router>
         geetest,
         reporting_zones: Arc::default(),
         invite_key: Arc::new(invite_key),
+        dynamic_origin: crate::config::http_listener()? && origin.starts_with("http://"),
         origin: origin.into(),
+        web_setup: crate::config::number("AB_WEB_SETUP", 0, 0, 1)? == 1,
         passwords: Arc::new(Semaphore::new(config.password_jobs)),
         dummy_hash: identity::hash_password(b"unused dummy account")?.into(),
         audiobookshelf: false,
@@ -115,6 +119,7 @@ struct Refresh {
 async fn login(State(api): State<Api>, request: Request) -> Result<Response, Problem> {
     check_encoding(request.headers())?;
     let origin_matches = api.check_origin(request.headers());
+    let cookies = api.cookies(request.headers());
     let Json(input) = Json::<Login>::from_request(request, &())
         .await
         .map_err(json_problem)?;
@@ -144,6 +149,7 @@ async fn login(State(api): State<Api>, request: Request) -> Result<Response, Pro
         &input.device_name,
         input.transport,
         telegram,
+        cookies,
     )
     .await
 }
@@ -155,6 +161,7 @@ pub(super) async fn issue_session(
     device_name: &str,
     transport: Transport,
     telegram: Option<pg::telegram::Proof>,
+    cookies: Cookies,
 ) -> Result<Response, Problem> {
     let pg = api.runtime.pg();
     let ttl = api.runtime.config();
@@ -176,14 +183,15 @@ pub(super) async fn issue_session(
             ),
         )
         .await?;
-    Ok(auth_response(issued, ttl.access_ttl))
+    Ok(auth_response(issued, ttl.access_ttl, cookies))
 }
 
 async fn refresh(State(api): State<Api>, request: Request) -> Result<Response, Problem> {
     let (parts, body) = request.into_parts();
     let headers = &parts.headers;
     check_encoding(headers)?;
-    let cookie = cookie(headers, REFRESH_COOKIE)?;
+    let cookies = api.cookies(headers);
+    let cookie = cookies.read(headers, REFRESH_COOKIE)?;
     let origin_matches = api.check_origin(headers);
     let bytes = super::input::bytes(body, api.runtime.config().body_limit).await?;
     if headers.contains_key(header::AUTHORIZATION) || (cookie.is_some() && !bytes.is_empty()) {
@@ -213,7 +221,7 @@ async fn refresh(State(api): State<Api>, request: Request) -> Result<Response, P
     let issued = pg
         .measure("refresh", identity::refresh(&mut conn, &credential, ttl))
         .await?;
-    Ok(auth_response(issued, ttl))
+    Ok(auth_response(issued, ttl, cookies))
 }
 
 async fn logout(State(api): State<Api>, headers: HeaderMap) -> Result<Response, Problem> {
@@ -224,7 +232,7 @@ async fn logout(State(api): State<Api>, headers: HeaderMap) -> Result<Response, 
         .await?;
     let mut response = StatusCode::NO_CONTENT.into_response();
     if transport == Transport::Web {
-        set_cookies(&mut response, "", 0, "", 0);
+        set_cookies(&mut response, api.cookies(&headers), "", 0, "", 0);
     }
     Ok(response)
 }
@@ -384,8 +392,25 @@ impl Api {
         .map_err(|_| Problem::Unavailable("entropy"))
     }
 
+    pub(super) fn cookies(&self, headers: &HeaderMap) -> Cookies {
+        if self.dynamic_origin
+            && headers
+                .get("x-forwarded-proto")
+                .is_none_or(|v| v != "https")
+        {
+            Cookies::Plain
+        } else {
+            Cookies::Secure
+        }
+    }
+
     pub(super) fn check_origin(&self, headers: &HeaderMap) -> Result<(), Problem> {
-        if single_header(headers, header::ORIGIN).ok().flatten() == Some(&*self.origin) {
+        let origin = single_header(headers, header::ORIGIN)?.ok_or(Problem::Forbidden)?;
+        if self.dynamic_origin {
+            let host = single_header(headers, header::HOST)?.ok_or(Problem::Forbidden)?;
+            return self.cookies(headers).check_origin(origin, host);
+        }
+        if origin == &*self.origin {
             Ok(())
         } else {
             Err(Problem::Forbidden)
@@ -418,7 +443,10 @@ impl Api {
             }
             (Transport::Bearer, value)
         } else if !bearer_only && !self.audiobookshelf {
-            let access = cookie(headers, ACCESS_COOKIE)?.ok_or(Problem::Unauthorized)?;
+            let access = self
+                .cookies(headers)
+                .read(headers, ACCESS_COOKIE)?
+                .ok_or(Problem::Unauthorized)?;
             if write {
                 self.check_origin(headers)?;
             }
@@ -467,12 +495,69 @@ impl Api {
     }
 }
 
-fn auth_response(issued: Issued, access_ttl: u32) -> Response {
+// Keep the two cookie namespaces separate. An HTTP deployment must never
+// shadow the __Secure- cookies used after moving behind an HTTPS proxy.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Cookies {
+    Plain,
+    Secure,
+}
+
+impl Cookies {
+    fn check_origin(self, origin: &str, host: &str) -> Result<(), Problem> {
+        let prefix = if self == Self::Secure {
+            "https://"
+        } else {
+            "http://"
+        };
+        if !host.is_empty() && origin.strip_prefix(prefix) == Some(host) {
+            Ok(())
+        } else {
+            Err(Problem::Forbidden)
+        }
+    }
+
+    fn name(self, secure_name: &str) -> &str {
+        match self {
+            Self::Secure => secure_name,
+            Self::Plain => secure_name.strip_prefix("__Secure-").unwrap_or(secure_name),
+        }
+    }
+
+    pub(super) fn read<'a>(
+        self,
+        headers: &'a HeaderMap,
+        name: &str,
+    ) -> Result<Option<&'a str>, Problem> {
+        cookie(headers, self.name(name))
+    }
+
+    pub(super) fn append(
+        self,
+        response: &mut Response,
+        name: &str,
+        value: &str,
+        path: &str,
+        age: i64,
+    ) {
+        let secure = if self == Self::Secure { "; Secure" } else { "" };
+        let mut value = HeaderValue::from_str(&format!(
+            "{}={value}; Path={path}; Max-Age={age}{secure}; HttpOnly; SameSite=Strict",
+            self.name(name)
+        ))
+        .expect("generated cookie");
+        value.set_sensitive(true);
+        response.headers_mut().append(header::SET_COOKIE, value);
+    }
+}
+
+fn auth_response(issued: Issued, access_ttl: u32, cookies: Cookies) -> Response {
     let web = issued.auth.transport == Transport::Web;
     let mut response = Json(issued.auth).into_response();
     if web {
         set_cookies(
             &mut response,
+            cookies,
             &issued.access,
             i64::from(access_ttl).min(issued.refresh_max_age),
             &issued.refresh,
@@ -484,6 +569,7 @@ fn auth_response(issued: Issued, access_ttl: u32) -> Response {
 
 fn set_cookies(
     response: &mut Response,
+    cookies: Cookies,
     access: &str,
     access_age: i64,
     refresh: &str,
@@ -493,12 +579,7 @@ fn set_cookies(
         (ACCESS_COOKIE, access, ACCESS_PATH, access_age),
         (REFRESH_COOKIE, refresh, REFRESH_PATH, refresh_age),
     ] {
-        let header = format!(
-            "{name}={value}; Path={path}; Max-Age={age}; Secure; HttpOnly; SameSite=Strict"
-        );
-        response
-            .headers_mut()
-            .append(header::SET_COOKIE, HeaderValue::from_str(&header).unwrap());
+        cookies.append(response, name, value, path, age);
     }
 }
 
@@ -602,6 +683,49 @@ pub(super) fn json_problem(rejection: JsonRejection) -> Problem {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_http_and_forwarded_https_keep_their_own_origin_and_cookie_policy() {
+        for (cookies, scheme, name) in [
+            (Cookies::Secure, "https", "__Secure-audiobook-access"),
+            (Cookies::Plain, "http", "audiobook-access"),
+        ] {
+            let origin = format!("{scheme}://reader.test:8080");
+            cookies.check_origin(&origin, "reader.test:8080").unwrap();
+            assert!(cookies.check_origin(&origin, "reader.test").is_err());
+            assert!(cookies.check_origin(&origin, "reader.test:8081").is_err());
+            assert!(cookies.check_origin("null", "reader.test:8080").is_err());
+            assert!(
+                cookies
+                    .check_origin("http://other.test:8080", "reader.test:8080")
+                    .is_err()
+            );
+            let mut response = Response::new(axum::body::Body::empty());
+            set_cookies(&mut response, cookies, "test", 30, "renew", 60);
+            let values: Vec<_> = response
+                .headers()
+                .get_all(header::SET_COOKIE)
+                .iter()
+                .map(|value| value.to_str().unwrap())
+                .collect();
+            assert_eq!(values.len(), 2);
+            assert!(values[0].starts_with(&format!("{name}=test; Path=/api/v1;")));
+            for value in values {
+                assert_eq!(value.contains("; Secure;"), cookies == Cookies::Secure);
+                assert!(value.ends_with("; HttpOnly; SameSite=Strict"));
+            }
+        }
+        assert!(
+            Cookies::Plain
+                .check_origin("https://reader.test", "reader.test")
+                .is_err()
+        );
+        assert!(
+            Cookies::Secure
+                .check_origin("http://reader.test", "reader.test")
+                .is_err()
+        );
+    }
 
     #[test]
     fn ambiguous_cookie_and_malformed_uuid_are_rejected() {

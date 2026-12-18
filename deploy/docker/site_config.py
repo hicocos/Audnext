@@ -13,6 +13,7 @@ WORKER_UID = 18002
 EDGE_UID = 33
 API_LISTEN = "127.0.0.1:8081"
 EDGE_PORT = 8443
+HTTP_ONLY = os.environ.get("AB_HTTP_ONLY", "0") == "1"
 EDGE_LOGS = Path("/run/audiobook-edge")
 MEDIA = Path("/srv/audiobook/media")
 
@@ -21,6 +22,11 @@ def public_origin():
     origin = os.environ.get("AB_PUBLIC_ORIGIN")
     if not origin:
         port = os.environ["AB_HTTPS_PORT"]
+        if HTTP_ONLY:
+            origin = "http://localhost" if port == "80" else f"http://localhost:{port}"
+            if not port.isdecimal() or not 1 <= int(port) <= 65535:
+                raise ValueError("set a valid HTTP port")
+            return origin, "localhost", "DNS:localhost"
         origin = "https://localhost" if port == "443" else f"https://localhost:{port}"
 
     match = re.fullmatch(r"https://([a-z0-9.-]{1,253})(?::([1-9][0-9]{0,4}))?", origin)

@@ -10,6 +10,8 @@
 | [Telegram 注册与读者自助](../docs/telegram.md) | `/api/v1/admin/telegram`、`/api/v1/admin/telegram/menu`、`/api/v1/auth/telegram`、`/api/v1/me/telegram` | 管理员管理绑定策略和菜单。访客用票据衔接注册，读者可管理本人的到期提醒。写请求与票据校验须携带同源 `Origin`。 |
 | 第三方目录插件 | `/extensions/{id}/{endpoint}` | 插件已安装且启用时可用，读取需要 Audnext 原生 Bearer。端点名称和输出字段由插件包声明。[插件包格式](../docs/plugins/README.md) |
 
+首次部署时，网页根据 `GET /api/v1/site` 返回的 `setup_required` 显示初始化表单。向 `POST /api/v1/auth/setup` 提交 `username`、`password` 和可选的 `site_name` 后，收到 `204` 即可登录。已经完成初始化的实例返回 `409 SETUP_COMPLETE`。
+
 ## App 接入路径
 
 | 任务 | 指南 |

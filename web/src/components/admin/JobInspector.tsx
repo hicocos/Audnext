@@ -1,3 +1,4 @@
+import { randomUUID } from "@/lib/browser";
 import { Diagnostic } from "@/components/admin/Diagnostic";
 import { RefreshButton } from "@/components/glass";
 import { useState } from "react";
@@ -141,7 +142,7 @@ export function JobInspector({
         reload();
       } else {
         const path = kind === "batch" ? "/operations/batches/" : "/jobs/";
-        const next = await accountRequest<Job>(path + id + "/retry", "POST", undefined, crypto.randomUUID());
+        const next = await accountRequest<Job>(path + id + "/retry", "POST", undefined, randomUUID());
         notify("重试任务已提交", "success");
         onJob(next.job_id);
       }

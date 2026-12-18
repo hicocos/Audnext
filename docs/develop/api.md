@@ -36,7 +36,7 @@ python3 app.py https://books.example.org reader
 
 ## 登录、刷新与退出
 
-先读 `GET /api/v1/site`，关注 `maintenance`、`registration`、`registration_email_required` 和可选的 `geetest`。`web_playback`、可选的 `web_download` 与 `media_notice` 描述网页策略，App 不用它们判断自身权限。
+先读 `GET /api/v1/site`。如果 `setup_required` 为 true，先在网页创建管理员，客户端无需代为初始化。登录前关注 `maintenance`、`registration`、`registration_email_required` 和可选的 `geetest`。`web_playback`、可选的 `web_download` 与 `media_notice` 描述网页策略，App 不用它们判断自身权限。
 
 若站点返回 `telegram_bot`，表示已开启强制绑定。未绑定读者登录时收到 `403 TELEGRAM_BINDING_REQUIRED`，可在网页完成首次绑定，或在私聊获取 12 位绑定码，连同原登录请求提交 `"telegram":{"code":"绑定码"}`。绑定后再次登录时省略这个字段。发送注册邮件和创建账号时，使用相同的 `telegram` 对象。密码、绑定码和票据不得写入日志或普通本地存储。
 

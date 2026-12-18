@@ -1,4 +1,5 @@
 SELECT has_column_privilege('public.libraries', 'availability', 'UPDATE')
+   AND NOT has_function_privilege('public.initialize_administrator(text,text,text)','EXECUTE')
    AND NOT has_any_column_privilege('public.telegram_renewals','SELECT')
    AND NOT has_any_column_privilege('public.telegram_renewals','UPDATE')
    AND NOT has_any_column_privilege('public.telegram_renewals','INSERT')

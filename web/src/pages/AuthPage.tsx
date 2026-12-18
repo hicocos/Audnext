@@ -1,5 +1,6 @@
 import { CaptchaError, guardedRequest } from "@/lib/geetest";
 import { TelegramCode, TelegramRecheck } from "@/components/auth/TelegramCode";
+import { SetupForm } from "@/components/auth/SetupForm";
 import { bindingCode, botLink, takeTelegramLink, type TelegramTicket } from "@/lib/telegram";
 import { Waveform } from "@/components/Waveform";
 import { lazy, Suspense, useEffect, useRef, useState, type FormEvent } from "react";
@@ -152,6 +153,7 @@ export function AuthPage() {
   const binding = mode === "login" && !!site?.telegram_bot && bind;
   const inviteRequired = registrationMode === "invite";
   const siteName = siteTitle(site?.name);
+  const setup = !!site?.setup_required;
   const title = recovering ? "重设密码" : siteName.length <= 9 ? "登录" + siteName : "登录书库";
 
   function changeMode(next: AuthMode) {
@@ -290,7 +292,7 @@ export function AuthPage() {
   }
 
   return (
-    <main className="auth-page" data-mode={graceSession ? "renew" : mode}>
+    <main className="auth-page" data-mode={setup ? "setup" : graceSession ? "renew" : mode}>
       <div className="auth-atmosphere" aria-hidden="true">
         <Waveform />
       </div>
@@ -309,7 +311,16 @@ export function AuthPage() {
           <div className="auth-card">
             <HaloMark />
             <MaintenanceNotice />
-            {graceSession ? (
+            {setup ? (
+              <SetupForm
+                onLoginNeeded={(name, message) => {
+                  changeMode("login");
+                  setUsername(name);
+                  setMessage(message);
+                  void refreshSite();
+                }}
+              />
+            ) : graceSession ? (
               <Suspense fallback={<p role="status">正在加载续期信息…</p>}>
                 <GraceRenewal />
               </Suspense>
@@ -473,7 +484,7 @@ export function AuthPage() {
               </>
             )}
           </div>
-          {!graceSession && (
+          {!graceSession && !setup && (
             <div className="auth-tail">
               {mode !== "login" ? (
                 <button className="auth-link" disabled={busy} onClick={() => changeMode("login")}>

@@ -1,3 +1,4 @@
+import { randomUUID } from "./browser.ts";
 import { anySignal, timeoutSignal, checkAbort } from "./abort";
 import { authorized } from "./api";
 import { supportsHls } from "./hls";
@@ -103,7 +104,7 @@ export class Sessions {
 
   creation(item: string, start?: Position, version = start?.media_version_id): SessionCreation {
     return {
-      key: crypto.randomUUID(),
+      key: randomUUID(),
       body: {
         device_id: this.identity.device.device_id,
         item_id: item,

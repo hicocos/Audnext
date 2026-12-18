@@ -26,7 +26,8 @@ use uuid::Uuid;
 use super::{
     Problem,
     auth::{
-        Api, audiobookshelf_credential, check_encoding, cookie, json_problem, length, single_header,
+        Api, Cookies, audiobookshelf_credential, check_encoding, json_problem, length,
+        single_header,
     },
 };
 use crate::pg::{
@@ -231,7 +232,14 @@ async fn login(State(api): State<Api>, request: Request) -> Result<Response, Pro
             ),
         )
         .await?;
-    let response = session_response(&mut tx, issued, return_tokens, allow_cookie).await?;
+    let response = session_response(
+        &mut tx,
+        issued,
+        return_tokens,
+        allow_cookie,
+        api.cookies(&headers),
+    )
+    .await?;
     tx.commit().await.map_err(pg::Error::from)?;
     Ok(response)
 }
@@ -243,7 +251,7 @@ fn refresh_credential(
     if let Some(value) = single_header(headers, REFRESH_HEADER)? {
         return Ok(Some((audiobookshelf_credential(value)?, true)));
     }
-    if let Some(value) = cookie(headers, REFRESH_COOKIE)? {
+    if let Some(value) = api.cookies(headers).read(headers, REFRESH_COOKIE)? {
         api.check_origin(headers)?;
         return Ok(Some((audiobookshelf_credential(value)?, false)));
     }
@@ -261,7 +269,14 @@ async fn refresh(State(api): State<Api>, headers: HeaderMap) -> Result<Response,
         .measure("abs_refresh", identity::refresh(&mut tx, &credential, ttl))
         .await?;
     let allow_cookie = !headers.contains_key(header::ORIGIN) || api.check_origin(&headers).is_ok();
-    let response = session_response(&mut tx, issued, return_tokens, allow_cookie).await?;
+    let response = session_response(
+        &mut tx,
+        issued,
+        return_tokens,
+        allow_cookie,
+        api.cookies(&headers),
+    )
+    .await?;
     tx.commit().await.map_err(pg::Error::from)?;
     Ok(response)
 }
@@ -291,8 +306,9 @@ async fn logout(State(api): State<Api>, headers: HeaderMap) -> Result<Response, 
     .await?;
     tx.commit().await.map_err(pg::Error::from)?;
     let mut response = Json(json!({"redirect_url": null})).into_response();
-    set_refresh_cookie(&mut response, "", 0);
-    device::set_cookie(&mut response, None, 0);
+    let cookies = api.cookies(&headers);
+    cookies.append(&mut response, REFRESH_COOKIE, "", "/abs", 0);
+    device::set_cookie(cookies, &mut response, None, 0);
     Ok(response)
 }
 
@@ -301,6 +317,7 @@ async fn session_response(
     issued: Issued,
     return_tokens: bool,
     allow_cookie: bool,
+    cookies: Cookies,
 ) -> Result<Response, Problem> {
     let mut user = user_payload(conn, issued.auth.user_id).await?;
     user["accessToken"] = json!(issued.access);
@@ -310,27 +327,25 @@ async fn session_response(
     user["refreshToken"] = json!(return_tokens.then_some(&issued.refresh));
     let mut response = Json(login_payload(user)).into_response();
     if !return_tokens {
-        set_refresh_cookie(&mut response, &issued.refresh, issued.refresh_max_age);
+        cookies.append(
+            &mut response,
+            REFRESH_COOKIE,
+            &issued.refresh,
+            "/abs",
+            issued.refresh_max_age,
+        );
     }
     // A refresh also lets installations from earlier releases remember
     // their current registration without requiring another password login.
     if allow_cookie {
         device::set_cookie(
+            cookies,
             &mut response,
             Some(issued.auth.device.device_id),
             issued.refresh_max_age,
         );
     }
     Ok(response)
-}
-
-fn set_refresh_cookie(response: &mut Response, value: &str, max_age: i64) {
-    let mut cookie = HeaderValue::from_str(&format!(
-        "{REFRESH_COOKIE}={value}; Path=/abs; Max-Age={max_age}; Secure; HttpOnly; SameSite=Strict"
-    ))
-    .expect("generated refresh cookie");
-    cookie.set_sensitive(true);
-    response.headers_mut().append(header::SET_COOKIE, cookie);
 }
 
 async fn authorize(

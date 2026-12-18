@@ -1,5 +1,31 @@
 # 更新日志
 
+## v0.3.0
+
+### 一键安装
+
+Linux AMD64 和 ARM64 主机可以用一条命令安装 Audnext。缺少 Docker 时，`--install-docker` 允许脚本通过 Docker 官方安装程序安装。
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/hicocos/Audnext/main/install.sh -o install-audnext.sh && sudo bash install-audnext.sh install --install-docker
+```
+
+选择 **1**，输入 HTTP 端口和书库目录。两项都可以直接回车，默认使用端口 `8080` 和 `/opt/audnext/library`。已有有声书目录可直接填绝对路径，容器按相同路径只读挂载。
+
+安装完成后打开终端显示的地址，在网页设置站点名称、管理员账号和密码。**请在对外开放前完成首次设置**，任何能打开初始化页的人都可以创建首位管理员。直连使用 HTTP，公网访问请自行配置 HTTPS 反向代理。
+
+### 日常管理
+
+- 运行 `sudo audnext` 或 `sudo audnext-manager` 打开菜单，查看状态、日志、启停服务或备份和恢复数据。
+- 选择 **9 书库目录** 查看或更换挂载。原文件不会移动，已有书目仍依赖原路径。新目录请在「管理后台 → 扫描入库」绑定并扫描。
+- 脚本安装的实例可用 `sudo audnext update` 更新。安装脚本和两种架构的镜像压缩包均附 SHA-256 校验文件。
+
+### 从旧版升级
+
+已有手动部署请继续使用原项目目录和 Compose 项目名。先停机备份数据库、密钥、媒体卷和原始书库，再切换到 `v0.3.0` 并更新镜像。已设置 `AUDNEXT_IMAGE` 的实例请同步改为 `ghcr.io/hicocos/audnext:v0.3.0`。
+
+数据库迁移至 `0064`。Compose 自动执行迁移和授权，原生部署请同步执行 `deploy/grants.sql`。已有管理员、书库挂载和 HTTPS 配置继续保留。
+
 ## v0.2.0
 
 ### 新增

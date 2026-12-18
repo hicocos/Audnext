@@ -31,12 +31,14 @@ RUN apt-get update \
     && mkdir -p /opt/audiobook/deploy/docker
 
 WORKDIR /opt/audiobook
-COPY LICENSE ./
+COPY LICENSE compose.yaml ./
 COPY --from=rust-build /src/target/release/audiobook-api /src/target/release/audiobook-worker bin/
 COPY --from=web-build /out/web/ web/
 COPY deploy/ deploy/
 COPY migrations/ migrations/
-# A checkout made with umask 077 must still work for the non-root services.
-RUN chmod -R u=rwX,go=rX LICENSE deploy migrations
+# Permit the application group to traverse the image's /root when a user
+# mounts /root/books at its original path. Never change host permissions.
+RUN chmod -R u=rwX,go=rX LICENSE compose.yaml deploy migrations \
+    && chgrp audiobook /root && chmod 0710 /root
 
 CMD ["/opt/audiobook/bin/audiobook-api"]

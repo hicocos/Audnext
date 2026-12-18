@@ -1,3 +1,4 @@
+import { randomUUID } from "@/lib/browser";
 import { anySignal, timeoutSignal, checkAbort } from "@/lib/abort";
 import {
   createContext,
@@ -492,7 +493,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     const sessions = sessionsRef.current;
     if (!sessions) return;
     if (renewalRef.current?.branch !== branch) {
-      renewalRef.current = { branch, key: crypto.randomUUID() };
+      renewalRef.current = { branch, key: randomUUID() };
     }
     const renewal = renewalRef.current;
     renewal.pending ??= sessions
@@ -527,7 +528,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
         pendingTargetRef.current?.session !== sessionId ||
         !samePosition(pendingTargetRef.current.position, pos)
       ) {
-        pendingTargetRef.current = { key: crypto.randomUUID(), position: pos, session: sessionId };
+        pendingTargetRef.current = { key: randomUUID(), position: pos, session: sessionId };
       }
       const key = pendingTargetRef.current.key;
       let description: PlaybackReceipt;
@@ -537,7 +538,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
         if (!(error instanceof ApiError) || error.code !== "SESSION_SUSPENDED") throw error;
         checkAbort(signal);
         await renewBranch(branch, signal);
-        pendingTargetRef.current = { key: crypto.randomUUID(), position: pos, session: sessionId };
+        pendingTargetRef.current = { key: randomUUID(), position: pos, session: sessionId };
         description = await sessions.select(branch.session, pos, pendingTargetRef.current.key, signal);
       }
       checkAbort(signal);

@@ -45,6 +45,7 @@ const MIN_RESET_PASSWORD_CHARS: usize = 9;
 pub(super) fn routes() -> Router<Api> {
     Router::new()
         .route("/api/v1/site", get(site))
+        .route("/api/v1/auth/setup", post(setup))
         .merge(invites::routes())
         .merge(avatar::routes())
         .merge(entity_avatars::routes())
@@ -151,6 +152,7 @@ async fn site(State(api): State<Api>) -> Result<Json<Value>, Problem> {
         #[sqlx(flatten)]
         rules: store::Rules,
         registration_email_required: bool,
+        initialized: bool,
         telegram_bot: Option<String>,
         telegram_registration: bool,
         #[sqlx(flatten)]
@@ -162,6 +164,7 @@ async fn site(State(api): State<Api>) -> Result<Json<Value>, Problem> {
     let mut conn = api.runtime.pg().acquire().await?;
     let settings: Site = sqlx::query_as(
         "SELECT r.version,r.name,r.announcement,r.help,r.contact,r.registration,r.maintenance,
+                EXISTS (SELECT FROM administrator_initialization) AS initialized,
                 r.scanner_parse_subtitle,r.default_group_id,s.registration_email_required,
                 CASE WHEN t.enabled THEN t.username END AS telegram_bot,
                 r.registration<>'closed' AND NOT r.maintenance AND NOT EXISTS (
@@ -175,6 +178,7 @@ async fn site(State(api): State<Api>) -> Result<Json<Value>, Problem> {
     .await
     .map_err(pg::Error::from)?;
     let mut site = settings.rules.public();
+    site["setup_required"] = json!(api.web_setup && !settings.initialized);
     if let Some(bot) = settings.telegram_bot {
         site["telegram_bot"] = json!(bot);
         site["telegram_registration"] = json!(settings.telegram_registration);
@@ -185,6 +189,57 @@ async fn site(State(api): State<Api>) -> Result<Json<Value>, Problem> {
         site["geetest"] = policy;
     }
     Ok(Json(site))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Setup {
+    username: String,
+    password: String,
+    site_name: Option<String>,
+}
+
+async fn setup(State(api): State<Api>, request: Request) -> Result<StatusCode, Problem> {
+    const COMPLETE: Problem = Problem::Domain(
+        StatusCode::CONFLICT,
+        "SETUP_COMPLETE",
+        "管理员已创建，请直接登录",
+    );
+    api.check_origin(request.headers())?;
+    if !api.web_setup {
+        return Err(COMPLETE);
+    }
+    let input = typed_input::<Setup>(request).await?;
+    let username = input.username.trim();
+    let title = input.site_name.as_deref().map(str::trim);
+    if !password_fields(username, &input.password, MIN_NEW_PASSWORD_CHARS)
+        || username.chars().any(char::is_control)
+        || title.is_some_and(|value| !length(value, 100) || value.chars().any(char::is_control))
+    {
+        return Err(Problem::InvalidFields);
+    }
+    let pg = api.runtime.pg();
+    // Skip password work once installed. The database function also checks
+    // atomically, including when a CLI bootstrap races this request.
+    if sqlx::query_scalar::<_, bool>("SELECT EXISTS (SELECT FROM administrator_initialization)")
+        .fetch_one(&mut *pg.acquire().await?)
+        .await
+        .map_err(pg::Error::from)?
+    {
+        return Err(COMPLETE);
+    }
+    let hash = api.hash(input.password).await?;
+    let created = sqlx::query_scalar::<_, bool>("SELECT initialize_administrator($1,$2,$3)")
+        .bind(username)
+        .bind(hash)
+        .bind(title)
+        .fetch_one(&mut *pg.acquire().await?)
+        .await
+        .map_err(pg::Error::from)?;
+    if !created {
+        return Err(COMPLETE);
+    }
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[derive(Deserialize)]

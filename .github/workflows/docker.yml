@@ -60,6 +60,45 @@ jobs:
               "https://localhost:8443$path" --output /dev/null
           done
           docker compose run --rm --no-deps -T admin help | grep -q 'bootstrap-user'
+      - name: Check the installer, HTTP setup and library mount
+        run: |
+          set -euo pipefail
+          target="$RUNNER_TEMP/audnext-install"
+          library="$RUNNER_TEMP/我的 有声书"
+          manager() { bash install.sh "$1" --dir "$target" --non-interactive "${@:2}"; }
+          manager install --name audnext-ci --image "$AUDNEXT_IMAGE" --port 18080 --bind 127.0.0.1
+          test -s "$target/library/.audiobook-root"
+          manager library --library "$library"
+          test -s "$library/.audiobook-root"
+          test -s "$target/library/.audiobook-root"
+          export TEST_LIBRARY="$library"
+          python3 - <<'PY'
+          import http.cookiejar, json, os, secrets, urllib.error, urllib.request
+          origin = 'http://127.0.0.1:18080'
+          browser = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
+          def api(path, body=None):
+              data = json.dumps(body).encode() if body is not None else None
+              req = urllib.request.Request(origin+'/api/v1/'+path, data,
+                  headers={'Origin': origin, 'Content-Type': 'application/json'})
+              with browser.open(req, timeout=15) as res:
+                  if res.status != 204:
+                      return json.load(res)
+          assert api('site')['setup_required']
+          account = dict(username='installer', password=secrets.token_urlsafe(24))
+          api('auth/setup', account)
+          assert not api('site')['setup_required']
+          try:
+              api('auth/setup', account)
+              raise AssertionError('second setup succeeded')
+          except urllib.error.HTTPError as e:
+              assert e.code == 409
+          api('auth/login', dict(**account, transport='web', device_name='CI'))
+          assert api('me')['administrator']
+          assert api('admin/scan-directories')['base'] == os.environ['TEST_LIBRARY']
+          PY
+          manager uninstall --purge --confirm audnext-ci
+          test -s "$library/.audiobook-root"
+          test -s "$target/library/.audiobook-root"
       - name: Clean up the test instance
         if: always()
         run: |

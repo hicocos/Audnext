@@ -21,6 +21,8 @@
 !web/src/**
 
 !LICENSE
+!compose.yaml
+!deploy/postgresql.conf
 !deploy/grants.sql
 !deploy/nginx.conf.in
 !deploy/render-nginx.py

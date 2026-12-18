@@ -1,3 +1,4 @@
+import { randomUUID } from "@/lib/browser";
 import { useState } from "react";
 import { Check, ListMusic, ListPlus, Plus } from "lucide-react";
 import { useApp } from "@/contexts/AppContext";
@@ -14,7 +15,7 @@ export function NewList({ onCreated, book }: { onCreated: (id: string) => void; 
   const { accountRequest } = useApp();
   const { notify } = useToast();
   const [name, setName] = useState("");
-  const [id, setId] = useState(() => crypto.randomUUID());
+  const [id, setId] = useState(() => randomUUID());
   const [creating, setCreating] = useState(false);
   const create = async () => {
     if (creating || !name.trim()) return;
@@ -27,7 +28,7 @@ export function NewList({ onCreated, book }: { onCreated: (id: string) => void; 
       );
       notify(book ? "已创建书单并加入这本书" : "书单已创建", "success");
       setName("");
-      setId(crypto.randomUUID());
+      setId(randomUUID());
       onCreated(id);
     } catch (e) {
       notify(describeError(e), "error");

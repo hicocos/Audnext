@@ -7,7 +7,7 @@
 **A self-hosted audiobook server with a web player and listening progress that follows you across devices**
 
 <p>
-  <a href="https://github.com/hicocos/Audnext/releases/latest"><img src="https://img.shields.io/badge/release-v0.2.0-326fe8?style=flat-square" alt="Release v0.2.0" /></a>
+  <a href="https://github.com/hicocos/Audnext/releases/latest"><img src="https://img.shields.io/badge/release-v0.3.0-326fe8?style=flat-square" alt="Release v0.3.0" /></a>
   <a href="https://docs.audnext.com/"><img src="https://img.shields.io/badge/docs-docs.audnext.com-27a979?style=flat-square" alt="Documentation" /></a>
   <a href="https://github.com/hicocos/Audnext/actions/workflows/docker.yml"><img src="https://img.shields.io/badge/docker-amd64%20%7C%20arm64-2496ed?style=flat-square&logo=docker&logoColor=white" alt="Docker amd64 / arm64" /></a>
   <a href="docs/plugins/audiobookshelf.md"><img src="https://img.shields.io/badge/Audiobookshelf-API-6e56cf?style=flat-square" alt="Audiobookshelf API" /></a>
@@ -43,21 +43,21 @@
 
 ## 🚀 Quick start
 
-On a Linux amd64 or arm64 host, install Docker Engine with the Compose plugin, Git, Bash, curl and Python 3. Run these commands to start the prebuilt release.
+On a Linux AMD64 or ARM64 host, run the following command. It allows the installer to use Docker’s official installation script if Docker is missing.
 
 ```bash
-git clone --branch v0.2.0 https://github.com/hicocos/Audnext.git
-cd Audnext
-mkdir -p library
-bash deploy/docker/pull-image.sh && docker compose up -d
-docker compose ps -a
+curl -fsSL https://raw.githubusercontent.com/hicocos/Audnext/main/install.sh -o install-audnext.sh && sudo bash install-audnext.sh install --install-docker
 ```
 
-1. [Create the first administrator](deploy/docker/README.md#创建首位管理员) with a password of at least 12 characters.
-2. Open [https://localhost:8443](https://localhost:8443) on the host. The default setup listens on loopback and generates a self-signed certificate. For remote access, [configure your domain and TLS certificate](deploy/docker/README.md#换端口或使用域名).
-3. Add a book under `library/`. Follow the [first library guide](deploy/docker/README.md#放入第一本书) to create the root marker, bind the folder and run a scan.
+1. Choose **1** and press Enter to use HTTP port `8080`, or enter a different port.
+2. Enter the absolute path to your audiobooks, or press Enter for `/opt/audnext/library`. The installer prints the URL, installation directory and library path.
+3. Open `http://server-ip:port/` to set the site name, administrator account and password. Bind a directory in the admin panel and start a scan.
 
-For an existing installation, read the [backup and restore guide](deploy/docker/backup.md) before following the [upgrade steps](deploy/docker/README.md#日常维护).
+Anyone who can access a new installation can create the first administrator. Complete setup before opening access. For public use, configure your own [HTTPS reverse proxy](deploy/docker/README.md#一键安装的反向代理).
+
+Run `sudo audnext` or `sudo audnext-manager` to open the menu. Choose **9** to view or change the library mount. Use `sudo audnext update` to back up and update. Existing manual deployments should use the [manual upgrade steps](deploy/docker/README.md#日常维护).
+
+[Installer guide](deploy/docker/README.md#一键安装与管理) · [Manual Docker Compose](deploy/docker/README.md#启动) · [Backup and restore](deploy/docker/backup.md)
 
 ## 📂 Library layout
 
@@ -74,13 +74,13 @@ library/
             └── 02 Chapter Two.mp3
 ```
 
-If you already have a library, set `AB_LIBRARY_DIR` in `.env` to its absolute path and run `docker compose up -d` again. The default mount is read-only and the scanner keeps the audio in place. See [naming and metadata](docs/audiobook-scanning.md) or [importing from Audiobookshelf](docs/abs-import.md).
+The installer mounts your library read-only at the same absolute path on the host and in the containers. Run `sudo audnext library` to inspect or change it. See [naming and metadata](docs/audiobook-scanning.md) or [importing from Audiobookshelf](docs/abs-import.md).
 
 ## 📱 Clients
 
 | Client | How to connect | Guide |
 | :--- | :--- | :--- |
-| **Web** | Open your site's HTTPS address on a phone or computer. | [Player controls](https://docs.audnext.com/docs/reader/player/) |
+| **Web** | Open the installation URL or your own domain on a phone or computer. | [Player controls](https://docs.audnext.com/docs/reader/player/) |
 | **Audiobookshelf** | Enable the compatibility plugin in the admin panel. Visit `/abs` on your site, copy the full URL into your client and sign in with a reader account. | [Supported features and devices](docs/plugins/audiobookshelf.md) |
 | **Custom app** | Sign in and browse with the native API. Playback uses a separate endpoint with a client certificate. | [API example](docs/develop/api.md) · [Playback and sync](docs/develop/playback.md) |
 | **Linux offline client** | Download an authorized book, listen offline and sync when reconnected. | [Reference client](clients/offline/README.md) |

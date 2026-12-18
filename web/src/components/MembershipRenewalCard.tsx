@@ -1,3 +1,4 @@
+import { randomUUID } from "@/lib/browser";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useVisibleRefresh } from "@/hooks/useVisibleRefresh";
 import { useListeningRefresh } from "@/hooks/useListeningRefresh";
@@ -183,7 +184,7 @@ export function MembershipRenewalCard({
 
     const payload = { days: quote.days, max_points: quote.max_points };
     const sig = JSON.stringify(payload);
-    const key = keysRef.current.get(sig) ?? crypto.randomUUID();
+    const key = keysRef.current.get(sig) ?? randomUUID();
     keysRef.current.set(sig, key);
 
     try {

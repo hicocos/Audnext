@@ -10,7 +10,7 @@ case "${1:-help}" in
     add-library)
         shift
         if [ "$#" -eq 2 ]; then
-            set -- "$@" /srv/audiobook/library
+            set -- "$@" "${AB_SCAN_BASE_DIR:-/srv/audiobook/library}"
         fi
         exec /opt/audiobook/bin/audiobook-api add-library "$@"
         ;;

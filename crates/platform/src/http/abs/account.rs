@@ -10,7 +10,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::Connection;
 
-use super::{catalog::resource_id, refresh_credential, set_refresh_cookie};
+use super::{REFRESH_COOKIE, catalog::resource_id, refresh_credential};
 use crate::{
     http::{Problem, accounts, auth::Api, input::typed_input},
     pg::{
@@ -142,7 +142,13 @@ async fn password(
         if refresh.is_some_and(|(_, tokens)| tokens) {
             return Ok(Json(json!({"success":true,"user":{"accessToken":issued.access,"refreshToken":issued.refresh}})).into_response());
         }
-        set_refresh_cookie(&mut response, &issued.refresh, issued.refresh_max_age);
+        api.cookies(&headers).append(
+            &mut response,
+            REFRESH_COOKIE,
+            &issued.refresh,
+            "/abs",
+            issued.refresh_max_age,
+        );
     }
     Ok(response)
 }

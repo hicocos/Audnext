@@ -1,3 +1,4 @@
+import { withLock } from "./browser.ts";
 import { anySignal, timeoutSignal, checkAbort } from "./abort.ts";
 import type { Identity } from "./types";
 
@@ -80,7 +81,12 @@ export function describeError(error: unknown): string {
   if (quotaNames[error.reason]) return quotaNames[error.reason];
   if (error.status === 429)
     return error.retryAfter ? `操作频繁，请在 ${error.retryAfter} 秒后重试` : "操作频繁，请稍后重试";
-  if (error.status === 503 && error.code !== "SITE_MAINTENANCE" && !error.code.startsWith("TELEGRAM_") && !error.code.startsWith("GEETEST_"))
+  if (
+    error.status === 503 &&
+    error.code !== "SITE_MAINTENANCE" &&
+    !error.code.startsWith("TELEGRAM_") &&
+    !error.code.startsWith("GEETEST_")
+  )
     return "服务暂不可用，请稍后重试";
   if (error.status === 413) return "提交的内容过大，请减少内容后重试";
   if (error.message && /\p{Script=Han}/u.test(error.message)) return error.message;
@@ -185,8 +191,7 @@ export function assertIdentity(identity: Identity): void {
 
 let refreshing: Promise<Identity> | undefined;
 export function refreshIdentity(): Promise<Identity> {
-  refreshing ??= navigator.locks
-    .request("audiobook-auth-refresh", () => request<Identity>("/auth/refresh", "POST"))
+  refreshing ??= withLock("audiobook-auth-refresh", () => request<Identity>("/auth/refresh", "POST"))
     .then((identity) => identity)
     .finally(() => {
       refreshing = undefined;

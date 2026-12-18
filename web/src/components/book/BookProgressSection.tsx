@@ -1,3 +1,4 @@
+import { randomUUID } from "@/lib/browser";
 import { RemoveRecords } from "@/components/RemoveRecords";
 import { useActionResult } from "@/hooks/useActionResult";
 import { RibbonMark } from "@/components/glass/SaveMark";
@@ -73,7 +74,7 @@ export function BookProgressSection({ book, playable }: { book: BookDetail; play
       const fp = JSON.stringify([path, method, payload]);
       let entry = receiptsRef.current.get(scope);
       if (!entry || entry.fp !== fp) {
-        entry = { fp, key: crypto.randomUUID() };
+        entry = { fp, key: randomUUID() };
         receiptsRef.current.set(scope, entry);
       }
       try {

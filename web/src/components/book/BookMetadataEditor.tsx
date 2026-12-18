@@ -1,3 +1,4 @@
+import { randomUUID } from "@/lib/browser";
 import { useState } from "react";
 import { Save } from "lucide-react";
 import { useApp } from "@/contexts/AppContext";
@@ -86,7 +87,7 @@ export function BookMetadataEditor({
         `/items/${book.item_id}/metadata`,
         "PATCH",
         { expected_revision: book.revision, fields },
-        crypto.randomUUID(),
+        randomUUID(),
       );
       notify("人工元数据已保存", "success");
       onSaved();

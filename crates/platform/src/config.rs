@@ -145,14 +145,18 @@ pub fn database_url(role: &str) -> Result<String> {
     }
 }
 
+pub(crate) fn http_listener() -> Result<bool> {
+    Ok(number("AB_HTTP_ONLY", 0, 0, 1)? == 1)
+}
+
 pub fn origin() -> Result<String> {
     let origin = env::var("AB_PUBLIC_ORIGIN").context("set AB_PUBLIC_ORIGIN")?;
     let parsed = Url::parse(&origin).context("AB_PUBLIC_ORIGIN is invalid")?;
     ensure!(
-        parsed.scheme() == "https"
+        (parsed.scheme() == "https" || (http_listener()? && parsed.scheme() == "http"))
             && parsed.origin().ascii_serialization() == origin
             && origin.len() <= 512,
-        "AB_PUBLIC_ORIGIN must be the canonical HTTPS origin without a trailing slash"
+        "AB_PUBLIC_ORIGIN must be a canonical site origin without a trailing slash (HTTPS unless AB_HTTP_ONLY=1)"
     );
     Ok(origin)
 }

@@ -1,5 +1,9 @@
 -- Check the application grants without taking write locks or changing data.
 SELECT has_table_privilege('public.users', 'SELECT')
+   AND has_table_privilege('public.administrator_initialization','SELECT')
+   AND NOT has_table_privilege('public.administrator_initialization','DELETE')
+   AND NOT has_table_privilege('public.administrator_initialization','TRUNCATE')
+   AND has_function_privilege('public.initialize_administrator(text,text,text)','EXECUTE')
    AND has_table_privilege('public.builtin_plugins', 'SELECT')
    AND has_column_privilege('public.builtin_plugins', 'enabled', 'UPDATE')
    AND NOT has_column_privilege('public.builtin_plugins', 'id', 'UPDATE')

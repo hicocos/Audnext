@@ -200,6 +200,7 @@ struct Join {
 
 async fn join(State(api): State<Api>, request: Request) -> Result<Response, Problem> {
     api.check_origin(request.headers())?;
+    let cookies = api.cookies(request.headers());
     let input = typed_input::<Join>(request).await?;
     if input
         .web_device_name
@@ -264,7 +265,17 @@ async fn join(State(api): State<Api>, request: Request) -> Result<Response, Prob
             active: true,
             is_operator: false,
         };
-        match issue_session(&api, &account, None, &name, identity::Transport::Web, None).await {
+        match issue_session(
+            &api,
+            &account,
+            None,
+            &name,
+            identity::Transport::Web,
+            None,
+            cookies,
+        )
+        .await
+        {
             Ok(response) => return Ok((StatusCode::CREATED, response).into_response()),
             // The account and invitation have already committed. Never report
             // a failed registration or ask the caller to repeat the write.

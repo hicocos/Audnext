@@ -64,6 +64,10 @@ jobs:
           digest="sha256:$(sha256sum index.json | cut -d' ' -f1)"
           docker buildx imagetools create --tag "$registry:$GITHUB_REF_NAME" "$registry@$digest"
           docker buildx imagetools inspect --raw "$registry:$GITHUB_REF_NAME" | cmp index.json -
+          cp "$GITHUB_WORKSPACE/install.sh" install-audnext.sh
+          bash -n install-audnext.sh
+          sha256sum install-audnext.sh > install-audnext.sh.sha256
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
             --title "$GITHUB_REF_NAME" --notes-file "$RUNNER_TEMP/notes.md" \
+            install-audnext.sh{,.sha256} \
             audnext-linux-{amd64,arm64}.tar.gz{,.sha256}

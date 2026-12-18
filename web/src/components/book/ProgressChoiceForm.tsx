@@ -1,3 +1,4 @@
+import { randomUUID } from "@/lib/browser";
 import { useId, useRef, useState } from "react";
 import { usePlayer } from "@/contexts/PlayerContext";
 import { ApiError, describeError } from "@/lib/api";
@@ -39,7 +40,7 @@ export function ProgressChoiceForm({
       const selection: ProgressChoice =
         choice === "position" ? { choice, position: positionAt(manual!, ms) } : { choice };
       const payload = JSON.stringify([record.current.revision, record.current_media_version_id, selection]);
-      if (request.current?.payload !== payload) request.current = { payload, key: crypto.randomUUID() };
+      if (request.current?.payload !== payload) request.current = { payload, key: randomUUID() };
       await player.resolveConflict(record, selection, request.current.key);
     } catch (e) {
       setIssue(

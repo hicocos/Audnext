@@ -1,3 +1,4 @@
+import { sha256Hex } from "./browser.ts";
 import { ApiError, assertIdentity, openAttachment } from "./api.ts";
 import { anySignal, checkAbort } from "./abort.ts";
 import type { Identity } from "./types";
@@ -109,8 +110,7 @@ export async function readTrack(
   checkAbort(signal);
   if (total !== file.bytes) throw new Error("音轨下载不完整，请重试");
   progress({ phase: "verify" });
-  const sha = await crypto.subtle.digest("SHA-256", bytes);
-  const actual = Array.from(new Uint8Array(sha), (v) => v.toString(16).padStart(2, "0")).join("");
+  const actual = await sha256Hex(bytes);
   checkAbort(signal);
   if (actual !== file.digest) throw new Error("文件校验失败，请重新下载");
   return new Blob([bytes], { type: file.type });
@@ -126,7 +126,7 @@ export async function downloadAttachment(
   onProgress: (state: DownloadProgress) => void,
 ): Promise<"verified" | "requested"> {
   if (!downloadPath.test(file.url)) throw new Error("无效的下载地址");
-  const stream = canVerify(file) && !!globalThis.crypto?.subtle && typeof ReadableStream !== "undefined";
+  const stream = canVerify(file) && typeof ReadableStream !== "undefined";
   const stall = new AbortController();
   const combined = anySignal([signal, stall.signal]);
   let timer: number | undefined;

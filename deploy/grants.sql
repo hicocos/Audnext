@@ -407,4 +407,10 @@ SELECT to_regclass('public.abs_playback_logins') IS NOT NULL AS abs_playback_log
 \if :abs_playback_logins
 GRANT SELECT, INSERT ON abs_playback_logins TO :"api_role";
 \endif
+SELECT to_regprocedure('public.initialize_administrator(text,text,text)') IS NOT NULL AS web_setup \gset
+\if :web_setup
+REVOKE ALL ON FUNCTION public.initialize_administrator(text,text,text) FROM PUBLIC, :"worker_role";
+GRANT EXECUTE ON FUNCTION public.initialize_administrator(text,text,text) TO :"api_role";
+GRANT SELECT ON administrator_initialization TO :"api_role";
+\endif
 COMMIT;

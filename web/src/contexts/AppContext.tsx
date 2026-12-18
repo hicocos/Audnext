@@ -1,3 +1,4 @@
+import { randomUUID, withLock } from "@/lib/browser";
 import type { TelegramProof } from "@/lib/telegram";
 import { CaptchaError, guardedAction, guardedRequest } from "@/lib/geetest";
 import { deviceLabel, rememberDevice, savedDevice, withSavedDevice } from "@/lib/device";
@@ -244,7 +245,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       setSite((current) => current && { ...current, ...changes });
       void refreshSite();
       try {
-        localStorage.setItem(SITE_UPDATED, crypto.randomUUID());
+        localStorage.setItem(SITE_UPDATED, randomUUID());
       } catch {
         // The current tab is already synchronized.
       }
@@ -446,7 +447,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const bootSession = useCallback(async () => {
     const pending = localStorage.getItem(PENDING_LOGOUT_KEY);
     if (pending) {
-      await navigator.locks.request<void>(AUTH_LOCK, async () => {
+      await withLock<void>(AUTH_LOCK, async () => {
         if (localStorage.getItem(PENDING_LOGOUT_KEY) !== pending) return;
         clearSignedInState(false);
         try {
@@ -555,7 +556,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
   const login: AppContextValue["login"] = useCallback(
     async ({ username, password, telegram, newlyRegistered }) => {
-      return navigator.locks.request(AUTH_LOCK, async () => {
+      return withLock(AUTH_LOCK, async () => {
         const storedDevice = newlyRegistered ? null : savedDevice(username);
         const credentials = { username, password };
         try {
@@ -618,7 +619,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
             return false;
           }
         }
-        return navigator.locks.request(AUTH_LOCK, async () => {
+        return withLock(AUTH_LOCK, async () => {
           const created = await request<Identity | { user_id: string }>("/auth/join", "POST", {
             ...input,
             web_device_name: deviceLabel(),
@@ -649,7 +650,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
   const logout = useCallback(
     async (beforeLogout?: () => Promise<unknown>) => {
-      await navigator.locks.request(AUTH_LOCK, async () => {
+      await withLock(AUTH_LOCK, async () => {
         const current = identityRef.current;
         if (!current || localStorage.getItem(identityKey) !== identityScope(current)) return;
         const scope = identityScope(current);

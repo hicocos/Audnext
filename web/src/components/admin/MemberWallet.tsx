@@ -1,3 +1,4 @@
+import { randomUUID } from "@/lib/browser";
 import { useState } from "react";
 import { useApp } from "@/contexts/AppContext";
 import { useToast } from "@/contexts/ToastContext";
@@ -61,7 +62,7 @@ export function MemberWallet({
       body = { delta, reason: reason.trim() };
     }
     setMessage("");
-    setPending({ key: crypto.randomUUID(), body });
+    setPending({ key: randomUUID(), body });
   }
   async function submit() {
     if (!pending || busy) return;

@@ -43,6 +43,8 @@ function Recovery({ message, children }: { message: string; children?: ReactNode
 function AppRoutes() {
   const {
     authReady,
+    site,
+    sitePending,
     identity,
     sessionError,
     retrySession,
@@ -67,7 +69,7 @@ function AppRoutes() {
       </Recovery>
     );
   }
-  if (!authReady || (identity && !profile)) return <Loading />;
+  if (!authReady || (identity && !profile) || (!identity && !site && sitePending)) return <Loading />;
   if (!identity && sessionError) {
     return (
       <Recovery message={`暂时无法确认登录状态。${sessionError}`}>
@@ -94,8 +96,7 @@ function AppRoutes() {
 }
 
 function browserIssue() {
-  if (!window.isSecureContext) return "请通过 HTTPS 打开书库，以便使用安全登录和进度同步。";
-  if (typeof navigator.locks?.request !== "function" || !crypto.randomUUID || !window.HTMLDialogElement)
+  if (!window.crypto?.getRandomValues || !window.HTMLDialogElement || (!navigator.locks && !window.indexedDB))
     return "浏览器缺少账号和进度同步所需的功能，请使用较新版本的浏览器。";
   try {
     localStorage.getItem("audnext:theme");

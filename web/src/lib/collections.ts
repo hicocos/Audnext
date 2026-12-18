@@ -1,3 +1,4 @@
+import { randomUUID } from "./browser.ts";
 import { ApiError } from "./api.ts";
 import type { AccountRequestFn, Collection } from "./types";
 
@@ -33,7 +34,7 @@ export async function saveCollection(
       base_item_ids: prior.slice(start, end),
       item_ids: itemIds.slice(start, nextEnd),
     },
-    crypto.randomUUID(),
+    randomUUID(),
   );
 }
 

@@ -1,11 +1,11 @@
 //! Registration hints are independent of authentication. Only a verified
 //! password login can use them, and the database always checks the owner.
 use super::{
-    Api, Problem, REFRESH_COOKIE, REFRESH_HEADER, audiobookshelf_credential, cookie, single_header,
+    Api, Cookies, Problem, REFRESH_COOKIE, REFRESH_HEADER, audiobookshelf_credential, single_header,
 };
 use crate::pg::identity::{self, AbsDevice};
 use axum::{
-    http::{HeaderMap, HeaderValue, header},
+    http::{HeaderMap, header},
     response::Response,
 };
 use serde::Deserialize;
@@ -53,13 +53,13 @@ pub(super) fn identify(
         ))));
     }
     if allow_cookie
-        && let Some(value) = cookie(headers, DEVICE_COOKIE)?
+        && let Some(value) = api.cookies(headers).read(headers, DEVICE_COOKIE)?
         && let Ok(id) = Uuid::parse_str(value)
     {
         return Ok(AbsDevice::Remembered(id));
     }
     let refresh = match single_header(headers, REFRESH_HEADER)? {
-        None if allow_cookie => cookie(headers, REFRESH_COOKIE)?,
+        None if allow_cookie => api.cookies(headers).read(headers, REFRESH_COOKIE)?,
         value => value,
     };
     if let Some(value) = refresh
@@ -73,12 +73,7 @@ pub(super) fn identify(
     Ok(AbsDevice::Shared)
 }
 
-pub(super) fn set_cookie(response: &mut Response, id: Option<Uuid>, age: i64) {
+pub(super) fn set_cookie(cookies: Cookies, response: &mut Response, id: Option<Uuid>, age: i64) {
     let id = id.map(|v| v.to_string()).unwrap_or_default();
-    let mut value = HeaderValue::from_str(&format!(
-        "{DEVICE_COOKIE}={id}; Path=/abs/login; Max-Age={age}; Secure; HttpOnly; SameSite=Strict"
-    ))
-    .expect("generated device cookie");
-    value.set_sensitive(true);
-    response.headers_mut().append(header::SET_COOKIE, value);
+    cookies.append(response, DEVICE_COOKIE, &id, "/abs/login", age);
 }

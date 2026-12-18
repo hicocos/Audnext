@@ -1,3 +1,4 @@
+import { randomUUID } from "@/lib/browser";
 import { PendingScan, ScanAutomationButton } from "./ScanAutomation";
 import { useEffect, useRef, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router";
@@ -206,7 +207,7 @@ export function ScanSettings({
         "/jobs",
         "POST",
         { type: "scan", library_id: library.library_id, mode, root_id: selectedRoot?.root_id },
-        crypto.randomUUID(),
+        randomUUID(),
       );
       notify("已提交「" + library.name + "」的扫描任务", "success");
       roots.reload();

@@ -74,7 +74,10 @@ def main():
     parser.add_argument("--server-name", required=True)
     parser.add_argument("--trusted-proxy", type=ipaddress.ip_address,
                         help="Trust the immediate loopback proxy's X-Forwarded-For header")
-    for name in ("state", "cert", "key", "web", "media"):
+    parser.add_argument("--http-only", action="store_true", help="Serve HTTP for direct access or external TLS termination")
+    for name in ("cert", "key"):
+        parser.add_argument(f"--{name}", type=Path)
+    for name in ("state", "web", "media"):
         parser.add_argument(f"--{name}", type=Path, required=True)
     parser.add_argument("--app-listen", help="Additional HTTPS address for clients enrolled in the App CA")
     for name in ("app-ca", "app-crl", "app-socket-dir"):
@@ -104,8 +107,22 @@ def main():
         if not re.fullmatch(r"[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?", args.server_name):
             raise ValueError("server name must be a DNS name or IPv4 address")
         values = {"listen": listen, "upstream": upstream, "server_name": args.server_name}
-        for name in ("state", "cert", "key", "web", "media"):
+        for name in ("state", "web", "media"):
             values[name] = str(nginx_path(getattr(args, name)))
+        if args.http_only:
+            if args.cert or args.key or args.app_listen:
+                raise ValueError("HTTP cannot be combined with local TLS or App mTLS")
+            values.update(listener_tls="", server_tls="", upstream_host="$http_host",
+                          public_scheme="$public_scheme", host_check="")
+        else:
+            if not args.cert or not args.key:
+                raise ValueError("HTTPS requires cert and key")
+            values.update(listener_tls=" ssl", upstream_host=args.server_name, public_scheme="https",
+                          host_check=f'        if ($host != "{args.server_name}") {{ return 421; }}',
+                          server_tls=f"""        ssl_certificate {nginx_path(args.cert)};
+        ssl_certificate_key {nginx_path(args.key)};
+        ssl_protocols TLSv1.2 TLSv1.3;
+""")
         web, media = (Path(values[name]) for name in ("web", "media"))
         if web == media or web in media.parents or media in web.parents:
             raise ValueError("the public web root and the media tree must be separate")
@@ -144,6 +161,12 @@ def main():
         values["media_socket"] = str(socket_path)
         template = Path(__file__).with_name("nginx.conf.in").read_text()
         common, body = template.split("@BEGIN_CLIENT_SERVER@\n", 1)
+        if args.http_only:
+            common += """    map $http_x_forwarded_proto $public_scheme {
+        default http;
+        https https;
+    }
+"""
         server, footer = body.split("@END_CLIENT_SERVER@\n", 1)
         client_servers = render(server, values | {
             "api_upstream": "audiobook_api",

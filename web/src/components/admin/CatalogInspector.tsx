@@ -1,3 +1,4 @@
+import { randomUUID } from "@/lib/browser";
 import { Diagnostic } from "@/components/admin/Diagnostic";
 import { useId, useState } from "react";
 import {
@@ -120,7 +121,7 @@ export function CatalogInspector({
         "/operations/items/" + book.item_id + "/retry",
         "POST",
         undefined,
-        crypto.randomUUID(),
+        randomUUID(),
       );
       notify("媒体复查任务已提交", "success");
       onJob(job.job_id);
@@ -132,7 +133,7 @@ export function CatalogInspector({
         "/jobs",
         "POST",
         { type: "prebuild", item_id: book.item_id, media_version_id: book.media_version_id, profile },
-        crypto.randomUUID(),
+        randomUUID(),
       );
       notify("媒体预生成任务已提交", "success");
       setProfile("");
@@ -153,7 +154,7 @@ export function CatalogInspector({
         "/items/" + book.item_id + "/metadata",
         "PATCH",
         { expected_revision: book.revision, ...patch },
-        crypto.randomUUID(),
+        randomUUID(),
       );
       notify("书目信息已更新", "success");
       setDrafts({});

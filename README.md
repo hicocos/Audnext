@@ -7,7 +7,7 @@
 **自托管有声书服务器，支持本地书库管理、网页播放和跨设备续听**
 
 <p>
-  <a href="https://github.com/hicocos/Audnext/releases/latest"><img src="https://img.shields.io/badge/release-v0.2.0-326fe8?style=flat-square" alt="Release v0.2.0" /></a>
+  <a href="https://github.com/hicocos/Audnext/releases/latest"><img src="https://img.shields.io/badge/release-v0.3.0-326fe8?style=flat-square" alt="Release v0.3.0" /></a>
   <a href="https://docs.audnext.com/"><img src="https://img.shields.io/badge/docs-docs.audnext.com-27a979?style=flat-square" alt="Documentation" /></a>
   <a href="https://github.com/hicocos/Audnext/actions/workflows/docker.yml"><img src="https://img.shields.io/badge/docker-amd64%20%7C%20arm64-2496ed?style=flat-square&logo=docker&logoColor=white" alt="Docker amd64 / arm64" /></a>
   <a href="docs/plugins/audiobookshelf.md"><img src="https://img.shields.io/badge/Audiobookshelf-API-6e56cf?style=flat-square" alt="Audiobookshelf API" /></a>
@@ -43,21 +43,21 @@
 
 ## 🚀 快速部署
 
-在 Linux 主机上安装 Docker Engine、Compose 插件、Git、Bash、curl 和 Python 3。首次安装可直接使用正式版镜像。
+在 Linux AMD64 或 ARM64 主机上执行以下命令。缺少 Docker 时，脚本会使用 Docker 官方安装程序。
 
 ```bash
-git clone --branch v0.2.0 https://github.com/hicocos/Audnext.git
-cd Audnext
-mkdir -p library
-bash deploy/docker/pull-image.sh && docker compose up -d
-docker compose ps -a
+curl -fsSL https://raw.githubusercontent.com/hicocos/Audnext/main/install.sh -o install-audnext.sh && sudo bash install-audnext.sh install --install-docker
 ```
 
-1. 按[创建首位管理员](deploy/docker/README.md#创建首位管理员)设置账号和密码。
-2. 在部署主机上打开 [https://localhost:8443](https://localhost:8443)。默认只允许本机访问，首次启动使用自签名证书。远程访问见 [HTTPS 与域名配置](deploy/docker/README.md#换端口或使用域名)。
-3. 把音频放进 `library/`，按[放入第一本书](deploy/docker/README.md#放入第一本书)创建目录标记，在「管理后台 → 扫描入库」绑定目录并开始扫描。
+1. 选择 **1 安装 Audnext**。端口默认 `8080`，按回车即可。
+2. 输入已有有声书目录的绝对路径，或回车使用 `/opt/audnext/library`。成功后会显示访问地址、安装目录和书库路径。
+3. 打开 `http://服务器IP:端口/`，设置站点名称、管理员账号和密码。登录后到「管理后台 → 扫描入库」绑定目录并扫描。
 
-已有实例请先阅读[停机备份与恢复](deploy/docker/backup.md)，再按[版本升级说明](deploy/docker/README.md#日常维护)更新。
+首次打开网页即可创建管理员，请在对外开放前完成设置。直连使用 HTTP，公网访问请自行配置 [HTTPS 反向代理](deploy/docker/README.md#一键安装的反向代理)。
+
+运行 `sudo audnext` 或 `sudo audnext-manager` 打开管理菜单。选 **9 书库目录** 查看或更换挂载，运行 `sudo audnext update` 备份并更新。已有手动部署请继续按[原方式升级](deploy/docker/README.md#日常维护)。
+
+[安装与管理](deploy/docker/README.md#一键安装与管理) · [手动 Docker Compose 部署](deploy/docker/README.md#启动) · [备份与恢复](deploy/docker/backup.md)
 
 ## 📂 整理书库
 
@@ -74,13 +74,13 @@ library/
             └── 02 孔乙己.mp3
 ```
 
-已有书库可在 `.env` 中设置 `AB_LIBRARY_DIR` 指向原目录，再重新运行 `docker compose up -d`。默认只读挂载，扫描时无需复制整套音频。详见[目录命名与识别规则](docs/audiobook-scanning.md)和[从 Audiobookshelf 迁移](docs/abs-import.md)。
+一键安装时，容器按宿主机的相同绝对路径只读挂载书库。使用 `sudo audnext library` 查看或更换目录。详见[目录命名与识别规则](docs/audiobook-scanning.md)和[从 Audiobookshelf 迁移](docs/abs-import.md)。
 
 ## 📱 连接客户端
 
 | 客户端 | 连接方式 | 使用说明 |
 | :--- | :--- | :--- |
-| **网页** | 在手机或电脑浏览器打开站点 HTTPS 地址 | [播放器与定时](https://docs.audnext.com/docs/reader/player/) |
+| **网页** | 在手机或电脑浏览器打开安装时显示的地址或自己的域名 | [播放器与定时](https://docs.audnext.com/docs/reader/player/) |
 | **Audiobookshelf** | 管理员在插件中心启用兼容层。读者打开站点下的 `/abs`，复制完整地址到客户端，用普通读者账号登录 | [兼容范围与设备名额](docs/plugins/audiobookshelf.md) |
 | **自建 App** | 用原生 API 登录和浏览书库，播放时使用独立的设备证书入口 | [接入示例](docs/develop/api.md) · [播放与同步](docs/develop/playback.md) |
 | **Linux 离线客户端** | 下载获准的书目，离线收听，联网后提交记录 | [参考客户端](clients/offline/README.md) |
