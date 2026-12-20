@@ -22,6 +22,8 @@ import { challenge, type CaptchaMode } from "@/lib/geetest";
 import {
   modes,
   availableScenes,
+  needsInvisibleTest,
+  testCaptcha,
   toggleAll,
   type Rules,
   type Settings,
@@ -259,6 +261,14 @@ export function AdminGeetestPage() {
     setConfirm(false);
     setError("");
     try {
+      if (needsInvisibleTest(saved, rules)) {
+        try {
+          await testCaptcha(accountRequest, saved, "invisible");
+        } catch (reason) {
+          reportProblem(`未保存设置。无感验证测试未通过，${describeError(reason)}`);
+          return;
+        }
+      }
       apply(
         await accountRequest<Settings>(endpoint, "PUT", {
           revision: saved.revision,

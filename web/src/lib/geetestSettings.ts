@@ -1,4 +1,5 @@
-import type { CaptchaMode, CaptchaScene, Presentation } from "./geetest";
+import { challenge, type CaptchaMode, type CaptchaScene, type Challenge, type Presentation } from "./geetest";
+import type { AccountRequestFn } from "./types";
 
 export const modes: { value: CaptchaMode; label: string; setup: string }[] = [
   { value: "smart", label: "极验 · 智能验证", setup: "按极验控制台的智能策略决定是否出题。" },
@@ -39,6 +40,20 @@ export interface Settings extends Rules {
   revision: number;
   key_available: boolean;
   provider: { captcha_id: string; verified: boolean } | null;
+}
+
+// Checking the ID and key does not establish whether this ID can run an invisible probe.
+export function needsInvisibleTest(saved: Settings, next: Rules) {
+  return next.enabled && scenes.some(({ id }) =>
+    next.policy.scenes[id] === "invisible" && (!saved.enabled || saved.policy.scenes[id] !== "invisible")
+  );
+}
+
+export async function testCaptcha(request: AccountRequestFn, saved: Settings, mode: CaptchaMode) {
+  const input = { revision: saved.revision, mode };
+  const params = await request<Challenge>("/admin/geetest/challenge", "POST", input);
+  const geetest = await challenge(params.captcha_id, saved.policy, params);
+  await request("/admin/geetest/test", "POST", { ...input, geetest });
 }
 
 export interface CredentialInput {

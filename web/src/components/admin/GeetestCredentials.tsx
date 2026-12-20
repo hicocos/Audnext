@@ -9,8 +9,8 @@ import {
   GlassSelect,
   InfoCallout,
 } from "@/components/glass";
-import { credentialProblem, modes, scenes, type Settings, type CredentialInput } from "@/lib/geetestSettings";
-import { challenge, type CaptchaMode, type Challenge } from "@/lib/geetest";
+import { credentialProblem, modes, scenes, testCaptcha, type Settings, type CredentialInput } from "@/lib/geetestSettings";
+import type { CaptchaMode } from "@/lib/geetest";
 import { describeError } from "@/lib/api";
 import { useApp } from "@/contexts/AppContext";
 
@@ -197,10 +197,7 @@ function TestDialog({ saved, onClose }: Pick<EditorProps, "saved" | "onClose">) 
     setBusy(true);
     setResult(undefined);
     try {
-      const input = { revision: saved.revision, mode };
-      const params = await accountRequest<Challenge>("/admin/geetest/challenge", "POST", input);
-      const geetest = await challenge(params.captcha_id, saved.policy, params);
-      await accountRequest("/admin/geetest/test", "POST", { ...input, geetest });
+      await testCaptcha(accountRequest, saved, mode);
       setResult({ ok: true, message: "测试通过" });
     } catch (reason) {
       setResult({ ok: false, message: describeError(reason) });
@@ -250,7 +247,7 @@ function TestDialog({ saved, onClose }: Pick<EditorProps, "saved" | "onClose">) 
         <a
           target="_blank"
           rel="noopener noreferrer"
-          href="https://docs.geetest.com/gt4/features/direct"
+          href={`https://docs.geetest.com/gt4/features/${mode === "invisible" ? "invisible" : "direct"}`}
           className="inline-flex items-center gap-1 text-sm text-[var(--accent)] hover:underline"
         >
           查看极验配置说明

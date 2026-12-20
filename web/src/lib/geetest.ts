@@ -172,7 +172,7 @@ function createWidget(configure: Configure, timeout: number) {
         }
         return;
       case "challenge":
-        if (mode === "invisible") return fail(new CaptchaError("极验要求出题，请检查无感验证配置"));
+        if (mode === "invisible") return fail(new CaptchaError("当前极验 ID 要求出题，请检查极验控制台的无感探针设置"));
         return;
       case "cancel":
         return dismiss();
