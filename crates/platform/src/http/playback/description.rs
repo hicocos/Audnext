@@ -55,11 +55,41 @@ struct Saved<'a> {
     layout_v1: LayoutReference,
 }
 
-pub(super) fn direct(session: &Session, target: Uuid, position: Position) -> Value {
-    json!({
+fn resource(version: Uuid, track: &store::Track) -> DirectResource {
+    let id = track.track_id;
+    DirectResource {
+        kind: "tracks",
+        resource_id: id,
+        track_id: id,
+        url: format!("/api/v1/media/{version}/tracks/{id}"),
+        content_type: track.content_type.clone(),
+        time_origin_ms: track.offset_ms,
+        etag: media::source_etag(id, &track.sha256, track.snapshot_cache_key),
+        length_bytes: track.size_bytes,
+    }
+}
+
+pub(super) fn direct(
+    session: &Session,
+    target: Uuid,
+    position: Position,
+    layout: &Timeline,
+) -> Value {
+    let mut fields = json!({
         "session": session.value(), "target_id": target,
         "position": position, "mode": "direct", "state": "ready", "job_id": null,
-    })
+    });
+    // In a mixed edition never advertise an incompatible original. Older
+    // players request a fresh target when the next track isn't listed.
+    if let Some(formats) = &session.playback_formats
+        && !layout.tracks.iter().all(|t| super::direct(formats, t))
+    {
+        fields["resources"] = json!([resource(
+            layout.media_version_id,
+            super::selected_track(layout, position)
+        )]);
+    }
+    fields
 }
 
 pub(super) async fn save(
@@ -68,7 +98,7 @@ pub(super) async fn save(
     fields: &Value,
     layout: &Timeline,
 ) -> Result<(), crate::pg::Error> {
-    let cache_keys = if fields["mode"] == "direct" {
+    let cache_keys = if fields["mode"] == "direct" && fields.get("resources").is_none() {
         layout
             .tracks
             .iter()
@@ -93,25 +123,14 @@ pub(super) async fn save(
 impl Description {
     pub(super) fn new(fields: Value, timeline: Timeline) -> Self {
         let version = timeline.media_version_id;
-        let resources = (fields["mode"] == "direct").then(|| {
-            timeline
-                .tracks
-                .iter()
-                .map(|track| {
-                    let id = track.track_id;
-                    DirectResource {
-                        kind: "tracks",
-                        resource_id: id,
-                        track_id: id,
-                        url: format!("/api/v1/media/{version}/tracks/{id}"),
-                        content_type: track.content_type.clone(),
-                        time_origin_ms: track.offset_ms,
-                        etag: media::source_etag(id, &track.sha256, track.snapshot_cache_key),
-                        length_bytes: track.size_bytes,
-                    }
-                })
-                .collect()
-        });
+        let resources =
+            (fields["mode"] == "direct" && fields.get("resources").is_none()).then(|| {
+                timeline
+                    .tracks
+                    .iter()
+                    .map(|track| resource(version, track))
+                    .collect()
+            });
         Self {
             fields,
             timeline: Some(timeline.display_names()),

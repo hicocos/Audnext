@@ -423,7 +423,7 @@ impl Attempt<'_> {
             return Err(Failure("DERIVED_INVALID_OUTPUT"));
         }
         let mut manifest = String::new();
-        manifest.push_str(&format!("#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:{target}\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PLAYLIST-TYPE:EVENT\n"));
+        manifest.push_str(&format!("#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:{target}\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PLAYLIST-TYPE:EVENT\n#EXT-X-START:TIME-OFFSET=0,PRECISE=YES\n"));
         let init = init.id;
         manifest.push_str(&format!(
             "#EXT-X-MAP:URI=\"/api/v1/media/{version}/segments/{init}\"\n"

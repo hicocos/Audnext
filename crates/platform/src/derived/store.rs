@@ -20,6 +20,7 @@ pub(super) const AAC_SAMPLE_RATE: &str = "48000";
 pub(super) const AAC_CHANNELS: &str = "1";
 const FULL_EDITION: u32 = 1;
 const SINGLE_TRACK_WINDOW: u32 = 2;
+const SINGLE_TRACK_MP4: u32 = 3;
 
 #[derive(Clone, Deserialize, Serialize)]
 pub(crate) struct Spec {
@@ -48,6 +49,9 @@ pub(crate) struct Source {
 #[serde(tag = "format", rename_all = "snake_case")]
 pub(crate) enum Output {
     Mp4,
+    TrackMp4 {
+        track: Uuid,
+    },
     Transport {
         track: Uuid,
         #[serde(flatten)]
@@ -146,9 +150,9 @@ impl Spec {
                 .iter()
                 .filter(|t| match &output {
                     Output::Mp4 => true,
-                    Output::Hls { track, .. } | Output::Transport { track, .. } => {
-                        t.track_id == *track
-                    }
+                    Output::TrackMp4 { track }
+                    | Output::Hls { track, .. }
+                    | Output::Transport { track, .. } => t.track_id == *track,
                 })
                 .map(|track| Source {
                     track: track.track_id,
@@ -157,12 +161,14 @@ impl Spec {
                     stream: track.stream_index,
                     offset: track.offset_ms,
                     duration: track.duration_ms,
-                    copy: track.codec.as_deref() == Some("aac") && matches!(output, Output::Mp4),
+                    copy: track.codec.as_deref() == Some("aac")
+                        && matches!(output, Output::Mp4 | Output::TrackMp4 { .. }),
                     label: track.label.clone(),
                 })
                 .collect(),
             policy: match output {
                 Output::Mp4 => FULL_EDITION,
+                Output::TrackMp4 { .. } => SINGLE_TRACK_MP4,
                 Output::Hls { .. } | Output::Transport { .. } => SINGLE_TRACK_WINDOW,
             },
             output,
@@ -174,7 +180,8 @@ impl Spec {
     // contain the full edition. Version 2 windows bind only their source
     // track, plus the same immutable version ID and full timeline signature.
     pub(super) fn supported(&self) -> bool {
-        self.policy == FULL_EDITION
+        (self.policy == FULL_EDITION && !matches!(self.output, Output::TrackMp4 { .. }))
+            || (self.policy == SINGLE_TRACK_MP4 && matches!(self.output, Output::TrackMp4 { .. }))
             || (self.policy == SINGLE_TRACK_WINDOW
                 && matches!(self.output, Output::Hls { .. } | Output::Transport { .. }))
     }
@@ -189,6 +196,16 @@ impl Spec {
                 && track.duration_ms == input.duration
                 && track.label == input.label
         };
+        if self.policy == SINGLE_TRACK_MP4 {
+            let (Output::TrackMp4 { track }, [input]) = (&self.output, self.tracks.as_slice())
+            else {
+                return false;
+            };
+            return input.track == *track
+                && timeline.tracks.iter().any(|t| {
+                    matches(t, input) && input.copy == (t.codec.as_deref() == Some("aac"))
+                });
+        }
         if self.policy == SINGLE_TRACK_WINDOW {
             let (Output::Hls { track, .. } | Output::Transport { track, .. }, [input]) =
                 (&self.output, self.tracks.as_slice())
@@ -213,6 +230,7 @@ impl Spec {
         // in complete tracks. Covers and mutable catalog fields are omitted.
         let container = match self.output {
             Output::Mp4 => "mp4-faststart",
+            Output::TrackMp4 { .. } => "track-mp4-faststart",
             Output::Hls { .. } => "hls-fmp4-event",
             Output::Transport { .. } => "hls-mpegts-vod",
         };
@@ -229,7 +247,7 @@ impl Spec {
 
     fn mode(&self) -> &'static str {
         match self.output {
-            Output::Mp4 => "mp4",
+            Output::Mp4 | Output::TrackMp4 { .. } => "mp4",
             Output::Hls { .. } | Output::Transport { .. } => "hls",
         }
     }
@@ -258,18 +276,41 @@ pub(crate) async fn select(
     session: &Session,
     timeline: &Timeline,
     position: Position,
+    force_transcode: bool,
 ) -> Result<Uuid, Error> {
     let hls = session.playback_hls && session.playback_mode == "transcode";
-    let prefer_archive = hls
+    let adaptive = session.playback_formats.is_some();
+    // A cached full MP4 edition can be reused one track at a time. Do not
+    // send a decoder that just failed back to the same AAC bitstream.
+    let prefer_archive = !force_transcode
+        && (hls || adaptive)
         && session.playback_mp4
         && match session.target_job_id {
             Some(job) => !is_manifest(conn, job).await?,
             None => true,
-        };
-    let output = if hls && !prefer_archive {
-        window(settings, timeline, position)
-    } else {
+        }
+        && sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT FROM scan_jobs WHERE version_id=$1 AND mode='mp4'
+                AND state='succeeded' AND generation_spec->'output'->>'format'='mp4')",
+        )
+        .bind(timeline.media_version_id)
+        .fetch_one(&mut *conn)
+        .await?;
+    let requested = || {
+        if hls {
+            window(settings, timeline, position)
+        } else if adaptive {
+            Output::TrackMp4 {
+                track: position.track_id,
+            }
+        } else {
+            Output::Mp4
+        }
+    };
+    let output = if prefer_archive {
         Output::Mp4
+    } else {
+        requested()
     };
     let mut spec = Spec::new(conn, settings, session.item_id, timeline, output).await?;
     cache::lock(conn).await?;
@@ -284,7 +325,7 @@ pub(crate) async fn select(
             timeline,
             spec.source_version,
             spec.toolchain,
-            window(settings, timeline, position),
+            requested(),
         );
     }
     let job = enqueue_locked(conn, settings, session.user_id, spec, "on_demand", None).await?;

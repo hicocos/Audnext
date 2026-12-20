@@ -710,11 +710,19 @@ fn playback_format(data: &ProbeData, stream: &Stream) -> DirectFormat {
         s.codec_type.as_deref() != Some("video")
             || s.disposition.as_ref().is_some_and(|d| d.attached_pic == 1)
     });
+    // Some M4A muxers leave ~114 ms of AAC priming in both start times.
+    // Only widen that case. Never let an edit list shift an entire chapter,
+    // or an unrelated video/alternate soundtrack through the raw-file path.
+    let tolerance = if (container, codec) == ("mp4", "aac") {
+        0.250
+    } else {
+        0.050
+    };
     let near_zero = |start: Option<&str>| {
         start.is_none_or(|value| {
             value
                 .parse::<f64>()
-                .is_ok_and(|seconds| seconds.abs() <= 0.050)
+                .is_ok_and(|seconds| seconds.abs() <= tolerance)
         })
     };
     let content_type = match (container, codec) {
@@ -760,6 +768,67 @@ mod tests {
                 {"start_time": "30.000", "end_time":"46.028", "tags":{"title":"Second"}}
             ]
         }"#).unwrap()
+    }
+
+    #[test]
+    fn aac_priming_preserves_the_original_audio_timeline() {
+        for start in ["0.113991", "-0.113991", "0.250", "-0.250"] {
+            let mut data = mp4();
+            data.format.start_time = Some(start.into());
+            data.streams[0].start_time = Some(start.into());
+            let audio = parse(data, 10, None).unwrap();
+            assert_eq!(audio.duration_ms, 46_000);
+            assert_eq!(
+                audio.format.unwrap().content_type.as_deref(),
+                Some("audio/mp4")
+            );
+        }
+        for start in ["0.250001", "-0.251", "NaN", "inf", "bad"] {
+            let mut data = mp4();
+            data.format.start_time = Some(start.into());
+            assert!(
+                playback_format(&data, &data.streams[0])
+                    .content_type
+                    .is_none()
+            );
+            data.streams[0].start_time = data.format.start_time.take();
+            assert!(
+                playback_format(&data, &data.streams[0])
+                    .content_type
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn aac_tolerance_does_not_relax_other_direct_play_guards() {
+        let mut data = mp4();
+        data.streams[0].start_time = Some("0.114".into());
+        data.streams[0].codec_name = Some("alac".into());
+        assert!(
+            playback_format(&data, &data.streams[0])
+                .content_type
+                .is_none()
+        );
+        data.streams[0].codec_name = Some("aac".into());
+        data.streams.push(mp4().streams.remove(0));
+        assert!(
+            playback_format(&data, &data.streams[0])
+                .content_type
+                .is_none()
+        );
+        data.streams[1].codec_type = Some("video".into());
+        assert!(
+            playback_format(&data, &data.streams[0])
+                .content_type
+                .is_none()
+        );
+        data.streams[1].disposition = Some(Disposition { attached_pic: 1 });
+        assert!(
+            playback_format(&data, &data.streams[0])
+                .content_type
+                .is_some()
+        );
     }
 
     #[test]

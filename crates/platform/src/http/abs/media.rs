@@ -281,6 +281,7 @@ async fn play(
             mode: if direct { "direct" } else { "transcode" },
             hls: !direct,
             mp4: false,
+            formats: None,
         },
     )
     .await?;

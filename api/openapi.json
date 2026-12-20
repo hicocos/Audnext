@@ -2117,7 +2117,7 @@
         "security": [{"accessCookie": []}, {"appMutualTLS": [], "accessBearer": []}],
         "tags": ["播放会话"],
         "summary": "创建固定媒体版本的播放会话",
-        "description": "Web 使用站点访问 Cookie，写请求携带精确同源 Origin。App 在独立 mTLS 入口使用当前设备 Bearer。device_id 须与凭据绑定。默认使用现行版本，显式版本须属于同一本书且可播放。省略 start_position 时尝试从已确认进度映射，无法映射返回 RESUME_POSITION_REQUIRED，无进度时从书首开始。direct_only 要求整本书均可直放，auto 根据声明的能力选择直放、重封装或转码。返回新的 progress 分支及初始基础修订。响应丢失时以原键和内容重传。撤回使用原键和内容，撤回后重传返回 SESSION_CLOSED。收到 preparing 时使用返回的 target_id 查询最新播放描述。原生 App 应在同一 mTLS 入口检查书目详情的 permissions.play。会话是否有效看 session.state，是否已有可读资源看顶层 state。",
+        "description": "Web 使用站点访问 Cookie，写请求携带精确同源 Origin。App 在独立 mTLS 入口使用当前设备 Bearer。device_id 须与凭据绑定。默认使用现行版本，显式版本须属于同一本书且可播放。省略 start_position 时尝试从已确认进度映射，无法映射返回 RESUME_POSITION_REQUIRED，无进度时从书首开始。direct_only 要求整本书均可直放，auto 根据声明的能力逐轨选择直放、重封装或转码。返回新的 progress 分支及初始基础修订。响应丢失时以原键和内容重传。撤回使用原键和内容，撤回后重传返回 SESSION_CLOSED。收到 preparing 时使用返回的 target_id 查询最新播放描述。原生 App 应在同一 mTLS 入口检查书目详情的 permissions.play。会话是否有效看 session.state，是否已有可读资源看顶层 state。",
         "parameters": [{"$ref": "#/components/parameters/idempotency"}, {"$ref": "#/components/parameters/native_origin"}, {"$ref": "#/components/parameters/native_content_encoding"}],
         "requestBody": {
           "required": true,
@@ -6554,7 +6554,7 @@
           "device_id": {"$ref": "#/components/schemas/Id", "description": "传入登录响应的 device.device_id，必须与访问凭据所属设备一致。"},
           "item_id": {"$ref": "#/components/schemas/Id", "description": "从 GET /api/v1/items 响应的 items[].item_id 取得。"},
           "capabilities": {"$ref": "#/components/schemas/Capabilities", "description": "只声明播放器实际支持的格式和 HLS 能力。"},
-          "preference": {"type": "string", "enum": ["auto", "direct_only"], "description": "auto 允许按能力重封装或转码。direct_only 要求整本书的音轨都能直放。"},
+          "preference": {"type": "string", "enum": ["auto", "direct_only"], "description": "auto 逐轨优先直放，其次重封装 AAC，必要时转码。direct_only 要求整本书的音轨都能直放。"},
           "media_version_id": {"$ref": "#/components/schemas/Id", "description": "可省略，默认取当前版本。显式指定的版本必须属于同一本书。"},
           "start_position": {"$ref": "#/components/schemas/Position", "description": "省略时尝试映射已确认进度。指定时使用所选版本的完整位置。"}
         },
@@ -6569,6 +6569,7 @@
           "branch_id": {"$ref": "#/components/schemas/Id", "description": "提交同步批次时使用的分支号，独立维护基线和序号。"},
           "device_id": {"$ref": "#/components/schemas/Id"},
           "branch_mode": {"$ref": "#/components/schemas/BranchMode", "description": "progress 可更新续播位置，history_only 仅补历史。"},
+          "track_selection": {"type": "boolean", "description": "为 true 时支持逐轨选择、if_target_id 条件预取及单次强制转码。旧会话或旧站点可省略。"},
           "item_id": {"$ref": "#/components/schemas/Id"},
           "media_version_id": {"$ref": "#/components/schemas/Id", "description": "本会话绑定的媒体版本，重扫后保持不变。"},
           "state": {"type": "string", "enum": ["active", "suspended", "closed"], "description": "控制会话状态。active 仍可能在准备音频。suspended 先续期再选目标，closed 需新建会话。"},
@@ -6634,7 +6635,7 @@
               "mode": {"type": "string", "enum": ["direct", "remux", "transcode"]},
               "state": {"const": "ready", "description": "播放目标的媒体准备状态，只有 ready 才能读取资源。"},
               "job_id": {"anyOf": [{"$ref": "#/components/schemas/Id"}, {"type": "null"}]},
-              "resources": {"type": "array", "items": {"$ref": "#/components/schemas/MediaResource"}, "minItems": 1, "description": "直放及逐轨产物按 position.track_id 选择。HLS 选择当前窗口清单。"}
+              "resources": {"type": "array", "items": {"$ref": "#/components/schemas/MediaResource"}, "minItems": 1, "description": "直放及逐轨产物按 position.track_id 选择。资源不一定覆盖全书，缺少目标音轨时重新选择播放目标。HLS 选择当前窗口清单。"}
             },
             "required": ["session", "target_id", "timeline", "position", "mode", "state", "job_id", "resources"],
             "if": {"properties": {"mode": {"const": "direct"}}},
@@ -6661,7 +6662,11 @@
       "PlaybackTarget": {
         "type": "object",
         "additionalProperties": false,
-        "properties": {"position": {"$ref": "#/components/schemas/Position"}},
+        "properties": {
+          "position": {"$ref": "#/components/schemas/Position"},
+          "if_target_id": {"$ref": "#/components/schemas/Id", "description": "仅当前目标仍匹配时才切换，否则返回 409 PLAYBACK_TARGET_CHANGED。用于下一段预取。"},
+          "force_transcode": {"type": "boolean", "default": false, "description": "设备解码失败后，仅对本次目标强制 HLS 转码。要求逐轨自动模式并已声明支持 HLS。"}
+        },
         "required": ["position"]
       },
       "Event": {

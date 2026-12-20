@@ -3502,3 +3502,16 @@ BEGIN
 END;
 $$;
 REVOKE ALL ON FUNCTION initialize_administrator(text,text,text) FROM PUBLIC;
+-- migration: 0065_track_playback
+-- NULL preserves the mode of legacy, direct-only and Audiobookshelf sessions.
+-- Save at most the 32 advertised pairs, never a copy of the entire timeline.
+ALTER TABLE playback_sessions ADD COLUMN playback_formats jsonb
+    CHECK (jsonb_typeof(playback_formats)='array' AND jsonb_array_length(playback_formats)<=32);
+
+-- Pre-0065 probes discarded the start times and stream counts. Re-probe
+-- rejected AAC in MP4 on the next scan. Keep playback metadata and all
+-- published media, versions, sessions and progress intact in the meantime.
+DELETE FROM scan_file_cache c USING media_formats f
+ WHERE (f.sha256,f.size_bytes)=(c.sha256,c.size_bytes)
+   AND f.container='mp4' AND f.codec='aac' AND f.content_type IS NULL
+   AND c.probe #>> '{Valid,stream}'=f.stream_index::text;

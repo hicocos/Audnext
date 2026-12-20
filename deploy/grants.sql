@@ -62,7 +62,7 @@ GRANT UPDATE (file_diagnostics) ON scan_runs TO :"worker_role";
 \endif
 GRANT SELECT, INSERT, UPDATE (claiming_until), DELETE ON scan_workers TO :"worker_role";
 GRANT SELECT ON media_formats TO :"api_role", :"worker_role";
-GRANT INSERT ON media_formats TO :"worker_role";
+GRANT INSERT, UPDATE(content_type) ON media_formats TO :"worker_role";
 GRANT SELECT, INSERT ON playback_sessions, user_progress, user_completion, user_bookmarks,
     playback_batches, playback_events, playback_conflicts TO :"api_role";
 GRANT UPDATE ON playback_sessions, user_progress, user_completion, user_bookmarks TO :"api_role";

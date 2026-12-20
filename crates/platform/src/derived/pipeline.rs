@@ -188,6 +188,13 @@ impl<'a> Attempt<'a> {
         }
         let (bytes, count) = match spec.output {
             Output::Mp4 => archive_reservation(&spec.tracks, timeline.chapters.len())?,
+            Output::TrackMp4 { .. } => {
+                let track = &spec.tracks[0];
+                archive_reservation(
+                    &spec.tracks,
+                    timeline.track_chapters(track.offset, track.duration).len(),
+                )?
+            }
             Output::Hls { track, window } | Output::Transport { track, window } => {
                 let input = spec
                     .tracks
@@ -214,7 +221,7 @@ impl<'a> Attempt<'a> {
         cache::reserve(self.runtime.pg(), self.settings, self.job, bytes, count).await?;
         let version = (spec.version, spec.source_version.clone());
         let publication = match spec.output {
-            Output::Mp4 => self.complete(&spec, &timeline, bytes).await?,
+            Output::Mp4 | Output::TrackMp4 { .. } => self.complete(&spec, &timeline, bytes).await?,
             Output::Hls { track, window } | Output::Transport { track, window } => {
                 let input = spec
                     .tracks

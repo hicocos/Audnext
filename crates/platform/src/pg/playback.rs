@@ -119,6 +119,13 @@ pub(crate) async fn position_at(
     Ok(span.and_then(|span| span.at(version, ms)))
 }
 
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Format {
+    pub container: String,
+    pub codec: String,
+}
+
 #[derive(sqlx::FromRow, Serialize)]
 pub struct Track {
     pub track_id: Uuid,
@@ -394,6 +401,7 @@ pub struct Session {
     pub playback_mode: String,
     pub playback_hls: bool,
     pub playback_mp4: bool,
+    pub(crate) playback_formats: Option<Json<Vec<Format>>>,
     pub target_job_id: Option<Uuid>,
     pub target_position: Option<Json<Position>>,
 }
@@ -402,6 +410,7 @@ impl Session {
     pub fn value(&self) -> serde_json::Value {
         serde_json::json!({
             "session_id": self.session_id, "branch_id": self.branch_id, "branch_mode": self.branch_mode,
+            "track_selection": self.playback_formats.is_some(),
             "device_id": self.device_id, "item_id": self.item_id, "media_version_id": self.version_id,
             "initial_base_revision": self.initial_base_revision, "start_position": self.start_position.0,
             "state": self.state, "sync_deadline_at": self.sync_deadline_at, "active_until": self.active_until,
@@ -416,6 +425,7 @@ pub(crate) struct SessionOptions<'a> {
     pub mode: &'a str,
     pub hls: bool,
     pub mp4: bool,
+    pub formats: Option<&'a [Format]>,
 }
 
 pub(crate) async fn create_session(
@@ -430,8 +440,8 @@ pub(crate) async fn create_session(
         "WITH created AS (
             INSERT INTO playback_sessions(session_id,branch_id,user_id,device_id,item_id,version_id,
                 initial_base_revision,start_position,active_until,sync_deadline_at,target_id,target_position,
-                playback_mode,playback_hls,playback_mp4,media_channel)
-            VALUES($1,$2,$3,$4,$5,$6,$7,$8,now()+interval '2 hours',now()+interval '30 days',$9,$8,$10,$11,$12,$13)
+                playback_mode,playback_hls,playback_mp4,media_channel,playback_formats)
+            VALUES($1,$2,$3,$4,$5,$6,$7,$8,now()+interval '2 hours',now()+interval '30 days',$9,$8,$10,$11,$12,$13,$15)
             RETURNING *
          ), abs_owner AS (
             INSERT INTO abs_playback_logins(session_id,family_id)
@@ -451,7 +461,7 @@ pub(crate) async fn create_session(
     .bind(options.session_id).bind(Uuid::new_v4()).bind(principal.user_id).bind(principal.device_id)
     .bind(item).bind(position.media_version_id).bind(revision).bind(Json(position))
     .bind(options.target).bind(options.mode).bind(options.hls).bind(options.mp4).bind(options.channel)
-    .bind(principal.family_id)
+    .bind(principal.family_id).bind(options.formats.map(Json))
     .fetch_optional(conn).await?.ok_or(Error::Missing)
 }
 

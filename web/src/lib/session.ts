@@ -11,6 +11,7 @@ export interface Session {
   session_id: string;
   branch_id: string;
   branch_mode: BranchMode;
+  track_selection?: boolean;
   item_id: string;
   device_id: string;
   media_version_id: string;

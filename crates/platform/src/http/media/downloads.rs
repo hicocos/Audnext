@@ -237,7 +237,7 @@ pub(in crate::http) async fn manifest(
             "WITH archive AS (
                 SELECT j.job_id,j.generation,j.result_artifact_ids FROM scan_jobs j JOIN derived_outputs o USING(job_id)
                 WHERE j.version_id=$1 AND j.state='succeeded' AND o.retired_at IS NULL
-                  AND j.mode='mp4' AND NOT o.detached
+                  AND j.mode='mp4' AND j.generation_spec->'output'->>'format'='mp4' AND NOT o.detached
                 ORDER BY j.ended_at DESC,j.job_id DESC LIMIT 1
              ), published AS MATERIALIZED (
                 SELECT job_id,generation,unnest(result_artifact_ids) AS file_id FROM archive
@@ -260,7 +260,7 @@ pub(in crate::http) async fn manifest(
             }
             let published: bool = sqlx::query_scalar(
                 "SELECT EXISTS(SELECT FROM scan_jobs WHERE version_id=$1 AND state='succeeded'
-                   AND mode='mp4' AND cardinality(result_artifact_ids)>0)",
+                   AND mode='mp4' AND generation_spec->'output'->>'format'='mp4' AND cardinality(result_artifact_ids)>0)",
             )
             .bind(version)
             .fetch_one(&mut *conn)
@@ -527,7 +527,7 @@ async fn resource(
          FROM scan_jobs j JOIN derived_outputs o USING(job_id) JOIN derived_files f USING(job_id)
          JOIN media_tracks t ON t.track_id=f.track_id AND t.version_id=j.version_id AND t.offset_ms=f.origin_ms
          WHERE j.version_id=$1 AND j.state='succeeded' AND o.retired_at IS NULL
-           AND j.mode='mp4'
+           AND j.mode='mp4' AND j.generation_spec->'output'->>'format'='mp4'
            AND $3 IS NULL AND f.file_id=$2 AND f.kind='artifacts' AND f.generation=j.generation AND f.file_id=ANY(j.result_artifact_ids)",
     ).bind(version).bind(id).bind(attachment_type).fetch_optional(&mut *conn).await.map_err(pg::Error::from)?;
     if let Some(file) = file {
@@ -540,7 +540,7 @@ async fn resource(
         return Ok((media, source));
     }
     let retired: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT FROM scan_jobs WHERE version_id=$1 AND mode='mp4'
+        "SELECT EXISTS(SELECT FROM scan_jobs WHERE version_id=$1 AND mode='mp4' AND generation_spec->'output'->>'format'='mp4'
            AND state='succeeded' AND $2=ANY(result_artifact_ids))",
     )
     .bind(version)

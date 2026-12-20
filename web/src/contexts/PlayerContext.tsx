@@ -652,6 +652,9 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
         endMs: resource.window_end_ms ?? track.offset_ms + track.duration_ms,
         stop,
       };
+      // A mixed book may leave HLS at a track boundary. Drain the current
+      // SourceBuffer before attaching the new progressive resource.
+      let nextTrack: PlaybackReceipt | undefined;
       mediaRef.current = media;
       audio.preload = "auto";
       audio.defaultPlaybackRate = rateRef.current;
@@ -788,9 +791,11 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
             cancelMedia(true);
             const current = playbackRef.current;
             const following =
-              resource.kind !== "manifests" && current.state === "ready" && mediaFor(current, next)
-                ? current
-                : await selectTarget(branchRef.current, next, signal);
+              nextTrack && samePosition(nextTrack.position, next)
+                ? nextTrack
+                : resource.kind !== "manifests" && current.state === "ready" && mediaFor(current, next)
+                  ? current
+                  : await selectTarget(branchRef.current, next, signal);
             await applyRef.current(following, next, false, signal);
           }
         });
@@ -824,7 +829,11 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
               const ready = await sessionsRef.current!.ready(receipt, stop.signal);
               checkAbort(stop.signal);
               const following = mediaFor(ready, at);
-              if (following?.kind !== "manifests") throw new Error("缺少后续播放窗口");
+              if (!following) throw new Error("缺少后续播放窗口");
+              if (following.kind !== "manifests") {
+                nextTrack = ready;
+                return null;
+              }
               return following;
             },
             onAdvance: (endMs) => {

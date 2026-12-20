@@ -280,13 +280,18 @@ pub(super) async fn cache(
         .build()
         .execute(&mut *tx)
         .await?;
+    // Identical files can occur more than once in a scan window. PostgreSQL
+    // cannot update the same conflict target twice in a single statement.
+    let mut seen = std::collections::HashSet::new();
     let streams: Vec<_> = entries
         .iter()
         .filter_map(|row| {
             let Probe::Valid(audio) = row.probe else {
                 return None;
             };
-            Some((row, audio.stream, audio.format.as_ref()?))
+            let format = audio.format.as_ref()?;
+            seen.insert((row.hash, row.size, audio.stream))
+                .then_some((row, audio.stream, format))
         })
         .collect();
     if !streams.is_empty() {
@@ -302,7 +307,7 @@ pub(super) async fn cache(
                 .push_bind(&format.content_type);
         });
         formats
-            .push(" ON CONFLICT DO NOTHING")
+            .push(REFRESH_FORMAT)
             .build()
             .execute(&mut *tx)
             .await?;
@@ -327,6 +332,14 @@ pub(super) async fn cache(
     Ok(())
 }
 
+// Old probes did not retain stream counts or start times. Promote a previously
+// rejected M4A only after probing that exact stream again under the new rules.
+const REFRESH_FORMAT: &str = " ON CONFLICT (sha256,size_bytes,stream_index)
+    DO UPDATE SET content_type=excluded.content_type
+    WHERE media_formats.content_type IS NULL AND excluded.content_type='audio/mp4'
+      AND (media_formats.container,media_formats.codec)=('mp4','aac')
+      AND (excluded.container,excluded.codec)=('mp4','aac')";
+
 pub(super) async fn register_media(
     conn: &mut PgConnection,
     hash: &[u8],
@@ -343,10 +356,10 @@ pub(super) async fn register_media(
     if let Probe::Valid(audio) = probe
         && let Some(format) = &audio.format
     {
-        sqlx::query(
+        sqlx::query(&format!(
             "INSERT INTO media_formats(sha256,size_bytes,stream_index,container,codec,content_type)
-             VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING",
-        )
+             VALUES($1,$2,$3,$4,$5,$6){REFRESH_FORMAT}"
+        ))
         .bind(hash)
         .bind(size)
         .bind(audio.stream)

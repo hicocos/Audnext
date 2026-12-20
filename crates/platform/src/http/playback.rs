@@ -26,7 +26,7 @@ use crate::{
     pg::{
         self, catalog,
         identity::Principal,
-        playback::{self as store, Position, Session, Timeline},
+        playback::{self as store, Format, Position, Session, Timeline},
     },
     scan::{media_dir, objects, track_health},
 };
@@ -123,13 +123,6 @@ struct Capabilities {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Format {
-    container: String,
-    codec: String,
-}
-
-#[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Preference {
     Auto,
@@ -158,13 +151,6 @@ impl Create {
         Ok(())
     }
 
-    fn supports(&self, track: &store::Track) -> bool {
-        self.capabilities.formats.iter().any(|pair| {
-            track.container.as_deref() == Some(&pair.container)
-                && track.codec.as_deref() == Some(&pair.codec)
-        })
-    }
-
     fn mp4(&self) -> bool {
         self.capabilities
             .formats
@@ -172,41 +158,57 @@ impl Create {
             .any(|pair| pair.container == "mp4" && pair.codec == "aac")
     }
 
-    fn playback_mode(&self, timeline: &Timeline) -> Result<&'static str, Problem> {
-        if timeline
-            .tracks
-            .iter()
-            .all(|track| track.content_type.is_some() && self.supports(track))
-        {
-            return Ok("direct");
+    fn session_formats(&self, timeline: &Timeline) -> Result<Option<&[Format]>, Problem> {
+        let formats = &self.capabilities.formats;
+        if matches!(self.preference, Preference::Auto) && (self.mp4() || self.capabilities.hls) {
+            return Ok(Some(formats));
         }
-        let mp4 = self.mp4();
-        if matches!(self.preference, Preference::DirectOnly) || (!mp4 && !self.capabilities.hls) {
-            return Err(Problem::Domain(
-                StatusCode::CONFLICT,
-                "DIRECT_UNSUPPORTED",
-                "设备能力与可用的音频封装和编码不兼容",
-            ));
+        if timeline.tracks.iter().all(|t| direct(formats, t)) {
+            return Ok(None);
         }
-        // Where supported, use a short HLS window for incompatible AAC
-        // containers too, so the first play need not remux an entire edition.
-        if mp4
-            && !self.capabilities.hls
-            && timeline
-                .tracks
-                .iter()
-                .all(|track| track.codec.as_deref() == Some("aac"))
-        {
-            return Ok("remux");
-        }
-        Ok("transcode")
+        Err(Problem::Domain(
+            StatusCode::CONFLICT,
+            "DIRECT_UNSUPPORTED",
+            "设备能力与可用的音频封装和编码不兼容",
+        ))
     }
+}
+
+fn direct(formats: &[Format], track: &store::Track) -> bool {
+    track.content_type.is_some()
+        && formats.iter().any(|f| {
+            track.container.as_ref() == Some(&f.container) && track.codec.as_ref() == Some(&f.codec)
+        })
+}
+
+fn mode_for(formats: &[Format], mp4: bool, track: &store::Track) -> &'static str {
+    if direct(formats, track) {
+        "direct"
+    } else if mp4 && track.codec.as_deref() == Some("aac") {
+        "remux"
+    } else {
+        "transcode"
+    }
+}
+
+fn selected_track(layout: &Timeline, position: Position) -> &store::Track {
+    // All callers validate the position against the immutable layout first.
+    let index = layout
+        .tracks
+        .partition_point(|t| t.offset_ms <= position.book_ms);
+    let track = &layout.tracks[index - 1];
+    debug_assert_eq!(track.track_id, position.track_id);
+    track
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Target {
     position: Position,
+    #[serde(default, deserialize_with = "super::books::present")]
+    if_target_id: Option<Uuid>,
+    #[serde(default)]
+    force_transcode: bool,
 }
 
 #[derive(Deserialize)]
@@ -305,8 +307,17 @@ async fn select_derived(
     session: &Session,
     timeline: &Timeline,
     position: Position,
+    force_transcode: bool,
 ) -> Result<Uuid, Problem> {
-    Ok(derived::select(conn, api.runtime.derived(), session, timeline, position).await?)
+    Ok(derived::select(
+        conn,
+        api.runtime.derived(),
+        session,
+        timeline,
+        position,
+        force_transcode,
+    )
+    .await?)
 }
 
 async fn describe_derived(
@@ -344,6 +355,11 @@ async fn describe_derived(
         response["resources"] = Value::Array(
             files
                 .iter()
+                .filter(|file| {
+                    manifest
+                        || session.playback_formats.is_none()
+                        || file.track_id == Some(position.track_id)
+                })
                 .map(|file| {
                     let id = if manifest { job } else { file.file_id };
                     let mut resource = json!({
@@ -457,7 +473,7 @@ async fn create(
         .phase("track_objects", available(&api, &layout, request_id))
         .await?;
 
-    let mode = cmd.playback_mode(&layout)?;
+    let formats = cmd.session_formats(&layout)?;
     let mut conn = trace.phase("write_acquire", pg.acquire()).await?;
     let mut tx = trace
         .phase("write_begin", conn.begin())
@@ -505,6 +521,9 @@ async fn create(
         Some(_) => return Err(INVALID_POSITION),
         None => resume_position(&mut tx, cmd.item_id, &layout, progress.position).await?,
     };
+    let mode = formats.map_or("direct", |pairs| {
+        mode_for(pairs, cmd.mp4(), selected_track(&layout, position))
+    });
     let target = Uuid::new_v4();
     let session = trace
         .phase(
@@ -522,15 +541,16 @@ async fn create(
                     mode,
                     hls: cmd.capabilities.hls,
                     mp4: cmd.mp4(),
+                    formats,
                 },
             ),
         )
         .await?;
     let id = session.session_id;
     let value = if mode == "direct" {
-        description::direct(&session, target, position)
+        description::direct(&session, target, position, &layout)
     } else {
-        let job = select_derived(&api, &mut tx, &session, &layout, position).await?;
+        let job = select_derived(&api, &mut tx, &session, &layout, position, false).await?;
         sqlx::query("UPDATE playback_sessions SET target_job_id=$2 WHERE session_id=$1")
             .bind(id)
             .bind(job)
@@ -646,7 +666,7 @@ async fn description(
     drop(conn);
     available(&api, &layout, request_id.map(|Extension(id)| id)).await?;
     Ok(Json(Description::new(
-        description::direct(&session, target, position),
+        description::direct(&session, target, position, &layout),
         layout,
     )))
 }
@@ -692,7 +712,7 @@ async fn target(
     api.lock_write(&mut tx, &headers, &principal).await?;
     media_access::lock(&mut tx).await?;
     client.playback(&mut tx).await?;
-    let session = load(&mut tx, &principal, id, true).await?;
+    let mut session = load(&mut tx, &principal, id, true).await?;
     if let Some(value) = receipt.lookup(&mut tx).await? {
         return Ok(Json(
             Description::replay(&mut tx, session.item_id, value).await?,
@@ -700,10 +720,42 @@ async fn target(
     }
     require_snapshot(&mut tx, session.version_id).await?;
     active(&session)?;
+    // A late prefetch must never supersede a foreground seek. Compare after
+    // acquiring the session lock and after the idempotent receipt lookup.
+    if cmd.if_target_id.is_some() && session.target_id != cmd.if_target_id {
+        return Err(Problem::Related(
+            "PLAYBACK_TARGET_CHANGED",
+            "current_target_id",
+            session.target_id,
+        ));
+    }
+    if cmd.force_transcode {
+        if session.playback_formats.is_none() || !session.playback_hls {
+            return Err(Problem::InvalidFields);
+        }
+        session.playback_mode = "transcode".to_owned();
+    } else if let Some(formats) = &session.playback_formats {
+        session.playback_mode = mode_for(
+            formats,
+            session.playback_mp4,
+            selected_track(&layout, cmd.position),
+        )
+        .to_owned();
+    }
     let job = if session.playback_mode == "direct" {
         None
     } else {
-        Some(select_derived(&api, &mut tx, &session, &layout, cmd.position).await?)
+        Some(
+            select_derived(
+                &api,
+                &mut tx,
+                &session,
+                &layout,
+                cmd.position,
+                cmd.force_transcode,
+            )
+            .await?,
+        )
     };
     let target = match (session.target_id, session.target_position) {
         (Some(id), Some(position))
@@ -714,12 +766,13 @@ async fn target(
         _ => {
             let target = Uuid::new_v4();
             sqlx::query(
-                "UPDATE playback_sessions SET target_id=$2,target_position=$3,target_job_id=$4 WHERE session_id=$1",
+                "UPDATE playback_sessions SET target_id=$2,target_position=$3,target_job_id=$4,playback_mode=$5 WHERE session_id=$1",
             )
             .bind(id)
             .bind(target)
             .bind(SqlJson(cmd.position))
             .bind(job)
+            .bind(&session.playback_mode)
             .execute(&mut *tx)
             .await
             .map_err(pg::Error::from)?;
@@ -729,7 +782,7 @@ async fn target(
     let value = if let Some(job) = job {
         describe_derived(&mut tx, &session, &layout, target, cmd.position, job).await?
     } else {
-        description::direct(&session, target, cmd.position)
+        description::direct(&session, target, cmd.position, &layout)
     };
     description::save(&receipt, &mut tx, &value, &layout).await?;
     tx.commit().await.map_err(pg::Error::from)?;
@@ -818,4 +871,109 @@ pub(super) async fn release_session(
     sqlx::query("UPDATE playback_sessions SET closed=true,target_id=NULL,target_position=NULL,target_job_id=NULL WHERE session_id=$1 AND NOT closed")
         .bind(id).execute(conn).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn track(number: i32, container: &str, codec: &str, mime: Option<&str>) -> store::Track {
+        store::Track {
+            track_id: Uuid::from_u128(number as u128),
+            ordinal: number,
+            offset_ms: i64::from(number - 1) * 60_000,
+            duration_ms: 60_000,
+            label: None,
+            stream_index: 0,
+            sha256: vec![number as u8; 32],
+            size_bytes: 150_000,
+            container: Some(container.into()),
+            codec: Some(codec.into()),
+            content_type: mime.map(str::to_owned),
+            snapshot_cache_key: None,
+            source_key: None,
+            snapshot_unavailable: false,
+        }
+    }
+
+    fn mixed() -> Timeline {
+        Timeline {
+            media_version_id: Uuid::new_v4(),
+            duration_ms: 240_000,
+            tracks: vec![
+                track(1, "mp4", "aac", Some("audio/mp4")),
+                track(2, "mp4", "aac", None),
+                track(3, "mp4", "alac", Some("audio/mp4")),
+                track(4, "mp4", "aac", Some("audio/mp4")),
+            ],
+            chapters: vec![],
+        }
+    }
+
+    fn create(preference: Preference, hls: bool) -> Create {
+        Create {
+            device_id: Uuid::new_v4(),
+            item_id: Uuid::new_v4(),
+            preference,
+            capabilities: Capabilities {
+                formats: vec![Format {
+                    container: "mp4".into(),
+                    codec: "aac".into(),
+                }],
+                hls,
+            },
+            start_position: None,
+            media_version_id: None,
+        }
+    }
+
+    #[test]
+    fn auto_resolves_current_track_at_exact_boundaries_and_seeks() {
+        let book = mixed();
+        for hls in [true, false] {
+            let cmd = create(Preference::Auto, hls);
+            let formats = cmd.session_formats(&book).ok().flatten().unwrap();
+            for (ms, expected) in [
+                (59_999, "direct"),
+                (60_000, "remux"),
+                (120_000, "transcode"),
+                (180_000, "direct"),
+                (240_000, "direct"),
+                (61_000, "remux"),
+                (0, "direct"),
+            ] {
+                let track = selected_track(&book, book.at(ms).unwrap());
+                assert_eq!(mode_for(formats, cmd.mp4(), track), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn strict_and_hls_only_preferences_are_not_relaxed() {
+        let mut book = mixed();
+        let strict = create(Preference::DirectOnly, true);
+        assert!(strict.session_formats(&book).is_err());
+        let mut force = create(Preference::Auto, true);
+        force.capabilities.formats.clear();
+        assert!(force.session_formats(&book).is_ok());
+        for track in &book.tracks {
+            assert_eq!(mode_for(&[], force.mp4(), track), "transcode");
+        }
+        force.capabilities.hls = false;
+        assert!(force.session_formats(&book).is_err());
+        book.tracks.truncate(1);
+        book.duration_ms = 60_000;
+        assert!(matches!(strict.session_formats(&book), Ok(None)));
+    }
+
+    #[test]
+    fn a_target_remains_backward_compatible_and_rejects_null_preconditions() {
+        let position = mixed().at(0).unwrap();
+        let old: Target = serde_json::from_value(json!({"position":position})).unwrap();
+        assert!(old.if_target_id.is_none() && !old.force_transcode);
+        assert!(
+            serde_json::from_value::<Target>(json!({"position":position,"if_target_id":null}))
+                .is_err()
+        );
+    }
 }

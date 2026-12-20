@@ -36,7 +36,7 @@ python3 app.py https://books.example.org reader \
 }
 ```
 
-省略 `media_version_id` 使用当前版本，省略 `start_position` 由服务器恢复已确认进度，没有进度则从书首开始。显式指定起点时传完整位置对象。`auto` 允许在设备能力范围内重封装或转码，`direct_only` 要求全书均可直放。
+省略 `media_version_id` 使用当前版本，省略 `start_position` 由服务器恢复已确认进度，没有进度则从书首开始。显式指定起点时传完整位置对象。`auto` 逐轨优先直放。设备支持 MP4/AAC 时，不适合直放的 AAC 音轨优先单独重封装，其他不兼容音轨按设备能力转码。`direct_only` 仍要求全书均可直放。
 
 收到 `201` 后，将响应里的 `session` 和 `timeline` 与本次播放绑定。即使书库随后重扫，仍使用本会话的媒体版本和时间轴。
 
@@ -63,10 +63,18 @@ python3 app.py https://books.example.org reader \
 }
 ```
 
-- **直放与逐轨 MP4**。按 `position.track_id` 匹配资源，不要固定取第一条。将 `resource.url` 拼在 App 源地址后。播放器内的秒数为 `(book_ms - time_origin_ms) / 1000`。
+- **直放与逐轨 MP4**。按 `position.track_id` 匹配资源。没有对应资源时重新选择目标，返回的 `mode` 可能随音轨变化。将 `resource.url` 拼在 App 源地址后。播放器内的秒数为 `(book_ms - time_origin_ms) / 1000`。
 - **HLS**。选择 `kind=manifests` 的资源，此时 `track_id` 可为 `null`。清单和后续分段都需传递证书和访问令牌。清单忽略 Range。到达 `window_end_ms` 且还有内容时，按该整书坐标重新选目标。
 - **字节范围**。音轨可发送 `Range: bytes=0-1023`。对 `206` 核实 `Content-Range`。带强 ETag 的 `If-Range` 未命中会返回完整 `200`，不能追加到旧缓存。收到 `416` 先重查长度。
 - **跳转**。向 `POST /api/v1/playback/sessions/{session_id}/playback` 发送 `{"position": <完整位置对象>}`，保存返回的 `target_id` 并重新判断就绪状态。选目标只更新媒体，请另记一条 `seek` 事件。
+
+### 连续播放与解码回退
+
+`session.track_selection=true` 时，客户端可在当前音频完全缓冲后，以 `window_end_ms` 或音轨结束位置请求下一段，附上 `if_target_id` 指向当前目标。只在播放位置仍匹配时接入结果。收到 `409 PLAYBACK_TARGET_CHANGED` 时丢弃过期预取。预取不会提交收听进度。新目标生效后旧分片可能失效，因此须等清单结束且最后一片读完。连续播放从下一段的零毫秒开始。
+
+设备解析或解码失败时，已声明支持 HLS 的自动模式客户端可在选择目标时传 `force_transcode=true`。该开关仅影响这一次请求，同一音轨的后续窗口按需再传。进入下一轨后恢复自动选择。旧站点未声明逐轨能力时只传 `position`。
+
+单音轨 M4A/AAC 的容器及音频起始时间均在正负 250 毫秒以内时允许原音直放。封面图片可保留，包含其他视频或多个音频流时仍需单独处理。升级后重新扫描书库可复查旧版拒绝的 AAC 文件，不改写原始音频。
 
 ## 提交一段真实收听
 
