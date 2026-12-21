@@ -70,6 +70,10 @@ SELECT to_regclass('archived_playback_receipts') IS NOT NULL AS have_archived_pl
 \if :have_archived_playback_receipts
 GRANT SELECT ON archived_playback_receipts TO :"api_role";
 \endif
+SELECT to_regclass('public.user_skip_settings') IS NOT NULL AS have_skip_settings \gset
+\if :have_skip_settings
+GRANT SELECT, INSERT, UPDATE (revision, intro_seconds, outro_seconds) ON user_skip_settings TO :"api_role";
+\endif
 GRANT DELETE ON user_bookmarks TO :"api_role";
 -- These grants also work when provisioning a historical schema.
 SELECT to_regclass('public.playback_branch_progress') IS NOT NULL AS playback_branch_progress \gset

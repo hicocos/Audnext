@@ -2,6 +2,7 @@ pub(super) mod batches;
 mod bookmarks;
 mod conflicts;
 mod removal;
+mod skip;
 
 use axum::{
     Json, Router,
@@ -36,6 +37,10 @@ pub(super) fn routes() -> Router<Api> {
         .merge(removal::routes())
         .route("/api/v1/items/{item_id}/progress", get(progress))
         .route("/api/v1/items/{item_id}/history", get(history))
+        .route(
+            "/api/v1/items/{item_id}/skip-settings",
+            get(skip::get).put(skip::set),
+        )
         .route(
             "/api/v1/items/{item_id}/completion",
             get(completion).put(set_completion),

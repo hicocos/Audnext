@@ -76,6 +76,20 @@ python3 app.py https://books.example.org reader \
 
 单音轨 M4A/AAC 的容器及音频起始时间均在正负 250 毫秒以内时允许原音直放。封面图片可保留，包含其他视频或多个音频流时仍需单独处理。升级后重新扫描书库可复查旧版拒绝的 AAC 文件，不改写原始音频。
 
+## 按专辑跳过片头片尾
+
+用读者的同源会话或 Bearer 访问 `GET /api/v1/items/{item_id}/skip-settings`。该书须可见，账号须有读权和播放权。返回 `item_id`、`revision`、`intro_seconds` 和 `outro_seconds`，初始修订和两项秒数均为 0。设置跟随账号和书目，同一本书更换音频版本后仍生效。
+
+向同一路径发送 `PUT`，带新的 `Idempotency-Key`。用读取到的修订号和两项整数秒数提交。例如首次设置跳过 30 秒片头和 15 秒片尾。
+
+```json
+{"expected_revision":0,"intro_seconds":30,"outro_seconds":15}
+```
+
+两项各允许 0–180 秒，0 表示关闭。保存和清零都会递增独立的修订号，不改动进度、听时或听完状态。重试沿用原键和原文。收到 `409 REVISION_MISMATCH` 时重新读取并让读者确认，避免覆盖另一设备的修改。
+
+客户端优先使用章节，未标记章节时按音轨计算。片头和片尾覆盖整集时完整播放该集。自动跳过前只结算实际收听片段，再记录跳转后的 `seek`。手动拖动、书签和分享链接保留指定位置。
+
 ## 提交一段真实收听
 
 `POST /api/v1/sync/batches` 使用原设备的访问 Bearer，可走普通站点。每批只含一个分支，发送前把批次 ID、事件 ID、序号与完整正文持久化。按分支串行提交，使用 `batch_id` 和 `event_id` 去重。每批 1–100 个事件，同时遵守 `GET /api/v1/me` 的 `limits.sync_batch` 和部署的正文上限。

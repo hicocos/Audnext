@@ -114,6 +114,7 @@
   min-height: 44px;
 }
 .player-more > .player-option-title,
+.player-skip > .player-option-title,
 .player-bookmark > .player-option-title {
   position: sticky;
   top: 0;
@@ -122,6 +123,7 @@
   margin-bottom: 0.875rem;
 }
 .player-bookmark,
+.player-skip,
 .player-more {
   scroll-padding-top: 52px;
 }

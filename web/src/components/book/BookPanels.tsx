@@ -116,7 +116,7 @@ function Chapters({
 }: Pick<PanelsProps, "book" | "playable" | "chapters" | "current"> & { shown: boolean }) {
   const player = usePlayer();
   const { playBook } = player;
-  const select = useCallback((ms: number) => playBook(book, ms), [playBook, book]);
+  const select = useCallback((ms: number) => playBook(book, { chapter: ms }), [playBook, book]);
   const layout = book.timeline!;
   const point =
     player.book?.item_id === book.item_id && player.position?.media_version_id === layout.media_version_id

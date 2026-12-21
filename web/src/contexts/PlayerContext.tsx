@@ -12,6 +12,8 @@ import {
 } from "react";
 import { ApiError, authorized, describeError } from "@/lib/api";
 import { playbackBlock, sections } from "@/lib/books";
+import { useChapterSkips } from "@/hooks/useChapterSkips";
+import { chapterStart, crossedSkip, fitsChapter, type SkipSettings } from "@/lib/chapterSkip";
 import { nextPlayable, type Collections } from "@/lib/collections";
 import { streamHls } from "@/lib/hls";
 import { retryMediaRequest } from "@/lib/mediaRequest";
@@ -22,7 +24,7 @@ import {
   type PlaybackReceipt,
   type SessionCreation,
 } from "@/lib/session";
-import { chapterProgressAt, positionAt } from "@/lib/position";
+import { chapterIndexAt, chapterProgressAt, positionAt } from "@/lib/position";
 import { episodeTimer, readSleepPlan, validMinutes, type SleepPlan, type SleepTimer } from "@/lib/sleep";
 import { maxRate, minRate, readPlaybackRate } from "@/lib/playbackRate";
 import { seekAudio } from "@/lib/mediaSeek";
@@ -57,6 +59,7 @@ export interface ListeningList {
 }
 
 type SeekAction = "preserve" | "play";
+type PlaybackPoint = number | { chapter: number };
 
 // Some browsers grant autoplay per element. Keep that element across tracks,
 // but tie every listener and asynchronous continuation to a single source.
@@ -90,10 +93,12 @@ interface PlayerContextValue {
   conflictStatus: string;
   expanded: boolean;
   setExpanded: (v: boolean) => void;
-  playBook: (detail: BookDetail, startMs?: number, sequence?: ListeningList) => void;
+  skipSettings?: SkipSettings;
+  acceptSkipSettings: (next: SkipSettings) => void;
+  playBook: (detail: BookDetail, start?: PlaybackPoint, sequence?: ListeningList) => void;
   togglePlay: () => void;
   stop: () => void;
-  seekTo: (ms: number, action?: SeekAction) => void;
+  seekTo: (point: PlaybackPoint, action?: SeekAction) => void;
   skip: (deltaMs: number) => void;
   setRate: (rate: number) => void;
   startSleep: (plan: SleepPlan) => SleepTimer | undefined;
@@ -139,6 +144,13 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   const { notify } = useToast();
 
   const [book, setBook] = useState<ActivePlayerBook | null>(null);
+  const {
+    current: skipRef,
+    settings: skipSettings,
+    initial: skipLoad,
+    accept: acceptSkipSettings,
+    open: loadSkipSettings,
+  } = useChapterSkips(book?.item_id);
   const [state, setState] = useState<PlayerLifecycleState>("idle");
   const [playbackMode, setPlaybackMode] = useState<"direct" | "remux" | "transcode" | null>(null);
   const [statusMessage, setStatusMessage] = useState("未开始");
@@ -163,6 +175,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   const sessionsRef = useRef<Sessions | null>(null);
   const bookRef = useRef<ActivePlayerBook | null>(null);
   const timelineRef = useRef<Timeline | null>(null);
+  const chaptersRef = useRef<Chapter[]>([]);
   const cursorRef = useRef<Position | null>(null);
   const playbackRef = useRef<PlaybackReceipt | undefined>(undefined);
   const elementRef = useRef<HTMLAudioElement | undefined>(undefined);
@@ -188,6 +201,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   const volumeRef = useRef(volume);
   const sleepRef = useRef<SleepTimer | null>(null);
   const naturalEndRef = useRef(false);
+  const checkSkipRef = useRef<() => boolean>(() => false);
   const stallTimerRef = useRef<number | undefined>(undefined);
   const renewingRef = useRef(false);
   const nextRenewalAttemptRef = useRef(0);
@@ -204,6 +218,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const applyTimeline = useCallback((layout: Timeline) => {
+    if (timelineRef.current !== layout) chaptersRef.current = sections(layout);
     timelineRef.current = layout;
     setTimeline(layout);
   }, []);
@@ -424,18 +439,43 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   // charge of actual track boundaries.
   useEffect(() => {
     const media = mediaRef.current;
-    if (!isPlaying || sleep?.phase !== "episode" || !position || !media) return;
-    if (sleep.endMs >= media.endMs || sleep.endMs - position.book_ms > 1000 * rate) return;
+    if (!isPlaying || isBusy || !position || !media) return;
+    let boundary = sleep?.phase === "episode" ? sleep.endMs : media.endMs;
+    if (skipSettings && (skipSettings.intro_seconds || skipSettings.outro_seconds)) {
+      const chapters = chaptersRef.current;
+      const chapter = chapters[chapterIndexAt(chapters, position.book_ms)];
+      const { intro_seconds: intro, outro_seconds: outro } = skipSettings;
+      if (chapter) {
+        const length = chapter.end_ms - chapter.start_ms;
+        const tail = chapter.end_ms - outro * 1000;
+        if (outro && tail > position.book_ms && fitsChapter(length, intro, outro)) {
+          boundary = Math.min(boundary, tail);
+        } else if (intro) boundary = Math.min(boundary, chapter.end_ms);
+      }
+    }
+    if (boundary >= media.endMs || boundary <= position.book_ms || boundary - position.book_ms > 1000 * rate)
+      return;
     let timeout: number;
     const check = () => {
       if (sleepRef.current !== sleep || mediaRef.current !== media || media.audio.paused) return;
-      const delay = (sleep.endMs - computePosition().book_ms) / rate;
-      if (delay <= 0) checkEpisodeEnd();
-      else timeout = window.setTimeout(check, Math.max(12, delay));
+      const delay = (boundary - computePosition().book_ms) / rate;
+      if (delay <= 0) {
+        if (!checkSleepDeadline() && !checkEpisodeEnd()) checkSkipRef.current();
+      } else timeout = window.setTimeout(check, Math.max(12, delay));
     };
     check();
     return () => window.clearTimeout(timeout);
-  }, [checkEpisodeEnd, computePosition, isPlaying, position, rate, sleep]);
+  }, [
+    checkEpisodeEnd,
+    checkSleepDeadline,
+    computePosition,
+    isBusy,
+    isPlaying,
+    position,
+    rate,
+    sleep,
+    skipSettings,
+  ]);
 
   const showError = useCallback(
     (error: unknown) => {
@@ -671,7 +711,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
         );
 
       on("timeupdate", () => {
-        if (checkSleepDeadline() || checkEpisodeEnd()) return;
+        if (checkSleepDeadline() || checkEpisodeEnd() || checkSkipRef.current()) return;
         if (sampleAtRef.current !== undefined && performance.now() - sampleAtRef.current > 2000) {
           const pos = computePosition();
           if (branchRef.current && pos.book_ms > branchRef.current.last.book_ms) {
@@ -768,14 +808,14 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
             } else end = at;
           }
           const sleepHere = end !== undefined && at >= end;
-          const next = positionAt(layout, Math.min(at, end ?? at));
-          capture(next);
+          const boundary = positionAt(layout, Math.min(at, end ?? at));
+          capture(boundary);
           sampleAtRef.current = undefined;
-          displayPosition(next);
-          if (branchRef.current && branchRef.current.last.book_ms !== next.book_ms) {
-            emitEvent("play", next);
+          displayPosition(boundary);
+          if (branchRef.current && branchRef.current.last.book_ms !== boundary.book_ms) {
+            emitEvent("play", boundary);
           }
-          if (next.book_ms === layout.duration_ms) {
+          if (boundary.book_ms === layout.duration_ms) {
             naturalEndRef.current = !sleepHere;
             finishSession();
             updateStatus("ended", "已到书尾");
@@ -783,12 +823,13 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
           } else if (sleepHere) {
             clearSleepTimer();
             finishSession();
-            displayPosition(next);
+            displayPosition(boundary);
             updateStatus("paused", "本集结束，已暂停");
           } else if (intendedRef.current && branchRef.current) {
             // Retire the exhausted source *before* a fallible request. A retry
             // must use the confirmed boundary even if the response never arrives.
             cancelMedia(true);
+            const next = positionAt(layout, chapterStart(chaptersRef.current, at, skipRef.current));
             const current = playbackRef.current;
             const following =
               nextTrack && samePosition(nextTrack.position, next)
@@ -796,7 +837,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
                 : resource.kind !== "manifests" && current.state === "ready" && mediaFor(current, next)
                   ? current
                   : await selectTarget(branchRef.current, next, signal);
-            await applyRef.current(following, next, false, signal);
+            await applyRef.current(following, next, next.book_ms !== at, signal);
           }
         });
       });
@@ -824,6 +865,9 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
             nextWindow: async (ms) => {
               const timer = sleepRef.current;
               if (timer?.phase === "episode" && timer.endMs <= ms) return null;
+              // Let ended select the first audible position instead of
+              // fetching an HLS window that starts inside the next intro.
+              if (chapterStart(chaptersRef.current, ms, skipRef.current) !== ms) return null;
               const at = positionAt(layout, ms);
               const receipt = await selectTarget(branchRef.current!, at, stop.signal);
               const ready = await sessionsRef.current!.ready(receipt, stop.signal);
@@ -874,6 +918,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       refreshSite,
       requestRecovery,
       selectTarget,
+      skipRef,
       showError,
       updateStatus,
     ],
@@ -1018,15 +1063,22 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
             const replay =
               saved.last.media_version_id === layout.media_version_id &&
               saved.last.book_ms >= layout.duration_ms;
+            await skipLoad.current;
+            checkAbort(signal);
+            const at = replay ? 0 : saved.last.book_ms;
+            const target =
+              saved.last.media_version_id === layout.media_version_id
+                ? chapterStart(chaptersRef.current, at, skipRef.current)
+                : at;
             const description = await selectTarget(
               saved,
-              replay ? positionAt(layout, 0) : saved.last,
+              target !== saved.last.book_ms ? positionAt(layout, target) : saved.last,
               signal,
             );
             checkAbort(signal);
             branchRef.current = saved;
             void saved.flush(true);
-            await applyRef.current(description, description.position, replay, signal);
+            await applyRef.current(description, description.position, target !== saved.last.book_ms, signal);
             return;
           }
           releasingRef.current = saved.finish();
@@ -1058,12 +1110,25 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       pendingCreationRef.current = undefined;
       // The service returns a completed book at its exact end. An implicit play
       // (including from a list) should replay it. Explicit seeks keep their target.
-      const replay = !startPos && description.position.book_ms >= description.timeline.duration_ms;
-      if (replay) description = await selectTarget(branch, positionAt(description.timeline, 0), signal);
+      let point = description.position;
+      if (!startPos) {
+        await skipLoad.current;
+        checkAbort(signal);
+        const layout = description.timeline;
+        const at = point.book_ms >= layout.duration_ms ? 0 : point.book_ms;
+        point = positionAt(layout, chapterStart(sections(layout), at, skipRef.current));
+      }
+      const moved = !samePosition(point, description.position);
+      if (
+        moved &&
+        (description.state !== "ready" || description.mode === "transcode" || !mediaFor(description, point))
+      ) {
+        description = await selectTarget(branch, point, signal);
+      }
       checkAbort(signal);
-      await applyRef.current(description, description.position, replay || startPos !== undefined, signal);
+      await applyRef.current(description, point, moved || startPos !== undefined, signal);
     },
-    [cancelCreation, selectTarget],
+    [cancelCreation, selectTarget, skipLoad, skipRef],
   );
 
   const jumpTo = useCallback(
@@ -1156,6 +1221,48 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     [ensureActive, finishSession, openSession, playAudioElement, selectTarget],
   );
 
+  // The native timeupdate listener is installed once per source. Always use
+  // the latest settings and stop before selecting media beyond a sleep limit.
+  checkSkipRef.current = () => {
+    const rule = skipRef.current;
+    const layout = timelineRef.current;
+    const cursor = cursorRef.current;
+    const audio = mediaRef.current?.audio;
+    if (
+      !rule ||
+      (!rule.intro_seconds && !rule.outro_seconds) ||
+      !layout ||
+      !cursor ||
+      !audio ||
+      audio.paused ||
+      audio.ended ||
+      audio.seeking ||
+      !intendedRef.current ||
+      playbackWorkRef.current ||
+      failedRef.current
+    )
+      return false;
+    const jump = crossedSkip(chaptersRef.current, cursor.book_ms, computePosition().book_ms, rule);
+    if (!jump) return false;
+    const timer = sleepRef.current;
+    const sleepHere = timer?.phase === "episode" && timer.endMs <= jump.target;
+    if (sleepHere || jump.target >= layout.duration_ms) {
+      const at = positionAt(layout, sleepHere ? timer.endMs : layout.duration_ms);
+      pauseAudio(false);
+      cancelMedia();
+      emitEvent("seek", at);
+      finishSession();
+      displayPosition(at);
+      naturalEndRef.current = !sleepHere;
+      if (sleepHere) clearSleepTimer();
+      if (at.book_ms === layout.duration_ms) updateStatus("ended", "已到书尾");
+      else updateStatus("paused", "本集结束，已暂停");
+    } else {
+      runPlayback((signal) => jumpTo(positionAt(layout, jump.target), signal));
+    }
+    return true;
+  };
+
   // Sync engine lifecycle tied to current identity
   useEffect(() => {
     if (!identity) {
@@ -1239,16 +1346,34 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
         intendedRef.current = true;
         const layout = timelineRef.current;
         if (layout && cursorRef.current?.book_ms === layout.duration_ms) {
-          await jumpTo(positionAt(layout, 0), signal);
+          await jumpTo(positionAt(layout, chapterStart(chaptersRef.current, 0, skipRef.current)), signal);
         } else {
           await startPlayback(signal);
         }
       }
     });
-  }, [jumpTo, pauseAudio, runPlayback, startPlayback]);
+  }, [jumpTo, pauseAudio, runPlayback, startPlayback, skipRef]);
+
+  const seekTo = useCallback(
+    (point: PlaybackPoint, action: SeekAction = "preserve") => {
+      const layout = timelineRef.current;
+      if (!layout) return;
+      naturalEndRef.current = false;
+      runPlayback(async (signal) => {
+        if (typeof point !== "number") await skipLoad.current;
+        checkAbort(signal);
+        const ms =
+          typeof point === "number"
+            ? point
+            : chapterStart(chaptersRef.current, point.chapter, skipRef.current);
+        await jumpTo(positionAt(layout, ms), signal);
+      }, action);
+    },
+    [jumpTo, runPlayback, skipLoad, skipRef],
+  );
 
   const playBook = useCallback(
-    (detail: BookDetail, startMs?: number, list?: ListeningList, autoAdvance = false) => {
+    (detail: BookDetail, start?: PlaybackPoint, list?: ListeningList, autoAdvance = false) => {
       const reason = playbackBlock(detail, site);
       if (!identity || reason || !detail.timeline?.tracks?.length) {
         if (reason) notify(reason, "error");
@@ -1265,6 +1390,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
         if (!autoAdvance || sleepRef.current?.phase !== "countdown") clearSleepTimer();
         lifecycleRef.current.abort();
         lifecycleRef.current = new AbortController();
+        loadSkipSettings(detail.item_id, lifecycleRef.current.signal);
 
         const active: ActivePlayerBook = {
           item_id: detail.item_id,
@@ -1284,9 +1410,8 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
 
         setPlaybackMode(null);
       }
-      if (startMs !== undefined) {
-        const pos = positionAt(detail.timeline, startMs);
-        runPlayback((signal) => jumpTo(pos, signal), "play");
+      if (start !== undefined) {
+        seekTo(start, "play");
       } else if (!playbackWorkRef.current && (!mediaRef.current || mediaRef.current.audio.paused)) {
         // Session creation already resolves server progress and local pending
         // changes. A second progress fetch races this authoritative position.
@@ -1300,9 +1425,9 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       displayPosition,
       finishSession,
       identity,
-      jumpTo,
+      loadSkipSettings,
       notify,
-      runPlayback,
+      seekTo,
       site,
       togglePlay,
       updateStatus,
@@ -1400,17 +1525,6 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       notify("站点维护中，本书结束后暂停连播", "info");
     }
   }, [site, sequence, endSequence, stop, notify]);
-
-  const seekTo = useCallback(
-    (ms: number, action: SeekAction = "preserve") => {
-      const layout = timelineRef.current;
-      if (!layout) return;
-      naturalEndRef.current = false;
-      const pos = positionAt(layout, ms);
-      runPlayback((signal) => jumpTo(pos, signal), action);
-    },
-    [jumpTo, runPlayback],
-  );
 
   const skip = useCallback(
     (deltaMs: number) => {
@@ -1611,6 +1725,8 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       stop,
       seekTo,
       skip,
+      skipSettings,
+      acceptSkipSettings,
       setRate,
       startSleep,
       cancelSleep: clearSleepTimer,
@@ -1646,6 +1762,8 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       stop,
       seekTo,
       skip,
+      skipSettings,
+      acceptSkipSettings,
       setRate,
       startSleep,
       clearSleepTimer,

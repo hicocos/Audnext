@@ -3670,6 +3670,50 @@
         }
       }
     },
+    "/api/v1/items/{item_id}/skip-settings": {
+      "parameters": [{"$ref": "#/components/parameters/item_id"}],
+      "get": {
+        "operationId": "getSkipSettings",
+        "tags": ["书签与完成"],
+        "summary": "读取当前账号的专辑片头片尾设置",
+        "responses": {
+          "200": {
+            "description": "初始修订和两项秒数均为 0。需有该书的读取和播放权限。",
+            "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/SkipSettings"}}}
+          },
+          "400": {"$ref": "#/components/responses/Error400"},
+          "401": {"$ref": "#/components/responses/Error401"},
+          "403": {"$ref": "#/components/responses/NativeAccessForbidden"},
+          "404": {"$ref": "#/components/responses/Error404"},
+          "503": {"$ref": "#/components/responses/Error503"}
+        }
+      },
+      "put": {
+        "operationId": "setSkipSettings",
+        "tags": ["书签与完成"],
+        "summary": "设置专辑每集跳过的片头和片尾秒数",
+        "description": "需有读取和播放权限。两项各为 0–180 的整数。设为 0 关闭对应的跳过，重置仍增加修订号。修订按账号与书目独立计数，换媒体版本后仍有效。相同幂等键和内容返回原保存结果。",
+        "parameters": [{"$ref": "#/components/parameters/idempotency"}, {"$ref": "#/components/parameters/native_origin"}, {"$ref": "#/components/parameters/native_content_encoding"}],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/SetSkipSettings"}}}},
+        "responses": {
+          "200": {
+            "description": "已保存的片头片尾秒数及新修订号。",
+            "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/SkipSettings"}}}
+          },
+          "400": {"$ref": "#/components/responses/Error400"},
+          "401": {"$ref": "#/components/responses/Error401"},
+          "403": {"$ref": "#/components/responses/NativeAccessForbidden"},
+          "404": {"$ref": "#/components/responses/Error404"},
+          "409": {"$ref": "#/components/responses/NativeRevisionOrIdempotencyConflict"},
+          "413": {"$ref": "#/components/responses/Error413"},
+          "415": {"$ref": "#/components/responses/Error415"},
+          "422": {"$ref": "#/components/responses/Error422"},
+          "503": {"$ref": "#/components/responses/Error503"}
+        }
+      }
+    },
     "/api/v1/items/{item_id}/completion": {
       "parameters": [{"$ref": "#/components/parameters/item_id"}],
       "get": {
@@ -6477,6 +6521,28 @@
           "position": {"anyOf": [{"$ref": "#/components/schemas/Position"}, {"type": "null"}]}
         },
         "required": ["item_id", "revision", "position"]
+      },
+      "SkipSeconds": {"type": "integer", "minimum": 0, "maximum": 180},
+      "SkipSettings": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "item_id": {"$ref": "#/components/schemas/Id"},
+          "revision": {"$ref": "#/components/schemas/Revision"},
+          "intro_seconds": {"$ref": "#/components/schemas/SkipSeconds"},
+          "outro_seconds": {"$ref": "#/components/schemas/SkipSeconds"}
+        },
+        "required": ["item_id", "revision", "intro_seconds", "outro_seconds"]
+      },
+      "SetSkipSettings": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "expected_revision": {"$ref": "#/components/schemas/Revision"},
+          "intro_seconds": {"$ref": "#/components/schemas/SkipSeconds"},
+          "outro_seconds": {"$ref": "#/components/schemas/SkipSeconds"}
+        },
+        "required": ["expected_revision", "intro_seconds", "outro_seconds"]
       },
       "Completion": {
         "type": "object",

@@ -3515,3 +3515,24 @@ DELETE FROM scan_file_cache c USING media_formats f
  WHERE (f.sha256,f.size_bytes)=(c.sha256,c.size_bytes)
    AND f.container='mp4' AND f.codec='aac' AND f.content_type IS NULL
    AND c.probe #>> '{Valid,stream}'=f.stream_index::text;
+-- migration: 0066_skip_settings
+-- A reader's rule belongs to the catalogue item, independent of its media
+-- version and playback progress. Keep the revision even after a reset.
+CREATE TABLE user_skip_settings (
+    user_id uuid NOT NULL REFERENCES users,
+    item_id uuid NOT NULL REFERENCES catalog_items,
+    revision bigint NOT NULL DEFAULT 0 CHECK (revision BETWEEN 0 AND 9007199254740991),
+    intro_seconds smallint NOT NULL DEFAULT 0 CHECK (intro_seconds BETWEEN 0 AND 180),
+    outro_seconds smallint NOT NULL DEFAULT 0 CHECK (outro_seconds BETWEEN 0 AND 180),
+    PRIMARY KEY (user_id, item_id)
+);
+CREATE FUNCTION erase_skip_settings() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER
+SET search_path=pg_catalog,public,pg_temp AS $$
+BEGIN
+    DELETE FROM user_skip_settings WHERE user_id=NEW.user_id;
+    RETURN NEW;
+END $$;
+REVOKE ALL ON FUNCTION erase_skip_settings() FROM PUBLIC;
+CREATE TRIGGER skip_settings_erasure AFTER UPDATE OF erased_at ON users
+    FOR EACH ROW WHEN (OLD.erased_at IS NULL AND NEW.erased_at IS NOT NULL)
+    EXECUTE FUNCTION erase_skip_settings();

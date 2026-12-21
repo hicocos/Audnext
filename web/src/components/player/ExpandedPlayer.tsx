@@ -15,6 +15,7 @@ import {
   Moon,
   Play,
   RefreshCw,
+  Scissors,
   SkipBack,
   SkipForward,
   Volume1,
@@ -39,15 +40,17 @@ import { ChapterList } from "@/components/book/ChapterList";
 import { chapterTarget } from "./useMediaControls";
 import { SleepControls, SleepStatus } from "./SleepControls";
 import { RateControls } from "./RateControls";
+import { ChapterSkipControls } from "./ChapterSkipControls";
 import { usePlayerPull } from "./usePlayerPull";
 import "@/styles/player-sheet.css";
 
 const modes = { direct: "原音频", remux: "转封装", transcode: "转码音频" };
-type Panel = "chapters" | "rate" | "sleep" | "bookmark" | "more";
+type Panel = "chapters" | "rate" | "sleep" | "skip" | "bookmark" | "more";
 const panelNames: Record<Panel, string> = {
   chapters: "章节目录",
   sleep: "睡眠定时",
   rate: "播放速度",
+  skip: "跳过片头片尾",
   bookmark: "书签",
   more: "更多选项",
 };
@@ -102,21 +105,32 @@ export default function ExpandedPlayer({ player, chapter }: { player: Player; ch
   const { seekTo } = player;
   const playChapter = useCallback(
     (ms: number) => {
-      seekTo(ms, "play");
+      seekTo({ chapter: ms }, "play");
       closeSheet();
     },
     [seekTo, closeSheet],
   );
+  const settings = player.skipSettings;
+  const skipping = settings && (settings.intro_seconds > 0 || settings.outro_seconds > 0);
   const button = (mode: Panel, icon: ReactNode, label: string) => (
     <button
       type="button"
       key={mode}
-      aria-label={mode === "bookmark" && savedMark ? "已存书签" : undefined}
+      aria-label={
+        mode === "skip" ? panelNames.skip : mode === "bookmark" && savedMark ? "已存书签" : undefined
+      }
+      title={
+        mode === "skip"
+          ? skipping
+            ? `片头 ${settings.intro_seconds} 秒 · 片尾 ${settings.outro_seconds} 秒`
+            : panelNames.skip
+          : undefined
+      }
       aria-haspopup="dialog"
       disabled={mode === "bookmark" && !player.position}
       aria-expanded={panel === mode}
       aria-controls={panel === mode ? "listening-options" : undefined}
-      className={mode === "sleep" && player.sleep ? "armed" : undefined}
+      className={(mode === "sleep" && player.sleep) || (mode === "skip" && skipping) ? "armed" : undefined}
       onClick={(event) => {
         trigger.current = event.currentTarget;
         // Reopening a tool should not leave the previous confirmation over it.
@@ -193,7 +207,7 @@ export default function ExpandedPlayer({ player, chapter }: { player: Player; ch
                   size="icon"
                   variant="ghost"
                   aria-label="上一章或回到本章开头"
-                  onClick={() => player.seekTo(chapterTarget(player, -1) || 0)}
+                  onClick={() => player.seekTo({ chapter: chapterTarget(player, -1) || 0 })}
                 >
                   <SkipBack size={19} fill="currentColor" />
                 </GlassButton>
@@ -205,7 +219,7 @@ export default function ExpandedPlayer({ player, chapter }: { player: Player; ch
                   variant="ghost"
                   disabled={next === undefined}
                   aria-label="下一章"
-                  onClick={() => next !== undefined && player.seekTo(next)}
+                  onClick={() => next !== undefined && player.seekTo({ chapter: next })}
                 >
                   <SkipForward size={19} fill="currentColor" />
                 </GlassButton>
@@ -235,6 +249,7 @@ export default function ExpandedPlayer({ player, chapter }: { player: Player; ch
             {button("chapters", <ListMusic size={19} />, "目录")}
             {button("rate", <Gauge size={19} />, player.rate + "×")}
             {button("sleep", <Moon size={18} />, "定时")}
+            {button("skip", <Scissors size={18} />, "跳过")}
             {button("bookmark", <RibbonMark saved={!!savedMark} size={19} />, savedMark ? "已存" : "书签")}
             {button("more", <Ellipsis size={19} />, "更多")}
           </div>
@@ -259,13 +274,13 @@ export default function ExpandedPlayer({ player, chapter }: { player: Player; ch
           >
             <div className="player-sheet-grip" aria-hidden="true" />
             <div className={"player-subpanel glass-scroll player-" + panel}>
-              {(panel === "bookmark" || panel === "more") && (
+              {(panel === "bookmark" || panel === "more" || panel === "skip") && (
                 <div className="player-option-title">
                   <h2>{panelNames[panel]}</h2>
                   <GlassButton
                     variant="ghost"
                     size="icon"
-                    aria-label={panel === "bookmark" ? "关闭书签面板" : "关闭更多选项"}
+                    aria-label={panel === "bookmark" ? "关闭书签面板" : "关闭" + panelNames[panel]}
                     onClick={closeSheet}
                   >
                     <X size={19} />
@@ -281,6 +296,9 @@ export default function ExpandedPlayer({ player, chapter }: { player: Player; ch
                 />
               )}
               {panel === "sleep" && <SleepControls player={player} start={startSleep} close={closeSheet} />}
+              {panel === "skip" && (
+                <ChapterSkipControls itemId={book.item_id} title={book.title} close={closeSheet} />
+              )}
               {panel === "rate" && (
                 <RateControls rate={player.rate} setRate={player.setRate} close={closeSheet} />
               )}

@@ -406,7 +406,7 @@ function PlayButton({ book, active, saved }: { book: BookDetail; active: boolean
       className="detail-play"
       aria-description={partial ? "已听到 " + formatClock(current) : undefined}
       onClick={() => {
-        if (!playing) player.playBook(book, finished ? 0 : undefined);
+        if (!playing) player.playBook(book, finished ? { chapter: 0 } : undefined);
         player.setExpanded(true);
       }}
     >

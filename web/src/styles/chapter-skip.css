@@ -1,0 +1,167 @@
+.chapter-skip {
+  font-variant-numeric: tabular-nums;
+  container-type: inline-size;
+}
+.skip-loading {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.75rem;
+  min-height: min(22rem, 55dvh);
+  color: var(--ink-muted);
+}
+.skip-scope,
+.skip-row,
+.skip-stepper,
+.skip-stepper label,
+.skip-scale,
+.skip-actions {
+  display: flex;
+  align-items: center;
+}
+.skip-scope {
+  gap: 0.6rem;
+  font-size: 0.875rem;
+  color: var(--ink-muted);
+  white-space: nowrap;
+}
+.skip-scope span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-weight: 550;
+  color: var(--ink-primary);
+}
+.skip-part {
+  padding-block: 1rem 0.625rem;
+}
+.skip-part + .skip-part {
+  border-top: 1px solid var(--glass-border-subtle);
+}
+.skip-row,
+.skip-scale {
+  justify-content: space-between;
+  gap: 0.25rem;
+}
+.skip-row strong {
+  font-weight: 650;
+}
+.skip-stepper {
+  background: var(--glass-bg-subtle);
+  border-radius: 999px;
+  box-shadow: inset 0 0 0 1px var(--glass-border-subtle);
+}
+.skip-stepper button {
+  display: grid;
+  place-items: center;
+  border-radius: 50%;
+  width: 44px;
+  height: 44px;
+  color: var(--accent);
+}
+.skip-stepper label {
+  color: var(--ink-muted);
+  font-size: 0.875rem;
+}
+.skip-stepper input {
+  font-size: 1.125rem;
+  font-weight: 650;
+  text-align: center;
+  width: 3em;
+  height: 44px;
+  border-radius: 0.5rem;
+  color: var(--ink-primary);
+}
+.skip-stepper input:focus {
+  background: var(--accent-soft);
+}
+.skip-stepper input[aria-invalid="true"] {
+  color: var(--danger);
+}
+.skip-part .glass-slider {
+  display: block;
+  width: 100%;
+  height: 44px;
+}
+.skip-scale {
+  min-height: 2rem;
+  font-size: 0.8125rem;
+  color: var(--ink-muted);
+}
+.skip-scale button {
+  color: var(--accent-strong);
+  font-weight: 550;
+  min-height: 44px;
+  margin-block: -6px;
+  padding-inline: 0.375rem;
+  border-radius: 0.875rem;
+}
+.skip-stepper button:disabled {
+  color: var(--ink-muted);
+  opacity: 0.5;
+}
+@media (hover: hover) {
+  .skip-stepper button:enabled:hover,
+  .skip-scale button:enabled:hover {
+    background: var(--accent-soft);
+  }
+}
+.skip-hint {
+  margin-block: 0.375rem 1rem;
+  font-size: 0.8125rem;
+  line-height: 1.55;
+  color: var(--ink-secondary);
+}
+.skip-actions {
+  gap: 0.75rem;
+}
+.skip-actions .glass-button {
+  min-height: 44px;
+  flex: 1;
+}
+.skip-actions .button-tinted {
+  flex: 2;
+}
+@container (width < 16rem) {
+  .skip-row,
+  .skip-actions {
+    flex-wrap: wrap;
+  }
+  .skip-scale span {
+    white-space: nowrap;
+  }
+  .skip-stepper input {
+    width: 2.5em;
+  }
+}
+@media (height < 32rem) {
+  @container (width >= 30rem) {
+    .chapter-skip fieldset {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 1.5rem;
+    }
+    .skip-part {
+      padding-block: 0.5rem;
+    }
+    .skip-part + .skip-part {
+      border-top: 0;
+    }
+    .skip-hint {
+      margin-block: 0.25rem 0.625rem;
+    }
+  }
+}
+@container sheet-viewport (height < 350px) {
+  .player-skip {
+    padding-bottom: 0;
+  }
+  .player-skip > .player-option-title {
+    margin-bottom: 0.25rem;
+  }
+  .player-skip .skip-part {
+    padding-block: 0.25rem;
+  }
+  .player-skip .skip-hint {
+    margin-block: 0.125rem 0.25rem;
+  }
+}

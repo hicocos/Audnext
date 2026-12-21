@@ -1,11 +1,18 @@
 import { useEffect, useRef } from "react";
 import type { usePlayer } from "@/contexts/PlayerContext";
 import { chapterTargetAt } from "@/lib/position";
+import { chapterStart } from "@/lib/chapterSkip";
 
 type Player = ReturnType<typeof usePlayer>;
 
 export function chapterTarget(player: Player, direction: -1 | 1) {
-  return chapterTargetAt(player.chapters, player.position?.book_ms ?? 0, direction);
+  let at = player.position?.book_ms ?? 0;
+  const chapter = player.chapterProgress.chapter;
+  if (direction === -1 && chapter) {
+    const start = chapterStart(player.chapters, chapter.start_ms, player.skipSettings);
+    if (at <= start + 1200) at = chapter.start_ms;
+  }
+  return chapterTargetAt(player.chapters, at, direction);
 }
 
 export function useMediaControls(player: Player) {
@@ -19,7 +26,7 @@ export function useMediaControls(player: Player) {
     if (!book) return;
     const skipChapter = (direction: 1 | -1) => {
       const ms = chapterTarget(latest.current, direction);
-      if (ms !== undefined) latest.current.seekTo(ms);
+      if (ms !== undefined) latest.current.seekTo({ chapter: ms });
     };
     const shortcuts = (event: KeyboardEvent) => {
       if (

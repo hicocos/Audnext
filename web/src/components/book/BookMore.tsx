@@ -1,4 +1,6 @@
-import { Flag, ListPlus, Pencil, Settings2, Share2 } from "lucide-react";
+import { Flag, ListPlus, Pencil, Scissors, Settings2, Share2 } from "lucide-react";
+import { playbackBlock } from "@/lib/books";
+import { ChapterSkipControls } from "@/components/player/ChapterSkipControls";
 import { useApp } from "@/contexts/AppContext";
 import { useToast } from "@/contexts/ToastContext";
 import { bookLink } from "@/lib/position";
@@ -8,7 +10,7 @@ import { AddToQueue, CollectionPicker } from "./CollectionPicker";
 import { BookMetadataEditor } from "./BookMetadataEditor";
 import { DownloadDialog } from "./DownloadDialog";
 
-export type BookSheet = "more" | "list" | "edit" | "download";
+export type BookSheet = "more" | "list" | "edit" | "download" | "skip";
 
 interface Props {
   book: BookDetail;
@@ -20,7 +22,8 @@ interface Props {
 }
 
 export function BookMore({ book, sheet, setSheet, downloadVersion, reload, onManage }: Props) {
-  const { openFeedback } = useApp();
+  const { openFeedback, site } = useApp();
+  const canSkip = !playbackBlock(book, site);
   const { notify } = useToast();
   const close = () => setSheet();
   const canShare = typeof navigator.share === "function" && window.matchMedia("(pointer: coarse)").matches;
@@ -36,6 +39,12 @@ export function BookMore({ book, sheet, setSheet, downloadVersion, reload, onMan
       <DownloadDialog itemId={book.item_id} version={downloadVersion} title={book.title} onClose={close} />
     );
   if (sheet === "list") return <CollectionPicker book={book} onClose={close} />;
+  if (sheet === "skip" && canSkip)
+    return (
+      <GlassModal open size="sm" title="跳过片头片尾" onClose={close}>
+        <ChapterSkipControls itemId={book.item_id} title={book.title} close={close} />
+      </GlassModal>
+    );
   if (sheet === "edit" && book.permissions.edit)
     return (
       <BookMetadataEditor
@@ -58,6 +67,12 @@ export function BookMore({ book, sheet, setSheet, downloadVersion, reload, onMan
               加入书单
             </GlassButton>
             <AddToQueue itemId={book.item_id} />
+            {canSkip && (
+              <GlassButton variant="ghost" onClick={() => setSheet("skip")}>
+                <Scissors size={19} />
+                跳过片头片尾
+              </GlassButton>
+            )}
           </>
         )}
         {canShare && (
