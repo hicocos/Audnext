@@ -113,7 +113,7 @@ function AutomationDialog({ close, onSaved }: { close: () => void; onSaved?: () 
             <GlassSwitch
               label="开启自动扫描" checked={value.enabled} disabled={busy}
               onChange={(enabled) => edit({ ...value, enabled })}
-              description="关闭后保留已记录的变动，仍可手动扫描。已提交的任务会继续执行。"
+              description="关闭后已提交的任务继续执行。"
             />
             {value.worker_interval_seconds === 0 ? (
               <InfoCallout tone="warning">服务器已禁用自动扫描。请检查 worker 的 AB_SCAN_RECONCILE_SECONDS。</InfoCallout>
@@ -123,20 +123,20 @@ function AutomationDialog({ close, onSaved }: { close: () => void; onSaved?: () 
             <GlassSwitch
               label="优先扫描变动的书目" checked={value.local_scans} disabled={busy}
               onChange={(local_scans) => edit({ ...value, local_scans })}
-              description="每本书单独等待。其他书仍在上传时，已传完的书可先入库。目录移动或归属不清时会核对整个绑定目录。"
+              description="每本书上传完成后单独入库。"
             />
             <GlassInput
               label="文件稳定等待时间（秒）" inputMode="numeric" value={quiet}
               aria-invalid={!validDelay} disabled={busy} maxLength={4}
               onChange={(e) => setDelay(e.target.value)}
-              hint={validDelay ? "每次写入后重新计时。批量上传建议保留 60 秒。" : "请输入 1 到 3600 之间的整数。"}
+              hint={validDelay ? "每次写入后重新计时。" : "请输入 1 到 3600 之间的整数。"}
             />
             <GlassInput
               label="完整核对间隔（秒）" inputMode="numeric" value={interval}
               placeholder={String(value.worker_interval_seconds || 900)}
               aria-invalid={!validPeriod} disabled={busy} maxLength={5}
               onChange={(e) => setPeriod(e.target.value)}
-              hint={validPeriod ? "定期检查漏掉的文件变动。留空沿用服务器配置，默认 900 秒。" : "请输入 5 到 86400 之间的整数，或留空。"}
+              hint={validPeriod ? "留空使用服务器设置，默认 900 秒。" : "请输入 5 到 86400 之间的整数，或留空。"}
             />
             <div className="rounded-xl bg-[var(--accent-soft)] px-3 py-2 text-xs leading-relaxed text-[var(--ink-secondary)]">
               <strong>临时清单</strong>

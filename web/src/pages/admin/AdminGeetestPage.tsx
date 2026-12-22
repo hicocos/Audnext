@@ -72,9 +72,7 @@ function SceneSettings({ policy: p, ready, change }: SceneProps) {
           {all ? "全部关闭" : "全部开启"}
         </button>
       </div>
-      <p className={hint}>
-        {ready ? "每个场景可单独选择一种极验方法。" : "请先验证并保存极验，再开启场景。"}
-      </p>
+      {!ready && <p className={hint}>请先验证并保存极验凭据。</p>}
       <div className="geetest-choices">
         {scenes.map(({ id, label }) => {
           const selected = p.scenes[id];
@@ -152,7 +150,7 @@ function AdvancedSettings({ policy: p, ready, change }: SceneProps) {
               label="拦截高频 IP"
               checked={p.check_ip}
               onChange={(check_ip) => change({ check_ip })}
-              description="仅对无感验证生效。请先在极验控制台开启 IP 检测结果返回。"
+              description="无感验证需开启极验 IP 检测结果返回。"
             />
           )}
         </div>

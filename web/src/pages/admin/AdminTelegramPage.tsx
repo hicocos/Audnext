@@ -282,9 +282,9 @@ export function AdminTelegramPage() {
             <p className="tg-note">
               {config.enabled
                 ? targets
-                  ? "注册和绑定须先加入" + targets + "。关闭强制绑定会解除 Telegram 冻结并取消待删除任务。"
-                  : "新用户注册时必须绑定，已绑定的读者可直接登录。关闭后解除冻结并保留绑定记录。"
-                : "开启后，未绑定的读者账号会暂时冻结。读者在网页登录时填入绑定码即可恢复，站点管理员免绑定。"}
+                  ? "须先加入" + targets + "。关闭后解除冻结并取消待删除任务。"
+                  : "注册时须绑定。关闭后解除冻结并保留绑定记录。"
+                : "开启后未绑定的读者将冻结，输入绑定码可恢复。管理员除外。"}
             </p>
             {targets && (
               <Link className="tg-link" to="/admin/telegram?tab=community">
@@ -400,8 +400,8 @@ export function AdminTelegramPage() {
                 <div className="tg-line">
                   <p className="tg-note">
                     {config.configured
-                      ? "仅支持同一机器人的新令牌，已有绑定会保留。"
-                      : "令牌加密保存。保存后需手动开启绑定。"}
+                      ? "仅可更换同一机器人的令牌。"
+                      : "保存后手动开启绑定。"}
                   </p>
                   <div className="flex flex-wrap gap-2">
                     {editing && (
@@ -447,7 +447,7 @@ export function AdminTelegramPage() {
             )}
             {config.configured && !editing && !config.enabled && (
               <div className="tg-line tg-border">
-                <p className="tg-note">测试连接只验证机器人，不会向读者发消息。</p>
+                <p className="tg-note">测试不会向读者发消息。</p>
                 <GlassButton size="sm" variant="ghost" disabled={busy} onClick={() => setDialog("clear")}>
                   清除配置
                 </GlassButton>
@@ -458,10 +458,10 @@ export function AdminTelegramPage() {
             <p className="tg-note">
               {registrationMode === "invite"
                 ? config.has_invites
-                  ? "本站采用邀请注册，机器人与网页共用邀请码。"
-                  : "当前没有可用邀请码。请先生成邀请码，再邀请新读者注册。"
+                  ? "邀请注册"
+                  : "暂无可用邀请码。"
                 : registration
-                  ? "本站开放注册，机器人与网页共用账号。"
+                  ? "开放注册"
                   : "当前暂停注册，已有账号仍可绑定。"}
             </p>
             {registrationMode === "invite" && (

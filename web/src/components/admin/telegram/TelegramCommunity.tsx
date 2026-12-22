@@ -105,7 +105,7 @@ function Target({
             maxLength={180}
             autoComplete="off"
             spellCheck={false}
-            hint="公开链接可自动获取。私密社群请填有效的邀请链接。"
+            hint="私密社群须填写邀请链接。"
             onChange={(e) => change({ ...room, url: e.target.value })}
           />
           <div className="tg-line">
@@ -277,7 +277,7 @@ export function TelegramCommunity({ config, draft, busy, setBusy, change, saved,
           </GlassBadge>
         </div>
         <p className="tg-note">
-          开启哪一项，读者就必须加入哪一项。两项都开启时需要全部加入。先把机器人设为对应社群的管理员。
+          读者须加入所有已选社群。机器人须为社群管理员。
         </p>
         {config.enabled && required.length > 0 && stats && (
           <>
@@ -302,7 +302,7 @@ export function TelegramCommunity({ config, draft, busy, setBusy, change, saved,
             </div>
             {stats.failed > 0 && (
               <InfoCallout tone="warning">
-                部分账号核验失败，系统会自动重试。请检查机器人权限。核验异常期间不会执行自动删除。
+                部分账号核验失败，自动重试期间暂停删除。请检查机器人权限。
               </InfoCallout>
             )}
           </>
@@ -332,7 +332,7 @@ export function TelegramCommunity({ config, draft, busy, setBusy, change, saved,
             ))}
             <div className="tg-line tg-border">
               <p className="tg-small flex-1">
-                私密社群使用负数 ID。检查权限不会保存设置或发消息，邀请链接请自行确认有效。
+                私密社群使用负数 ID，请确认邀请链接有效。
               </p>
               <GlassButton
                 size="sm"
@@ -350,7 +350,7 @@ export function TelegramCommunity({ config, draft, busy, setBusy, change, saved,
               <GlassCard className="space-y-3">
                 <h3 className="tg-subtitle">退出后处理</h3>
                 <p className="tg-note">
-                  确认退出任一必选社群，立即冻结网站账号，结束登录、播放和下载。重新加入全部社群并通过检查后，读者可重新登录。
+                  退出任一必选社群会冻结账号并停止播放和下载。重新加入并通过检查后恢复。
                 </p>
                 <GlassSwitch
                   label="发送冻结提醒"

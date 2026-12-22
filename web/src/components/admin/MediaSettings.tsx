@@ -46,8 +46,8 @@ export function GuidePreview({ draft, message }: { draft: Guide; message: string
         {Object.keys(issues).length
           ? "请修正标记的内容，无效地址不会生成按钮。"
           : notice.open_url || notice.download_url || notice.ios_url || notice.android_url
-            ? "点击预览按钮可检查目标地址和二维码，不会打开外部页面。"
-            : "仅展示文字。填写链接后，读者可以直接打开或下载客户端。"}
+            ? "仅预览，不会跳转。"
+            : "未填写链接，仅显示文字。"}
       </p>
       {!issues.open_url && draft.open_url.includes("{item_id}") && (
         <GlassButton variant="subtle" size="sm" onClick={() => setTrial(true)}>
@@ -193,18 +193,18 @@ export function MediaSettings({ pluginId, draft, message, onChange, busy, onRead
               </button>
             )}
           </div>
-          {field("description", "补充说明", "可说明登录、安装或获取帮助的方式", "选填，最多 180 个字符。")}
+          {field("description", "补充说明", "选填", "最多 180 字")}
         </div>
         <div className="guide-fieldset">
           {field(
             "open_url",
             "打开 App 的 HTTPS 链接",
             "https://app.example.org/books/{item_id}",
-            "选填。可用 {item_id} 代入书目编号，请填写已关联 App 的链接。",
+            "可用 {item_id} 代入书目编号。",
           )}
           {suggestion && (
             <div className="text-xs leading-relaxed text-[var(--ink-secondary)]">
-              所有书目将打开同一地址。需要逐本打开时，可按 App 的地址格式加入编号。
+              所有书目共用此地址。
               <button
                 type="button"
                 disabled={disabled}
@@ -221,13 +221,13 @@ export function MediaSettings({ pluginId, draft, message, onChange, busy, onRead
             "download_url",
             "下载 App 的 HTTPS 链接",
             "https://app.example.org/download",
-            "作为通用下载页。留空可隐藏对应按钮。",
+            "留空隐藏按钮。",
           )}
           <GlassSwitch
             label="首页显示 App 入口"
             checked={draft.home_action === "app"}
             disabled={disabled}
-            description="在首页推荐书目上优先显示打开按钮。只有下载链接时显示下载入口，未设置链接时保留查看详情。"
+            description="优先打开 App，其次显示下载链接。"
             onChange={(enabled) => update({ home_action: enabled ? "app" : "details" })}
           />
           <details className="plugin-disclosure">
@@ -241,7 +241,7 @@ export function MediaSettings({ pluginId, draft, message, onChange, busy, onRead
               {field("ios_url", "iOS 下载地址", "https://apps.apple.com/...")}
               {field("android_url", "Android 下载地址", "https://app.example.org/android")}
               <p className="text-xs text-[var(--ink-muted)] leading-relaxed">
-                手机优先显示匹配的平台，读者也可手动切换。只填一个平台也可以。
+                优先显示当前平台。
               </p>
             </div>
           </details>
@@ -265,7 +265,7 @@ export function MediaSettings({ pluginId, draft, message, onChange, busy, onRead
                 label="扫码方式"
                 value={draft.qr_mode}
                 disabled={disabled}
-                hint="二维码由浏览器生成。选择本书时需要填写打开链接。"
+                hint="选择本书时须填写打开链接。"
                 onChange={(e) => update({ qr_mode: e.target.value as Guide["qr_mode"] })}
               >
                 <option value="download">扫码下载 App</option>
@@ -277,7 +277,7 @@ export function MediaSettings({ pluginId, draft, message, onChange, busy, onRead
           </details>
         </div>
         <p className="text-xs leading-relaxed text-[var(--ink-secondary)]">
-          这些文字和链接会公开给访客，请勿填写密钥、临时签名或私有地址。
+          内容公开，请勿填入密钥、临时签名或私有地址。
         </p>
         <div className="flex items-center flex-wrap gap-2">
           <input

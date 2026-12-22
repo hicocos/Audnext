@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { Headphones, RefreshCw, Server, ShieldCheck } from "lucide-react";
-import { CopyButton, GlassButton, GlassModal, InfoCallout } from "@/components/glass";
+import { GlassButton, GlassModal, InfoCallout } from "@/components/glass";
 import { useApp } from "@/contexts/AppContext";
 import { useToast } from "@/contexts/ToastContext";
 import { ApiError, describeError } from "@/lib/api";
@@ -44,7 +44,7 @@ export function MediaPolicy({ media, listener, downloadsDisabled }: PolicyProps)
           <dd>{media.active_session ? "需要本设备的有效播放会话" : "按书库播放权限读取"}</dd>
         </dl>
         <p className="text-xs leading-relaxed text-[var(--ink-secondary)]">
-          书库权限仍然有效。启用后会结束不符合规则或来源未知的播放会话，保留收听进度。
+          启用后会结束不符合规则的会话，保留进度。
           {bound && (
             <>
               {" "}
@@ -55,12 +55,12 @@ export function MediaPolicy({ media, listener, downloadsDisabled }: PolicyProps)
       </div>
       {(media.playback.includes("audiobookshelf") || media.download.includes("audiobookshelf")) && (
         <InfoCallout title="Audiobookshelf 客户端">
-          请在插件中心启用 Audiobookshelf 兼容层，使用站点地址加 /abs 连接，无需设备证书。播放和下载分别按书库授权。
+          启用兼容层后使用站点地址加 /abs 连接。
         </InfoCallout>
       )}
       {!listener && needsCertificate && media.playback.length > 0 && (
         <InfoCallout tone="warning" title="未配置 App 入口">
-          本节点还没有 App 入口。启用前请先配置双向 TLS，并用实际设备试播。
+          此策略需要双向 TLS，启用前请先试播。
         </InfoCallout>
       )}
     </div>
@@ -96,51 +96,15 @@ interface CheckProps {
   onEnabled: () => void;
 }
 
-const composeExample = [
-  "COMPOSE_FILE=compose.yaml:deploy/docker/compose.app.yaml",
-  "AB_APP_TRUST_DIR=/srv/audnext/app-trust",
-  "AB_APP_PORT=8444",
-].join("\n");
-
 function TrialInstructions({ bound }: { bound: boolean }) {
   return (
     <details className="plugin-disclosure">
-      <summary>如何完成 App 试播</summary>
-      <div className="space-y-3 leading-relaxed text-[var(--ink-secondary)]">
-        <ol className="list-decimal pl-5 space-y-2">
-          <li>
-            保持插件停用。在独立的 App 入口配置双向 TLS，加载设备 CA 证书和有效的吊销列表。请勿上传私钥。
-          </li>
-          <li>
-            在支持客户端证书的 App 中登录。
-            {bound ? "核对设备 UUID，并为设备签发 CN 与该 UUID 完全一致的证书。" : "为设备签发客户端证书。"}
-            将证书装入对应设备，连接 App 入口。
-          </li>
-          <li>选择有收听权限的有声书，听一小段并同步进度。回到这里点击「重新检查」，无需先打开限制。</li>
-        </ol>
-        <details className="plugin-disclosure">
-          <summary>Docker Compose 入口示例</summary>
-          <div className="space-y-2 text-xs leading-relaxed">
-            <p>
-              把公开的 ca.pem 和 crl.pem 放在独立目录。按实际路径与端口修改项目的 .env，已有 COMPOSE_FILE
-              时追加配置文件，保留原有条目。
-            </p>
-            <pre className="select-text whitespace-pre-wrap break-all rounded-xl glass-surface-subtle p-3">
-              {composeExample}
-            </pre>
-            <CopyButton value={composeExample} size="sm" variant="subtle">
-              复制配置示例
-            </CopyButton>
-            <p>
-              在项目目录执行 <code>docker compose up -d</code>。App
-              使用与网页相同的主机名和新端口。默认只绑定本机，远程访问请为该端口配置 TCP 透传。
-            </p>
-            <p>
-              更新吊销列表后，运行 <code>docker compose restart edge</code> 重新载入。该操作会短暂中断连接。
-            </p>
-          </div>
-        </details>
-      </div>
+      <summary>如何试播受限入口</summary>
+      <p className="text-[var(--ink-secondary)]">
+        保持插件停用，先用支持双向 TLS 的客户端试播并同步进度，再点「重新检查」。
+        {bound && "证书 CN 须与登录设备 UUID 一致。"}
+        请勿上传私钥。
+      </p>
     </details>
   );
 }
@@ -300,10 +264,10 @@ export function EnableCheck({ plugin, close, onRefresh, onEnabled }: CheckProps)
                 {empty
                   ? "即使已配置 App 入口，所有设备也无法收听。"
                   : allowsAbs
-                    ? "请确认已启用 Audiobookshelf 兼容层，并用普通读者账号试播和同步进度。"
+                    ? "请确认兼容层已启用，并用读者账号试播。"
                     : !readiness.app_listener && readiness.recent_playback
                       ? "收听记录可能来自其他节点或旧入口。请先确认当前 App 入口仍可使用。"
-                      : "建议先用允许的客户端试播并同步进度，再重新检查。仅登录或打开书目不会产生收听记录。"}
+                      : "请先试播并同步进度，再重新检查。"}
               </InfoCallout>
             ) : (
               <InfoCallout tone="success" title="未发现播放渠道冲突">

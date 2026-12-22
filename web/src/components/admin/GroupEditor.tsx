@@ -379,7 +379,7 @@ export function GroupEditor({
             )}
           </div>
           <p className="mt-1 text-[.8125rem] leading-relaxed text-[var(--ink-muted)]">
-            每座书库可单独设置。成员同时保留个人授权和其他角色组的权限。
+            个人与其他组的权限会叠加。
           </p>
         </div>
         <fieldset className="grid min-w-0 gap-3" disabled={busy}>
@@ -441,13 +441,13 @@ export function GroupEditor({
           </InfoCallout>
         ) : grants.some((g) => g.manage || g.edit || g.publish || g.download) ? (
           <InfoCallout tone="warning">
-            下载允许保存原始音频，管理允许提交扫描、调整入库审核。含下载或运营权限的组只能由管理员添加成员。
+            含下载或运营权限的组仅管理员可添加成员。
           </InfoCallout>
         ) : (
           <InfoCallout tone="success">
             {readerOnly
               ? "注册使用的角色组仅支持浏览和收听。"
-              : "生成邀请码时可选中此组，新账号会自动获得组内权限。"}
+              : "新账号继承组内权限。"}
           </InfoCallout>
         )}
         {error && (

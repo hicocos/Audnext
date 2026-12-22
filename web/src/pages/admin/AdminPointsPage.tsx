@@ -180,7 +180,6 @@ export function AdminPointsPage() {
               <form className="space-y-5" noValidate onSubmit={save}>
                 <GlassSwitch
                   label="启用积分"
-                  description="开放任务奖励、管理员调分和读者自助续期。"
                   checked={input.enabled}
                   onChange={(enabled) => edit({ enabled })}
                   disabled={saving}
@@ -209,9 +208,6 @@ export function AdminPointsPage() {
                       </button>
                     ))}
                   </div>
-                  <p className="points-help">
-                    选择方案会填入奖励、费率和优惠，保存后生效。积分开关保持不变。
-                  </p>
                 </div>
                 {field("points_per_day")}
                 <GlassTabs
@@ -242,10 +238,7 @@ export function AdminPointsPage() {
                         {field("listen_points")}
                       </div>
                       {field("weekly_bonus")}
-                      <p className="points-help">
-                        按北京时间每日结算。周一至周日领满 5 天听书奖励，自动加赠一次。每日奖励填 0
-                        可关闭对应任务。
-                      </p>
+                      <p className="points-help">按北京时间结算。每周领满 5 天加赠一次，填 0 可关闭对应任务。</p>
                     </section>
                   </>
                 ) : (
@@ -264,10 +257,7 @@ export function AdminPointsPage() {
                         </div>
                       </div>
                     ))}
-                    <p className="points-help">
-                      可填 0 至 90，填 10 即减免
-                      10%。只有天数恰好匹配才享受优惠，折后积分向上取整。其他天数按日计费。
-                    </p>
+                    <p className="points-help">减免 0–90%，仅限对应天数，折后积分向上取整。</p>
                   </section>
                 )}
                 {invalid && (
@@ -305,7 +295,7 @@ export function AdminPointsPage() {
                 </div>
                 {!input.enabled && (
                   <p className="points-help">
-                    暂停后保留已有积分和账单，会员期限照常计算，管理员仍能免费延期。
+                    暂停后保留积分和账单，会员期限不变。
                   </p>
                 )}
               </form>

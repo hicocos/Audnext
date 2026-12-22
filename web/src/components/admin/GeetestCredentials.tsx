@@ -119,7 +119,7 @@ function CredentialEditor({ saved, busy, onClose, onCommit }: EditorProps) {
         >
           <fieldset className="min-w-0 space-y-4" disabled={busy}>
             <p className="text-sm leading-relaxed text-[var(--ink-secondary)]">
-              保存时将发起一次极验，服务器校验通过后才会保存。所有场景共用这套凭据。
+              验证通过后保存，所有场景共用。
             </p>
             <GlassInput
               label="验证 ID（captcha_id）"

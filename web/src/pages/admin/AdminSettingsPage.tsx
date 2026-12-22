@@ -216,14 +216,12 @@ export function AdminSettingsPage() {
                     <GlassTextarea
                       label="全站公告"
                       maxLength={500}
-                      hint="展示在登录页和读者首页，最多 500 字。"
                       value={rules.announcement}
                       onChange={(event) => field("announcement", event.target.value)}
                     />
                     <GlassTextarea
                       label="帮助说明或文档链接"
                       maxLength={300}
-                      hint="最多 300 字。"
                       value={rules.help}
                       onChange={(event) => field("help", event.target.value)}
                     />
@@ -236,22 +234,11 @@ export function AdminSettingsPage() {
                   <ScanAutomationButton />
                   <GlassSwitch
                     label="从书名目录拆分副标题"
-                    description="默认关闭。开启后，按两侧都有空格的连字符「 - 」拆分。保存后对所有书库的下次扫描生效。"
+                    description="下次扫描按「书名 - 副标题」拆分，适用于所有书库。"
                     checked={rules.scanner_parse_subtitle}
                     disabled={busy}
                     onChange={(value) => field("scanner_parse_subtitle", value)}
                   />
-                  <div className="space-y-1 rounded-xl bg-[var(--accent-soft)] p-4 text-sm leading-relaxed">
-                    <p className="break-all font-medium">{"刘慈欣/三体 - 地球往事{张三}/"}</p>
-                    <p role="status" className="text-[var(--ink-secondary)]">
-                      {rules.scanner_parse_subtitle
-                        ? "书名「三体」，副标题「地球往事」，演播者「张三」。"
-                        : "书名「三体 - 地球往事」，演播者「张三」。"}
-                    </p>
-                  </div>
-                  <p className="text-sm leading-relaxed text-[var(--ink-secondary)]">
-                    这里只拆分目录里的书名。音频标签和其他文件的取值顺序可在各书库的「有声书识别」中调整。
-                  </p>
                 </GlassCard>
               )}
               {section === "access" && (
@@ -274,7 +261,7 @@ export function AdminSettingsPage() {
                       value={rules.default_group_id}
                       onChange={(event) => field("default_group_id", event.target.value)}
                       disabled={scope.loading || !!scope.error}
-                      hint="开放注册时自动入组。使用邀请码时以邀请码指定的角色组为准。"
+                      hint="邀请注册使用邀请码指定的组。"
                     >
                       {!labels.has(rules.default_group_id) && (
                         <option value={rules.default_group_id} disabled>
@@ -365,7 +352,7 @@ export function AdminSettingsPage() {
       >
         {latest && conflict && rules && (
           <div className="space-y-4 text-sm">
-            <p>合并时会保留双方修改的不同字段，合并后仍需手动保存。</p>
+            <p>合并后请再次保存。</p>
             {conflict.conflicts.map((key) => (
               <div key={key} className="space-y-1 rounded-xl bg-[var(--glass-bg-subtle)] p-3">
                 <strong>{ruleLabels[key]}</strong>

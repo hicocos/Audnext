@@ -19,10 +19,10 @@ const tabs = (Object.keys(textNames) as TelegramTemplate[]).map((value) => ({
   label: textNames[value],
 }));
 const info = {
-  welcome: "新读者打开私聊时显示。暂停注册时，机器人自动提示可用的绑定方式。",
-  greeting: "读者绑定后打开主菜单时显示。会员过期或维护中的提示会自动附加。",
-  help: "可引用站点公告、帮助及联系方式。请在「菜单与玩法」中按需开放。",
-  reminder: "每个到期时间最多提醒一次。请保留到期时间变量，时间均为北京时间。",
+  welcome: "首次私聊时显示。",
+  greeting: "绑定后打开主菜单时显示。",
+  help: "可引用公告、帮助和联系方式。",
+  reminder: "到期仅提醒一次，请保留到期时间变量。",
 };
 const hours = Array.from({ length: 24 }, (_, i) => i);
 

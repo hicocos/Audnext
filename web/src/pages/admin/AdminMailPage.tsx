@@ -298,7 +298,6 @@ export function AdminMailPage() {
     <div className="space-y-6">
       <SectionHeader
         title="邮件与模板"
-        description="设置发信服务和用户邮箱限制，编辑验证、到期提醒和反馈通知模板。"
         actions={
           <RefreshButton
             failed={!!loadError}
@@ -357,11 +356,7 @@ export function AdminMailPage() {
                     disabled={smtp.registration_email_required}
                     onChange={(enabled) => setSmtp({ ...smtp, enabled })}
                     label="启用邮件发送服务"
-                    description={
-                      smtp.registration_email_required
-                        ? "如需停用发信，请先关闭注册邮箱验证。"
-                        : "用于发送验证码、反馈回复和会员到期提醒。"
-                    }
+                    description={smtp.registration_email_required ? "停用前请先关闭注册邮箱验证。" : undefined}
                   />
                   <div className="mt-4 border-t border-[var(--glass-border-subtle)] pt-4">
                     <GlassSwitch
@@ -371,11 +366,7 @@ export function AdminMailPage() {
                         setSmtp({ ...smtp, registration_email_required })
                       }
                       label="注册时验证邮箱"
-                      description={
-                        smtp.enabled
-                          ? "注册时须填写用户名、密码并验证邮箱，成功后自动绑定。仅限邀请时还需邀请码。"
-                          : "先启用邮件发送服务，即可开启注册邮箱验证。"
-                      }
+                      description={!smtp.enabled ? "请先启用邮件发送。" : undefined}
                     />
                   </div>
                   {smtp.email_filter && (
@@ -429,14 +420,14 @@ export function AdminMailPage() {
                     label="SMTP 授权码 / 密码"
                     type="password"
                     autoComplete="new-password"
-                    hint={smtp.password_set ? "已加密保存，留空表示保持现有密码不变" : "开启 SMTP 认证时必填"}
+                    hint={smtp.password_set ? "留空保留原密码" : "认证时必填"}
                     value={smtpPass}
                     disabled={clearPass || !smtp.auth}
                     onChange={(e) => setSmtpPass(e.target.value)}
                   />
                   <GlassInput
                     label="认证用户名（选填）"
-                    hint="留空时自动使用上方发件人邮箱"
+                    hint="默认使用发件人邮箱"
                     disabled={!smtp.auth}
                     value={smtp.username}
                     onChange={(e) => setSmtp({ ...smtp, username: e.target.value })}
@@ -496,15 +487,13 @@ export function AdminMailPage() {
             <h3 className="text-sm font-bold text-[var(--ink-primary)]">连通性测试</h3>
             {smtpDirty && (
               <InfoCallout tone="warning">
-                您有尚未保存的 SMTP 参数修改。为避免测试旧配置，请先点击上方「保存 SMTP
-                配置」后再发送测试邮件。
+                请先保存 SMTP 配置。
               </InfoCallout>
             )}
             <form onSubmit={sendTestMail} className="flex flex-wrap items-end gap-3">
               <div className="min-w-0 flex-[1_1_16rem] max-w-sm">
                 <GlassInput
-                  label="收件人测试邮箱"
-                  hint="后端将真实连接已保存的 SMTP 服务器并投递一封测试邮件（超时 20 秒）"
+                  label="测试收件人"
                   type="email"
                   required
                   placeholder="test@example.com"
@@ -605,7 +594,6 @@ export function AdminMailPage() {
 
               {activeTemplate.variables.length > 0 && (
                 <div className="space-y-1.5">
-                  <p className="text-xs text-[var(--ink-muted)]">点击变量可插入标题或正文的光标处。</p>
                   <div className="flex flex-wrap gap-1.5">
                     {activeTemplate.variables.map((v) => (
                       <GlassButton

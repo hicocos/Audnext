@@ -83,14 +83,14 @@ const builtins = new Map([
     "audiobookshelf",
     {
       name: "Audiobookshelf 协议兼容层",
-      description: "读者可用 Audiobookshelf 客户端收听，同步进度、书签和单库书单。下载需要书库授权。",
+      description: "用 Audiobookshelf 收听并同步进度、书签和书单。",
     },
   ],
   [
     "avatar-search",
     {
       name: "人物头像搜索",
-      description: "为作者和演播者找头像，支持姓名、主播主页和专辑链接。管理员点击搜索后才会联网。",
+      description: "按姓名或主页链接搜索作者和演播者头像。",
     },
   ],
 ]);
@@ -98,9 +98,7 @@ const builtins = new Map([
 function AvatarSearchDetails() {
   return (
     <div className="space-y-4 text-sm leading-relaxed text-[var(--ink-secondary)]">
-      <p>
-        在书架点人物卡片上的头像，切到“找头像”。按作品和来源核对同名人物，选中图片后可以裁剪，点“保存头像”才会更新所有书库共用的头像。
-      </p>
+      <p>选中头像并保存后，所有书库同步生效。</p>
       <div className="flex flex-wrap gap-4">
         <Link className="text-link" to="/reader/entities/authors">
           查看作者
@@ -109,21 +107,8 @@ function AvatarSearchDetails() {
           查看演播者
         </Link>
       </div>
-      <p>
-        作者综合搜索会按笔名查阅文书库（潇湘书院）、七猫、黑岩、纵横、快懂百科、Bangumi、维基百科和 Open
-        Library，也会比对塔读、酷匠、17K
-        的推荐或榜单及阅文专题。支持粘贴起点、潇湘书院的作品链接或作家主页，以及 QQ 阅读作家主页。
-      </p>
-      <p>
-        演播者综合搜索会查询喜马拉雅热门主播、快懂百科和
-        Bangumi。也可粘贴喜马拉雅主播主页、专辑链接、懒人听书或蜻蜓 FM 主播主页。多人专辑请核对所属主播。
-      </p>
-      <p>
-        作者和演播者都支持微博数字 UID
-        或主页链接。仅在指定此来源后从新浪公开资料读取头像，部分图片分辨率较低。
-      </p>
-      <InfoCallout title="只在点击搜索时联网">
-        可单独选择一个来源。搜索后，本站或浏览器会读取候选图片，只有能显示并裁剪的图片才可选用。书名只在本站核对。不会批量发送书库名单或自动替换头像。请确认有权使用图片，并遵守来源的署名要求。
+      <InfoCallout title="搜索时联网">
+        所选来源会收到搜索词或主页 ID。请确认图片授权和署名要求。
       </InfoCallout>
     </div>
   );
@@ -276,7 +261,6 @@ export function AdminPluginsPage() {
     <div className="space-y-6">
       <SectionHeader
         title="插件中心"
-        description="可通过 HTTPS 直链或本地文件安装外部插件。新插件默认停用，确认后再启用。"
         actions={
           <div className="flex flex-wrap items-center gap-2">
             <RefreshButton
@@ -475,7 +459,7 @@ export function AdminPluginsPage() {
             <AvatarSearchDetails />
           ) : (
             <div className="space-y-4 text-sm text-[var(--ink-secondary)]">
-              <p>{detailCard.enabled ? "在听书 App 中添加 Audiobookshelf 服务器，粘贴下方完整地址。" : "启用后，读者即可在听书 App 里添加本站。"}</p>
+              <p>{detailCard.enabled ? "服务器地址" : "启用后，读者即可在听书 App 里添加本站。"}</p>
               <div className="space-y-1.5">
                 <p className="text-xs font-semibold text-[var(--ink-primary)]">
                   第三方客户端填写的服务器地址
@@ -498,7 +482,7 @@ export function AdminPluginsPage() {
                 </a>
               )}
               <InfoCallout title="读者如何登录">
-                使用本站普通读者账号和密码。管理员账号无法登录第三方 App。书库权限、设备数和同时播放数量仍按本站设置执行。
+                仅限普通读者账号，沿用本站权限与设备限额。
               </InfoCallout>
               <p className="text-xs">停用后，已连接的 App 将退出登录。再次启用时需重新登录。</p>
             </div>
