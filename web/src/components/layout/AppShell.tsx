@@ -37,7 +37,7 @@ function LibrarySwitcher() {
     useApp();
   const { pathname, search } = useLocation();
   const navigate = useNavigate();
-  if (!librariesLoaded || !libraries.length || libraryError) {
+  if (!librariesLoaded || !libraries.length) {
     return libraryError ? (
       <button
         type="button"

@@ -31,6 +31,7 @@ import {
   refreshIdentity,
   request,
   sameIdentity,
+  shouldDiscardData,
 } from "@/lib/api";
 import { retireLegacyPlayback } from "@/lib/legacy";
 import type {
@@ -384,9 +385,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
       const saved = localStorage.getItem(`audiobook:library:${subject.user_id}`) ?? "";
       const valid = saved === "all" || list.some((l) => l.library_id === saved);
       setActiveLibraryState(valid ? saved : "all");
-    } catch {
+    } catch (error) {
       if (signal.aborted || subject !== identityRef.current) return;
-      setLibraries([]);
+      if (shouldDiscardData(error)) setLibraries([]);
       setLibraryError(true);
       setLibrariesLoaded(true);
     }

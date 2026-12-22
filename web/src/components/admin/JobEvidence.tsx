@@ -30,7 +30,7 @@ function RootFiles({ root, base }: { root: ScanDiagnostics; base: string }) {
           </button>
         </InfoCallout>
       )}
-      {files.loading && <p>正在读取文件…</p>}
+      {files.loading && !files.data && <p>正在读取文件…</p>}
       {data &&
         (data.files.length ? (
           <ul className="space-y-2">
@@ -68,7 +68,7 @@ function Diagnostics({ path, generation }: { path: string; generation: number })
   return (
     <div className="space-y-3">
       <h3 className="text-sm font-semibold">第 {generation} 次扫描的目录与文件</h3>
-      {roots.loading && <p>读取诊断中…</p>}
+      {roots.loading && !roots.data && <p>读取诊断中…</p>}
       {roots.error && (
         <InfoCallout tone="warning">
           {roots.error}{" "}
@@ -103,7 +103,7 @@ export function JobEvidence({ job }: { job: Job }) {
   return (
     <div className="space-y-3">
       <h3 className="text-sm font-semibold">执行记录</h3>
-      {attempts.loading && <p>读取记录中…</p>}
+      {attempts.loading && !attempts.data && <p>读取记录中…</p>}
       {attempts.error && (
         <InfoCallout tone="warning">
           {attempts.error}{" "}

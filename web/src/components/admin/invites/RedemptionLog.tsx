@@ -20,7 +20,7 @@ export function RedemptionLog({ invite }: { invite: Invite }) {
   return (
     <div className="space-y-4 text-sm">
       <p>累计领取 {invite.uses} 次，以下仅列出最近 180 天的记录。</p>
-      {loading && <PageLoading />}
+      {loading && !data && <PageLoading />}
       {error && (
         <InfoCallout tone="warning">
           {error}{" "}

@@ -94,10 +94,9 @@ export function useAccountData<T>(path?: string | null, options?: { keepQueryPla
 }
 
 export function useLibraryScope() {
-  const { activeLibrary, librariesLoaded, libraries, libraryError } = useApp();
+  const { activeLibrary, librariesLoaded, libraries } = useApp();
   const allowed =
     librariesLoaded &&
-    !libraryError &&
     libraries.length > 0 &&
     (activeLibrary === "all" || libraries.some((l) => l.library_id === activeLibrary));
   const params = new URLSearchParams();

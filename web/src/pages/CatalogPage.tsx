@@ -207,7 +207,7 @@ function Catalog({ explorer: Explorer, scope }: CatalogProps & { scope: string }
                 data.items.length > 0 &&
                 (layout === "wall" ? (
                   <BookWall
-                    key={JSON.stringify([query, data.next_cursor])}
+                    key={query}
                     first={data}
                     query={query}
                     reload={restart}
@@ -295,9 +295,10 @@ function Discover({
           );
         })}
       </nav>
-      {error || fallback.error ? (
+      {(error || fallback.error) && (
         <LoadError message={error || fallback.error!} retry={error ? reload : fallback.reload} />
-      ) : loading || fallback.loading ? (
+      )}
+      {(loading || fallback.loading) && !fresh.length ? (
         <ShelfLoading />
       ) : fresh.length ? (
         <section>

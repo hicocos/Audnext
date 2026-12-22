@@ -1,12 +1,12 @@
 import { TrailPager } from "@/components/Pager";
-import { useEffect, useRef, useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import { Link } from "react-router";
 import { Ban, ChevronRight } from "lucide-react";
 import { CopyButton, GlassBadge, GlassButton, GlassModal, InfoCallout } from "@/components/glass";
 import { RemoveRecords } from "@/components/RemoveRecords";
 import { useApp } from "@/contexts/AppContext";
 import { useToast } from "@/contexts/ToastContext";
-import { describeError } from "@/lib/api";
+import { describeError, shouldDiscardData } from "@/lib/api";
 import { formatShortDateTime, inviteDisplay } from "@/lib/format";
 import { accessName, batchPath, inviteLink, readCodes, serviceDays } from "@/lib/invitations";
 import type { Invite, InviteBatch, InviteStatus } from "@/lib/types";
@@ -69,7 +69,13 @@ export function InviteDetails({ batch, onClose, onResume, onRemoved, reload }: P
     reload();
   }
 
-  useEffect(() => {
+  useLayoutEffect(() => {
+    setRows([]);
+    setNext(null);
+    setTotal(undefined);
+  }, [after, batch.batch_id, filter]);
+
+  useLayoutEffect(() => {
     const controller = new AbortController();
     setLoading(true);
     setError("");
@@ -85,9 +91,11 @@ export function InviteDetails({ batch, onClose, onResume, onRemoved, reload }: P
       (reason) => {
         if (controller.signal.aborted) return;
         setLoading(false);
-        setRows([]);
-        setNext(null);
-        setTotal(undefined);
+        if (shouldDiscardData(reason)) {
+          setRows([]);
+          setNext(null);
+          setTotal(undefined);
+        }
         setError(describeError(reason));
       },
     );

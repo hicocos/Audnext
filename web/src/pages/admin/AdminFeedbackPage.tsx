@@ -3,7 +3,7 @@ import { RemoveRecords } from "@/components/RemoveRecords";
 import { AdminSearch } from "@/components/admin/AdminSearch";
 import { Diagnostic } from "@/components/admin/Diagnostic";
 import { RefreshButton } from "@/components/glass";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Link } from "react-router";
 import { ArrowUpRight, ChevronRight, Send } from "lucide-react";
 import { useApp } from "@/contexts/AppContext";
@@ -40,7 +40,7 @@ const snippets = [
   ["需要更多信息", "请补充设备型号、浏览器版本和出错前的操作，方便我们排查。"],
 ];
 
-function DeliveryLog({ id }: { id: string }) {
+function DeliveryLog({ id, revision }: { id: string; revision: AdminFeedback["revision"] }) {
   const { accountRequest } = useApp();
   const { notify } = useToast();
   const [trail, setTrail] = useState<number[]>([]);
@@ -50,6 +50,12 @@ function DeliveryLog({ id }: { id: string }) {
     next_before: number | null;
     total_pages?: number;
   }>("/admin/feedback/" + id + "/deliveries" + (trail.length ? "?before=" + trail.at(-1) : ""));
+  const lastRevision = useRef(revision);
+  useEffect(() => {
+    if (lastRevision.current === revision) return;
+    lastRevision.current = revision;
+    reload();
+  }, [revision, reload]);
   async function retry(notification: string) {
     if (retrying) return;
     setRetrying(notification);
@@ -286,7 +292,7 @@ function Review({
           </GlassButton>
         </div>
       </form>
-      <DeliveryLog id={row.feedback_id} key={row.revision} />
+      <DeliveryLog id={row.feedback_id} key={row.feedback_id} revision={row.revision} />
     </div>
   );
 }

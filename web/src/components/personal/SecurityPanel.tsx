@@ -1,15 +1,14 @@
 import { eventLabels } from "@/lib/audit";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { KeyRound, ShieldCheck, Smartphone, Trash2, Monitor, ChevronRight } from "lucide-react";
 import { useApp } from "@/contexts/AppContext";
 import { usePlayerControls } from "@/contexts/PlayerContext";
 import { useToast } from "@/contexts/ToastContext";
 import { useArrayPages } from "@/hooks/useArrayPages";
-import { useAccountData } from "@/hooks/useAccountData";
 import { describeError } from "@/lib/api";
 import { forgetDevice } from "@/lib/device";
 import { formatFullDateTime, formatShortDateTime } from "@/lib/format";
-import type { AuditEvent, Device, Page } from "@/lib/types";
+import type { AuditEvent, Device } from "@/lib/types";
 import {
   GlassBadge,
   GlassButton,
@@ -41,7 +40,7 @@ export function SecurityPanel() {
         </button>
       </GlassCard>
       {site?.telegram_bot && profile && !profile.administrator && <TelegramProfileCard />}
-      <Events key={revision} />
+      <Events revision={revision} />
       {password && <ChangePassword close={() => setPassword(false)} />}
     </>
   );
@@ -60,25 +59,18 @@ function Devices({ changed }: { changed: () => void }) {
   const { identity, profile, accountRequest, finishRevokedSession } = useApp();
   const { notify } = useToast();
   const { flushBeforeLogout } = usePlayerControls();
-  const [cursor, setCursor] = useState("");
-  const [prior, setPrior] = useState<Device[]>([]);
   const [state, setState] = useState<"active" | "revoked">("active");
   const [confirm, setConfirm] = useState<DeviceAction>();
   const [busy, setBusy] = useState(false);
-  const { data, error, loading, reload } = useAccountData<Page<Device>>(
-    "/devices?limit=30&state=" + state + (cursor ? "&cursor=" + encodeURIComponent(cursor) : ""),
+  const { rows, error, loading, reload: refresh, more, next } = useArrayPages<Device>(
+    "/devices?limit=30&state=" + state, "device_id", "cursor",
   );
   const currentId = identity?.device.device_id;
-  const devices = [...prior, ...(data?.items || [])].sort(
+  const devices = [...rows].sort(
     (a, b) =>
       Number(b.device_id === currentId) - Number(a.device_id === currentId) ||
       b.created_at.localeCompare(a.created_at),
   );
-  const refresh = () => {
-    setPrior([]);
-    setCursor("");
-    reload();
-  };
   const current = !!confirm?.device && confirm.device.device_id === currentId;
   const apply = async () => {
     if (!confirm || busy) return;
@@ -147,8 +139,6 @@ function Devices({ changed }: { changed: () => void }) {
         onChange={(value) => {
           if (value === state) return;
           setState(value);
-          setCursor("");
-          setPrior([]);
         }}
       />
       {error && <LoadError message={error} retry={refresh} />}
@@ -206,15 +196,8 @@ function Devices({ changed }: { changed: () => void }) {
         })}
       </ul>
       <div className="flex flex-wrap items-center justify-between gap-2">
-        {data?.next_cursor && (
-          <GlassButton
-            variant="subtle"
-            disabled={loading}
-            onClick={() => {
-              setPrior(devices);
-              setCursor(data.next_cursor!);
-            }}
-          >
+        {more && (
+          <GlassButton variant="subtle" disabled={loading} onClick={next}>
             更多设备
           </GlassButton>
         )}
@@ -380,10 +363,17 @@ function ChangePassword({ close }: { close: () => void }) {
   );
 }
 
-function Events() {
+function Events({ revision }: { revision: number }) {
   const { accountRequest } = useApp();
   const { notify } = useToast();
   const events = useArrayPages<AuditEvent>("/me/security-events", "event_id", "before");
+  const lastChange = useRef(revision);
+  const { reload } = events;
+  useEffect(() => {
+    if (revision === lastChange.current) return;
+    lastChange.current = revision;
+    void reload();
+  }, [revision, reload]);
   const [expanded, setExpanded] = useState(false);
   const [confirm, setConfirm] = useState<{ all: boolean; row: AuditEvent }>();
   const [busy, setBusy] = useState(false);

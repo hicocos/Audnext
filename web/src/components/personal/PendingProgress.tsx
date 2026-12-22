@@ -44,9 +44,8 @@ export function PendingProgress() {
           检查进度
         </RefreshButton>
       </div>
-      {pending.error ? (
-        <LoadError message={pending.error} retry={refresh} />
-      ) : pending.loading ? (
+      {pending.error && <LoadError message={pending.error} retry={refresh} />}
+      {pending.error && !pending.data ? null : pending.loading && !pending.data ? (
         <p role="status" className="text-sm text-[var(--ink-muted)]">
           正在检查续播位置…
         </p>
@@ -66,13 +65,15 @@ export function PendingProgress() {
               <h3 className="line-clamp-2 font-semibold">{book.data.title}</h3>
             </Link>
           )}
-          {!book.loading && !book.error && (
-            <ProgressChoiceForm
-              key={row.conflict_id + ":" + row.current.revision}
-              record={row}
-              timeline={book.data?.timeline}
-              refresh={refresh}
-            />
+          {book.data && (
+            <fieldset disabled={pending.loading || book.loading || !!pending.error || !!book.error}>
+              <ProgressChoiceForm
+                key={row.conflict_id + ":" + row.current.revision}
+                record={row}
+                timeline={book.data?.timeline}
+                refresh={refresh}
+              />
+            </fieldset>
           )}
         </div>
       )}

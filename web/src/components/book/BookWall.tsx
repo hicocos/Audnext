@@ -67,54 +67,86 @@ function useWallPages(first: Page<Book>, query: string, onFavorite: FavoriteChan
   );
   useListeningRefresh(refresh);
 
-  // Merge against the latest pages. A favorite write or progress refresh may
-  // complete while the next cursor is loading and must not restart that read.
-  const receive = useEffectEvent((page: Page<Book>, cursor: string) => {
-    const index = pages.findIndex((p) => p.cursor === cursor);
-    const items = index === -1 ? pages : pages.slice(0, index);
-    const seen = new Set(books.map((book) => book.item_id));
-    if (
-      page.next_cursor &&
-      (page.next_cursor === cursor ||
-        items.some((p) => p.cursor === page.next_cursor) ||
-        (index === -1 && page.items.every((book) => seen.has(book.item_id))))
-    ) {
-      setFailure({ message: "书架内容有变化，请从头重新加载。", cursor, restart: true });
-    } else {
-      setPages((current) => {
-        const received = { ...page, cursor };
-        if (index === -1) return [...current, received];
-        const keepRest = current[index].next_cursor === page.next_cursor;
-        const result = current.slice(0, keepRest ? current.length : index + 1);
-        result[index] = received;
-        return result;
-      });
-    }
-    setPending(undefined);
+  // A changed cursor belongs to the same wall. Keep the loaded covers mounted
+  // while rebuilding the affected part of the chain against the new cursor.
+  const previousFirst = useRef(first.next_cursor);
+  useLayoutEffect(() => {
+    if (previousFirst.current === first.next_cursor) return;
+    previousFirst.current = first.next_cursor;
+    setFailure(undefined);
+    if (!first.next_cursor) setPages([]);
+    setPending(first.next_cursor || undefined);
+  }, [first.next_cursor]);
+
+  const planRead = useEffectEvent((cursor: string) => {
+    const match = pages.findIndex((page) => page.cursor === cursor);
+    const start = cursor === first.next_cursor ? 0 : match < 0 ? pages.length : match;
+    const prefix = pages.slice(0, start);
+    return {
+      start,
+      previous: pages.slice(start),
+      seen: new Set(prefix.map((page) => page.cursor)),
+      visible: new Set(books.map((book) => book.item_id)),
+    };
   });
 
   useEffect(() => {
     if (!pending) return;
     const controller = new AbortController();
     const { signal } = controller;
-    const params = new URLSearchParams(query);
-    params.set("cursor", pending);
     const favorites = new Map<string, boolean>();
     pendingFavorites.current = favorites;
-    void accountRequest<Page<Book>>("/items?" + params, "GET", undefined, undefined, signal).then(
-      (page) => {
+    const { start, previous, seen, visible } = planRead(pending);
+    async function read(cursor: string) {
+      const batch: Batch[] = [];
+      const params = new URLSearchParams(query);
+      do {
+        seen.add(cursor);
+        params.set("cursor", cursor);
+        const page = await accountRequest<Page<Book>>(
+          "/items?" + params,
+          "GET",
+          undefined,
+          undefined,
+          signal,
+        );
         if (signal.aborted) return;
-        for (const [id, saved] of favorites) page = withFavorite(page, id, saved);
-        receive(page, pending);
-      },
-      (error) => {
-        if (signal.aborted) return;
-        const restart = shouldDiscardData(error) || (error instanceof ApiError && error.status === 400);
-        if (restart) setPages([]);
-        setFailure({ message: describeError(error), cursor: pending, restart });
-        setPending(undefined);
-      },
-    );
+        if (
+          page.next_cursor &&
+          (seen.has(page.next_cursor) ||
+            (!previous.length && page.items.every((book) => visible.has(book.item_id))))
+        ) {
+          throw new Error("书架内容有变化，请刷新后重试。");
+        }
+        batch.push({ ...page, cursor });
+        if (!page.next_cursor) break;
+        // Unchanged cursor means the existing suffix still lines up.
+        if (previous[batch.length - 1]?.next_cursor === page.next_cursor) break;
+        cursor = page.next_cursor;
+      } while (batch.length < previous.length);
+      const keepRest =
+        !!batch.at(-1)?.next_cursor && previous[batch.length - 1]?.next_cursor === batch.at(-1)?.next_cursor;
+      setPages((current) => {
+        const received = batch.map((page) => {
+          let updated: Page<Book> = page;
+          for (const [id, saved] of favorites) updated = withFavorite(updated, id, saved);
+          return { ...updated, cursor: page.cursor };
+        });
+        return [
+          ...current.slice(0, start),
+          ...received,
+          ...(keepRest ? current.slice(start + batch.length) : []),
+        ];
+      });
+      setPending(undefined);
+    }
+    void read(pending).catch((error) => {
+      if (signal.aborted) return;
+      const restart = shouldDiscardData(error) || (error instanceof ApiError && error.status === 400);
+      if (restart) setPages([]);
+      setFailure({ message: describeError(error), cursor: pending, restart });
+      setPending(undefined);
+    });
     return () => {
       pendingFavorites.current = undefined;
       controller.abort();

@@ -55,9 +55,8 @@ export function JobStatus({ job }: { job: Job }) {
 
 function BatchResults({ id, retry, busy }: { id: string; retry?: () => void; busy: boolean }) {
   const { data, error, reload, loading } = useAccountData<BatchDetail>("/operations/batches/" + id);
-  if (loading) return <PageLoading />;
-  if (error)
-    return (
+  if (loading && !data) return <PageLoading />;
+  const warning = error && (
       <InfoCallout tone="warning">
         {error}{" "}
         <button className="underline" onClick={reload}>
@@ -65,7 +64,7 @@ function BatchResults({ id, retry, busy }: { id: string; retry?: () => void; bus
         </button>
       </InfoCallout>
     );
-  if (!data) return null;
+  if (!data) return warning || null;
   const results = new Map(data.results.map((item) => [item.item_id, item.state]));
   const canRetry =
     retry &&
@@ -75,6 +74,7 @@ function BatchResults({ id, retry, busy }: { id: string; retry?: () => void; bus
     );
   return (
     <section className="space-y-2">
+      {warning}
       <h3 className="font-semibold">批量标签 · {data.snapshot.tags.join("、") || "清空全部标签"}</h3>
       {data.snapshot.targets.map((target) => {
         const result = results.get(target.item_id);
