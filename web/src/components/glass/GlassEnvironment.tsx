@@ -19,7 +19,6 @@ const surfaces = [
   ".desktop-nav",
   ".switch-track",
   ".player-strip",
-  ".auth-emblem",
   "[data-glint]",
 ].join(",");
 

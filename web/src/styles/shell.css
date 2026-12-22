@@ -382,8 +382,8 @@
   min-inline-size: 5.2em;
 }
 @container bar (width < 40rem) {
-  .reader-brand .wordmark svg {
-    width: min(1.41em, 39px);
+  .reader-brand .wordmark img {
+    width: min(1.7em, 40px);
   }
   .admin-brand > a > span:first-child {
     display: none;
@@ -418,8 +418,8 @@
     width: min(2.125rem, 39px);
     height: min(2.125rem, 39px);
   }
-  .reader-brand > svg {
-    width: 36px;
+  .reader-brand > img {
+    width: 40px;
   }
   .admin-brand > button {
     margin-left: -10px;
@@ -476,8 +476,8 @@
     min-height: 44px;
     min-width: 44px;
   }
-  .reader-shell .reader-brand svg {
-    width: clamp(26px, 8.5vw, 33px);
+  .reader-shell .reader-brand img {
+    width: clamp(32px, 10vw, 40px);
   }
   .reader-shell .reader-brand .wordmark {
     font-size: clamp(17px, 5vw, 22px);

@@ -54,7 +54,7 @@ header > div, header a, #theme, aside summary, .scope, .stats, .pager, .meta { d
 header > div { height: 4rem }
 header a, aside a, .outline a, .adjacent a, .scope a { text-decoration: none; color: var(--sub) }
 .brand { font-size: 1.3rem; font-weight: 750; letter-spacing: -.025em; color: var(--text); margin-right: auto }
-.brand svg { width: 1.4em; height: 1.4em; stroke-width: 3; color: var(--accent) }
+.brand img { width: 1.75em; height: 1.75em }
 .brand span { padding-left: .9rem; margin-left: .3rem; border-left: 1px solid var(--line); font-size: .92rem; color: var(--sub); font-weight: 500; letter-spacing: .03em }
 .lookup, #theme { padding: .4rem; font-size: .9rem; color: var(--sub) }
 #theme { border: 0 }

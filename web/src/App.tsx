@@ -24,7 +24,7 @@ function Loading() {
 function Recovery({ message, children }: { message: string; children?: ReactNode }) {
   return (
     <main className="mx-auto flex min-h-[100dvh] max-w-md flex-col items-center justify-center gap-5 px-5 text-center">
-      <BrandMark className="w-11 text-[var(--accent)]" />
+      <BrandMark className="w-11" />
       <p role="alert" className="text-sm leading-relaxed text-[var(--ink-secondary)]">
         {message}
       </p>

@@ -251,9 +251,7 @@ export function AdminShell() {
           >
             <Drawer.Popup className="admin-drawer" aria-label={drawerTitle} finalFocus={opener}>
               <header>
-                <span className="admin-drawer-logo" aria-hidden="true">
-                  <BrandMark />
-                </span>
+                <BrandMark className="admin-drawer-logo" />
                 <h2>{drawerTitle}</h2>
                 <Drawer.Close aria-label="关闭管理导航" data-base-ui-swipe-ignore="">
                   <X size={19} aria-hidden="true" />

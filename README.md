@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="https://raw.githubusercontent.com/hicocos/Audnext/main/web/public/apple-touch-icon.png" alt="Audnext Logo" width="132" />
+<img src="web/public/logo.png" alt="Audnext Logo" width="132" />
 
 # Audnext
 

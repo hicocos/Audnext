@@ -160,7 +160,7 @@
     content: "";
     width: 2.75rem;
     aspect-ratio: 1;
-    background: url("/app-icon.svg") center / contain no-repeat;
+    background: url("/logo.png") center / contain no-repeat;
   }
   .app-opening > span {
     min-width: 8em;
@@ -182,10 +182,9 @@
     font-weight: 700;
     letter-spacing: 0.02em;
   }
-  .wordmark svg {
-    width: 1.41em;
+  .wordmark img {
+    width: 1.7em;
     height: auto;
-    color: var(--accent);
   }
   .glass-surface,
   .glass-surface-strong {
