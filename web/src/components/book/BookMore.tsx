@@ -6,7 +6,7 @@ import { useToast } from "@/contexts/ToastContext";
 import { bookLink } from "@/lib/position";
 import type { BookDetail } from "@/lib/types";
 import { GlassButton, GlassModal } from "@/components/glass";
-import { AddToQueue, CollectionPicker } from "./CollectionPicker";
+import { CollectionPicker } from "./CollectionPicker";
 import { BookMetadataEditor } from "./BookMetadataEditor";
 import { DownloadDialog } from "./DownloadDialog";
 
@@ -66,7 +66,6 @@ export function BookMore({ book, sheet, setSheet, downloadVersion, reload, onMan
               <ListPlus size={19} />
               加入书单
             </GlassButton>
-            <AddToQueue itemId={book.item_id} />
             {canSkip && (
               <GlassButton variant="ghost" onClick={() => setSheet("skip")}>
                 <Scissors size={19} />

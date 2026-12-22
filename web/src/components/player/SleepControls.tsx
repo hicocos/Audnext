@@ -87,7 +87,7 @@ export function SleepControls({ player, start, close }: SleepControlsProps) {
         </GlassButton>
       </div>
       {ended && !sleep ? (
-        <p className="sleep-ended">已到书尾，重新播放后可设置定时</p>
+        <p className="sleep-ended">{player.favorites?.list ? "本集已播完" : player.favorites ? "收藏音频已播完" : "已到书尾"}，重新播放后可设置定时</p>
       ) : custom ? (
         <MinutePicker initial={minutes} finishEpisode={finish} onConfirm={startTime} />
       ) : (

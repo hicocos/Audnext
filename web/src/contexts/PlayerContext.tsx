@@ -1,3 +1,4 @@
+import { listPlayback, type ListeningList } from "@/lib/listPlayback";
 import { randomUUID } from "@/lib/browser";
 import { anySignal, timeoutSignal, checkAbort } from "@/lib/abort";
 import {
@@ -14,7 +15,15 @@ import { ApiError, authorized, describeError } from "@/lib/api";
 import { playbackBlock, sections } from "@/lib/books";
 import { useChapterSkips } from "@/hooks/useChapterSkips";
 import { chapterStart, crossedSkip, fitsChapter, type SkipSettings } from "@/lib/chapterSkip";
-import { nextPlayable, type Collections } from "@/lib/collections";
+import { entryKey, isNamedList, nextPlayable, type Collections } from "@/lib/collections";
+import {
+  favoriteChapter,
+  favoritePosition,
+  loadFavoriteOrder,
+  matchesFavorite,
+  resolveFavorite,
+  type FavoriteOrder,
+} from "@/lib/favoritePlayback";
 import { streamHls } from "@/lib/hls";
 import { retryMediaRequest } from "@/lib/mediaRequest";
 import {
@@ -53,10 +62,6 @@ export interface ActivePlayerBook {
   timeline: Timeline;
 }
 
-export interface ListeningList {
-  id: string;
-  name: string;
-}
 
 type SeekAction = "preserve" | "play";
 type PlaybackPoint = number | { chapter: number };
@@ -87,6 +92,9 @@ interface PlayerContextValue {
   setVolume: (volume: number) => void;
   sequence: ListeningList | null;
   endSequence: () => void;
+  favorites: FavoriteOrder | null;
+  playFavorites: (signal: AbortSignal, albumId?: string, trackId?: string) => Promise<void>;
+  selectFavorite: (index: number) => void;
   sleep: SleepTimer | null;
   lastSleep: SleepPlan | null;
   conflict: SyncConflict | null;
@@ -113,7 +121,10 @@ interface PlayerContextValue {
 const PlayerContext = createContext<PlayerContextValue | null>(null);
 
 // List rows, security settings and replay buttons do not need timeupdate events.
-type PlayerControls = Pick<PlayerContextValue, "book" | "playBook" | "setExpanded" | "flushBeforeLogout">;
+type PlayerControls = Pick<
+  PlayerContextValue,
+  "book" | "playBook" | "playFavorites" | "setExpanded" | "flushBeforeLogout"
+>;
 const PlayerControlsContext = createContext<PlayerControls | null>(null);
 
 export function usePlayerControls(): PlayerControls {
@@ -163,6 +174,15 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   const [rate, setRateState] = useState(() => readPlaybackRate(preferenceKey));
   const [volume, setVolumeState] = useState(1);
   const [sequence, setSequence] = useState<ListeningList | null>(null);
+  const [favorites, setFavorites] = useState<FavoriteOrder | null>(null);
+  const favoriteRef = useRef<FavoriteOrder | null>(null);
+  const favoriteBook = useRef<BookDetail | null>(null);
+  const favoriteStart = useRef<AbortController | null>(null);
+  // A stopped timer resumes at the next favorite. After the last one, replay
+  // starts at the front of the queue, never at the start of the album.
+  const favoriteResume = useRef<number | null>(null);
+  const selectFavoriteRef = useRef<(index: number) => void>(() => {});
+  const finishFavoriteRef = useRef<(signal: AbortSignal, sleepHere: boolean) => Promise<void>>(async () => {});
   const sleepKey = "audnext:sleep:" + identity?.user_id;
   const [lastSleep, setLastSleep] = useState(() => readSleepPlan(sleepKey));
   const [sleep, setSleep] = useState<SleepTimer | null>(null);
@@ -218,7 +238,9 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const applyTimeline = useCallback((layout: Timeline) => {
-    if (timelineRef.current !== layout) chaptersRef.current = sections(layout);
+    if (timelineRef.current !== layout || favoriteRef.current) {
+      chaptersRef.current = favoriteRef.current ? [favoriteChapter(favoriteRef.current)] : sections(layout);
+    }
     timelineRef.current = layout;
     setTimeline(layout);
   }, []);
@@ -228,6 +250,20 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     setSleep(timer);
   }, []);
   const clearSleepTimer = useCallback(() => replaceSleep(null), [replaceSleep]);
+
+  const episodeLimit = useCallback((plan: SleepPlan, layout: Timeline, at: number) => {
+    const order = favoriteRef.current;
+    if (!order) return episodeTimer(plan, sections(layout), at, layout.duration_ms);
+    const count = plan.mode === "episodes" ? plan.count : 1;
+    const stop = Math.min(order.entries.length - 1, order.index + count - 1);
+    return {
+      phase: "episode" as const,
+      plan,
+      episode: stop + 1,
+      favoriteStop: stop,
+      endMs: order.index === stop ? favoriteChapter(order).end_ms : Infinity,
+    };
+  }, []);
 
   const computePosition = useCallback((): Position => {
     const media = mediaRef.current;
@@ -394,12 +430,12 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       !audio.seeking
     ) {
       const pos = computePosition();
-      replaceSleep(episodeTimer(timer.plan, sections(layout), pos.book_ms, layout.duration_ms));
+      replaceSleep(episodeLimit(timer.plan, layout, pos.book_ms));
       return false;
     }
     pauseForSleep();
     return true;
-  }, [computePosition, pauseForSleep, replaceSleep]);
+  }, [computePosition, episodeLimit, pauseForSleep, replaceSleep]);
 
   useEffect(() => {
     if (sleep?.phase !== "countdown") return;
@@ -802,12 +838,17 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
           let end = timer?.phase === "episode" ? timer.endMs : undefined;
           if (timer?.phase === "countdown" && Date.now() >= timer.deadline) {
             if (timer.plan.finishEpisode) {
-              const waiting = episodeTimer(timer.plan, sections(layout), at - 1, layout.duration_ms);
+              const waiting = episodeLimit(timer.plan, layout, at - 1);
               replaceSleep(waiting);
               end = waiting.endMs;
             } else end = at;
           }
           const sleepHere = end !== undefined && at >= end;
+          const order = favoriteRef.current;
+          if (order && at >= favoriteChapter(order).end_ms) {
+            await finishFavoriteRef.current(signal, sleepHere);
+            return;
+          }
           const boundary = positionAt(layout, Math.min(at, end ?? at));
           capture(boundary);
           sampleAtRef.current = undefined;
@@ -858,11 +899,15 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
           audio,
           resource,
           offset,
-          resource.window_end_ms === undefined ? media.endMs : layout.duration_ms,
+          favoriteRef.current
+            ? favoriteChapter(favoriteRef.current).end_ms
+            : resource.window_end_ms === undefined ? media.endMs : layout.duration_ms,
           syncRef.current.identity,
           stop.signal,
           {
             nextWindow: async (ms) => {
+              const order = favoriteRef.current;
+              if (order && ms >= favoriteChapter(order).end_ms) return null;
               const timer = sleepRef.current;
               if (timer?.phase === "episode" && timer.endMs <= ms) return null;
               // Let ended select the first audible position instead of
@@ -912,6 +957,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       displayPosition,
       emitEvent,
       ensureActive,
+      episodeLimit,
       finishSession,
       pauseAudio,
       replaceSleep,
@@ -926,6 +972,13 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
 
   applyRef.current = async (receipt, pos, seek, signal) => {
     checkAbort(signal);
+    const order = favoriteRef.current;
+    if (order && (
+      order.entries[order.index].track.track_id !== pos.track_id ||
+      !matchesFavorite(order.entries[order.index], receipt.timeline)
+    )) {
+      throw new Error("音频版本已变化，请重新打开收藏列表");
+    }
     playbackRef.current = receipt;
     setPlaybackMode(receipt.mode);
     applyTimeline(receipt.timeline);
@@ -937,9 +990,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     if (seek) emitEvent("seek", pos);
     const timer = sleepRef.current;
     if (timer?.phase === "pending") {
-      replaceSleep(
-        episodeTimer(timer.plan, sections(receipt.timeline), pos.book_ms, receipt.timeline.duration_ms),
-      );
+      replaceSleep(episodeLimit(timer.plan, receipt.timeline, pos.book_ms));
     } else if (timer?.phase === "episode" && pos.book_ms >= timer.endMs) {
       clearSleepTimer();
       if (!playFromHere) intendedRef.current = false;
@@ -1087,7 +1138,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       }
 
       // When the site permits a single playback session, switching books
-      // must wait for the previous release, including a natural queue advance.
+      // must wait for the previous release, including a natural list advance.
       if (releasingRef.current) await releasingRef.current;
       checkAbort(signal);
       const command = (pendingCreationRef.current ??= sessions.creation(currentBook.item_id, startPos));
@@ -1201,7 +1252,11 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
         intendedRef.current = true;
       }
       if (!playbackRef.current) {
-        await openSession(signal);
+        const order = favoriteRef.current;
+        const at = order && timelineRef.current && cursorRef.current
+          ? positionAt(timelineRef.current, favoritePosition(order, cursorRef.current.book_ms))
+          : undefined;
+        await openSession(signal, at);
         return;
       }
       const media = mediaRef.current;
@@ -1246,7 +1301,9 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     if (!jump) return false;
     const timer = sleepRef.current;
     const sleepHere = timer?.phase === "episode" && timer.endMs <= jump.target;
-    if (sleepHere || jump.target >= layout.duration_ms) {
+    if (favoriteRef.current && jump.boundary >= favoriteChapter(favoriteRef.current).end_ms) {
+      runPlayback((signal) => finishFavoriteRef.current(signal, sleepHere));
+    } else if (sleepHere || jump.target >= layout.duration_ms) {
       const at = positionAt(layout, sleepHere ? timer.endMs : layout.duration_ms);
       pauseAudio(false);
       cancelMedia();
@@ -1266,6 +1323,12 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   // Sync engine lifecycle tied to current identity
   useEffect(() => {
     if (!identity) {
+      favoriteStart.current?.abort();
+      favoriteRef.current = null;
+      favoriteBook.current = null;
+      favoriteResume.current = null;
+      setFavorites(null);
+      setSequence(null);
       clearSleepTimer();
       cancelPlaybackWork();
       capture();
@@ -1306,6 +1369,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     sessionsRef.current = new Sessions(identity);
 
     const onPageHide = () => {
+      favoriteStart.current?.abort();
       // A hard navigation may drop the document permanently. Finish the
       // branch now. A restored page can start another session at its last point.
       naturalEndRef.current = false;
@@ -1325,6 +1389,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     window.addEventListener("online", onOnline);
 
     return () => {
+      favoriteStart.current?.abort();
       window.removeEventListener("pagehide", onPageHide);
       window.removeEventListener("online", onOnline);
       clearSleepTimer();
@@ -1337,6 +1402,10 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   }, [identity]);
 
   const togglePlay = useCallback(() => {
+    if (favoriteRef.current && favoriteResume.current !== null) {
+      selectFavoriteRef.current(favoriteResume.current);
+      return;
+    }
     naturalEndRef.current = false;
     runPlayback(async (signal) => {
       if (!failedRef.current && mediaRef.current && !mediaRef.current.audio.paused) {
@@ -1359,6 +1428,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       const layout = timelineRef.current;
       if (!layout) return;
       naturalEndRef.current = false;
+      favoriteResume.current = null;
       runPlayback(async (signal) => {
         if (typeof point !== "number") await skipLoad.current;
         checkAbort(signal);
@@ -1366,28 +1436,52 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
           typeof point === "number"
             ? point
             : chapterStart(chaptersRef.current, point.chapter, skipRef.current);
-        await jumpTo(positionAt(layout, ms), signal);
+        const order = favoriteRef.current;
+        await jumpTo(positionAt(layout, order ? favoritePosition(order, ms) : ms), signal);
       }, action);
     },
     [jumpTo, runPlayback, skipLoad, skipRef],
   );
 
   const playBook = useCallback(
-    (detail: BookDetail, start?: PlaybackPoint, list?: ListeningList, autoAdvance = false) => {
+    (
+      detail: BookDetail,
+      start?: PlaybackPoint,
+      list?: ListeningList,
+      autoAdvance = false,
+      order: FavoriteOrder | null = list?.order ?? null,
+    ) => {
       const reason = playbackBlock(detail, site);
       if (!identity || reason || !detail.timeline?.tracks?.length) {
         if (reason) notify(reason, "error");
         return;
       }
       naturalEndRef.current = false;
+      if ((!order || list) && !autoAdvance) favoriteStart.current?.abort();
+      if (order?.list) start = { chapter: favoriteChapter(order).start_ms };
       const changed =
+        !!favoriteRef.current !== !!order ||
         bookRef.current?.item_id !== detail.item_id ||
         timelineRef.current?.media_version_id !== detail.timeline.media_version_id;
-      if (changed || list) setSequence(list ?? null);
+      if (changed || list || order) setSequence(list ?? null);
+      favoriteRef.current = order;
+      favoriteBook.current = order ? detail : null;
+      favoriteResume.current = null;
+      setFavorites(order);
+      const timer = sleepRef.current;
+      if (order && timer?.phase === "episode" && timer.favoriteStop !== undefined && autoAdvance) {
+        if (order.index > timer.favoriteStop) clearSleepTimer();
+        else replaceSleep({
+          ...timer,
+          endMs: order.index === timer.favoriteStop ? favoriteChapter(order).end_ms : Infinity,
+        });
+      } else if (order && !autoAdvance) clearSleepTimer();
+      if (order) chaptersRef.current = [favoriteChapter(order)];
+      else if (changed && timelineRef.current === detail.timeline) chaptersRef.current = sections(detail.timeline);
       if (changed) {
         cancelPlaybackWork();
         finishSession();
-        if (!autoAdvance || sleepRef.current?.phase !== "countdown") clearSleepTimer();
+        if (!autoAdvance || (!order && sleepRef.current?.phase !== "countdown")) clearSleepTimer();
         lifecycleRef.current.abort();
         lifecycleRef.current = new AbortController();
         loadSkipSettings(detail.item_id, lifecycleRef.current.signal);
@@ -1402,7 +1496,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
         bookRef.current = active;
         setBook(active);
         applyTimeline(detail.timeline);
-        displayPosition(positionAt(detail.timeline, 0));
+        displayPosition(positionAt(detail.timeline, order ? favoriteChapter(order).start_ms : 0));
         setSyncMessage("");
         setConflict(null);
         setConflictStatus("");
@@ -1411,6 +1505,11 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
         setPlaybackMode(null);
       }
       if (start !== undefined) {
+        if (order && !changed) {
+          pauseAudio(false);
+          cancelMedia();
+          displayPosition(positionAt(detail.timeline, favoriteChapter(order).start_ms));
+        }
         seekTo(start, "play");
       } else if (!playbackWorkRef.current && (!mediaRef.current || mediaRef.current.audio.paused)) {
         // Session creation already resolves server progress and local pending
@@ -1420,6 +1519,9 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     },
     [
       applyTimeline,
+      cancelMedia,
+      pauseAudio,
+      replaceSleep,
       cancelPlaybackWork,
       clearSleepTimer,
       displayPosition,
@@ -1433,6 +1535,110 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       updateStatus,
     ],
   );
+
+  // Recheck membership before switching, including changes from another
+  // device. Keep a single album's detail in memory for long serials.
+  const openFavorite = useCallback(
+    async (order: FavoriteOrder, direction: 1 | -1, signal: AbortSignal, initial = false, exact = false) => {
+      if (order.list) {
+        const result = await accountRequest<Collections>(
+          "/me/collections?include_tracks=true&preview=true&collection_id=" + order.list.id,
+          "GET", undefined, undefined, signal,
+        );
+        checkAbort(signal);
+        const list = result.items.find((l) => l.collection_id === order.list?.id);
+        const row = list?.items.find((entry) => entryKey(entry) === order.list?.keys[order.index]);
+        if (!list || !isNamedList(list) || !row?.track) return false;
+        const detail = await accountRequest<BookDetail>("/items/" + row.item_id, "GET", undefined, undefined, signal);
+        checkAbort(signal);
+        if (!checkSleepDeadline()) playBook(detail, undefined, listPlayback(list, row, detail), true);
+        return true;
+      }
+      const target = await resolveFavorite(
+        accountRequest, signal, site, order, direction, initial ? null : favoriteBook.current, exact,
+      );
+      checkAbort(signal);
+      if (!target) return false;
+      if (!initial && checkSleepDeadline()) return true;
+      playBook(target.detail, { chapter: favoriteChapter(target.order).start_ms }, undefined, !initial, target.order);
+      return true;
+    },
+    [accountRequest, checkSleepDeadline, playBook, site],
+  );
+
+  const playFavorites = useCallback(
+    async (signal: AbortSignal, albumId?: string, trackId?: string) => {
+      favoriteStart.current?.abort();
+      const controller = new AbortController();
+      favoriteStart.current = controller;
+      const pending = anySignal([signal, controller.signal]);
+      try {
+        const order = await loadFavoriteOrder(accountRequest, pending, albumId, trackId);
+        if (!await openFavorite(order, 1, pending, true, !!trackId)) {
+          throw new Error("收藏已变化或暂不可播放，请刷新列表");
+        }
+        setExpanded(true);
+      } finally {
+        if (favoriteStart.current === controller) favoriteStart.current = null;
+      }
+    },
+    [accountRequest, openFavorite],
+  );
+
+  const selectFavorite = useCallback((index: number) => {
+    const order = favoriteRef.current;
+    if (!order || index < 0 || index >= order.entries.length) return;
+    runPlayback(async (signal) => {
+      pauseAudio(true);
+      intendedRef.current = false;
+      if (!await openFavorite({ ...order, index }, index < order.index ? -1 : 1, signal)) {
+        const message = order.list ? "书单已变化，请重新打开" : "没有可播放的收藏音频";
+        updateStatus("paused", message);
+        notify(message, "info");
+      }
+    }, "play");
+  }, [notify, openFavorite, pauseAudio, runPlayback, updateStatus]);
+  selectFavoriteRef.current = selectFavorite;
+
+  finishFavoriteRef.current = async (signal, sleepHere) => {
+    const order = favoriteRef.current;
+    const layout = timelineRef.current;
+    if (!order || !layout) return;
+    // Cut the actual listening interval before any skipped outro. Do not
+    // record a pause at the next (possibly unstarred) track's start.
+    const last = positionAt(layout, favoriteChapter(order).end_ms - 1);
+    capture();
+    sampleAtRef.current = undefined;
+    intendedRef.current = false;
+    cancelMedia();
+    emitEvent("pause", last);
+    displayPosition(last);
+    const next = order.index + 1;
+    favoriteResume.current = next < order.entries.length ? next : 0;
+    if (sleepHere) {
+      finishSession();
+      clearSleepTimer();
+      updateStatus("paused", "本集结束，已暂停");
+      return;
+    }
+    if (order.list) {
+      // The sequence effect re-reads the list and can move on to an entire
+      // book. Stopping continuous playback leaves the current track bounded.
+      favoriteResume.current = order.index;
+      naturalEndRef.current = true;
+      finishSession();
+      updateStatus("ended", "本集已播完");
+      return;
+    }
+    if (next < order.entries.length) {
+      updateStatus("preparing", "正在切换收藏音频…");
+      if (await openFavorite({ ...order, index: next }, 1, signal)) return;
+    }
+    favoriteResume.current = 0;
+    finishSession();
+    clearSleepTimer();
+    updateStatus("ended", "收藏音频已播完");
+  };
 
   const endSequence = useCallback(() => setSequence(null), []);
 
@@ -1448,14 +1654,14 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     // never start a different book because the user dragged to the end.
     void (async () => {
       const result = await accountRequest<Collections>(
-        "/me/collections?preview=true&collection_id=" + sequence.id,
+        "/me/collections?include_tracks=true&preview=true&collection_id=" + sequence.id,
         "GET",
         undefined,
         undefined,
         signal,
       );
       const list = result.items.find((row) => row.collection_id === sequence.id);
-      const next = list && nextPlayable(list.items, book.item_id);
+      const next = list && isNamedList(list) && nextPlayable(list.items, sequence.key);
       if (signal.aborted || !naturalEndRef.current) return;
       if (!next) {
         endSequence();
@@ -1472,7 +1678,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       const reason = playbackBlock(detail, site);
       if (reason) throw new Error(reason);
       if (!checkSleepDeadline())
-        playBook(detail, undefined, { ...sequence, name: list?.name || "收听队列" }, true);
+        playBook(detail, undefined, listPlayback(list, next, detail), true);
     })().catch((error) => {
       if (signal.aborted) return;
       notify("连播已停止。" + describeError(error), "error");
@@ -1493,6 +1699,11 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   ]);
 
   const stop = useCallback(() => {
+    favoriteStart.current?.abort();
+    favoriteRef.current = null;
+    favoriteBook.current = null;
+    favoriteResume.current = null;
+    setFavorites(null);
     naturalEndRef.current = false;
     lifecycleRef.current.abort();
     setSequence(null);
@@ -1595,13 +1806,13 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
         timer = { phase: "pending", plan };
       } else {
         const at = mediaRef.current && !mediaRef.current.audio.paused ? computePosition() : current;
-        timer = episodeTimer(plan, sections(layout), at.book_ms, layout.duration_ms);
+        timer = episodeLimit(plan, layout, at.book_ms);
       }
       rememberSleep(plan);
       replaceSleep(timer);
       return timer;
     },
-    [computePosition, rememberSleep, replaceSleep],
+    [computePosition, episodeLimit, rememberSleep, replaceSleep],
   );
 
   const setFinishEpisode = useCallback(
@@ -1694,7 +1905,10 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     return !(syncRef.current?.hasUnconfirmedProgress() ?? false);
   }, [cancelPlaybackWork, finishSession]);
 
-  const chapterList = useMemo(() => (timeline ? sections(timeline) : []), [timeline]);
+  const chapterList = useMemo(
+    () => favorites ? [favoriteChapter(favorites)] : timeline ? sections(timeline) : [],
+    [favorites, timeline],
+  );
   const value = useMemo<PlayerContextValue>(
     () => ({
       book,
@@ -1712,6 +1926,9 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       volume,
       setVolume,
       sequence,
+      favorites,
+      playFavorites,
+      selectFavorite,
       endSequence,
       sleep,
       lastSleep,
@@ -1750,6 +1967,9 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       volume,
       setVolume,
       sequence,
+      favorites,
+      playFavorites,
+      selectFavorite,
       endSequence,
       sleep,
       lastSleep,
@@ -1778,10 +1998,11 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     () => ({
       book,
       playBook,
+      playFavorites,
       setExpanded,
       flushBeforeLogout,
     }),
-    [book, playBook, flushBeforeLogout],
+    [book, playBook, playFavorites, flushBeforeLogout],
   );
   return (
     <PlayerControlsContext.Provider value={controls}>

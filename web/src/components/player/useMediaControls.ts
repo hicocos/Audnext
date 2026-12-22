@@ -21,10 +21,16 @@ export function useMediaControls(player: Player) {
   const { book, rate, isPlaying, chapterProgress } = player;
   const { chapter, elapsedMs, durationMs } = chapterProgress;
   const seconds = Math.floor(elapsedMs / 1000);
+  const audioTitle = player.favorites ? chapter?.title : undefined;
 
   useEffect(() => {
     if (!book) return;
     const skipChapter = (direction: 1 | -1) => {
+      const order = latest.current.favorites;
+      if (order) {
+        latest.current.selectFavorite(Math.max(0, order.index + direction));
+        return;
+      }
       const ms = chapterTarget(latest.current, direction);
       if (ms !== undefined) latest.current.seekTo({ chapter: ms });
     };
@@ -57,9 +63,9 @@ export function useMediaControls(player: Player) {
     if (!media) return () => document.removeEventListener("keydown", shortcuts);
     try {
       media.metadata = new MediaMetadata({
-        title: book.title,
+        title: audioTitle || book.title,
         artist: book.authorLine,
-        album: "Audnext",
+        album: audioTitle ? book.title : "Audnext",
         artwork: book.coverUrl ? [{ src: book.coverUrl + "/360" }] : [],
       });
     } catch {
@@ -115,7 +121,7 @@ export function useMediaControls(player: Player) {
         /* Optional. */
       }
     };
-  }, [book]);
+  }, [book, audioTitle]);
 
   useEffect(() => {
     if (!book || !navigator.mediaSession || !durationMs) return;

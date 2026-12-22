@@ -10,7 +10,7 @@ export type SleepPlan = TimePlan | EpisodePlan;
 export type SleepTimer =
   | { phase: "countdown"; plan: TimePlan; deadline: number }
   | { phase: "pending"; plan: EpisodePlan }
-  | { phase: "episode"; plan: SleepPlan; endMs: number; episode: number | null };
+  | { phase: "episode"; plan: SleepPlan; endMs: number; episode: number | null; favoriteStop?: number };
 
 export function validMinutes(minutes: number) {
   return Number.isInteger(minutes) && minutes >= 1 && minutes <= maxSleepMinutes;
@@ -55,6 +55,7 @@ export function sleepLabel(timer: SleepTimer) {
   }
   if (timer.phase === "pending")
     return timer.plan.count === 1 ? "本集播完后暂停" : "播完 " + timer.plan.count + " 集后暂停";
+  if (timer.favoriteStop !== undefined) return "播完第 " + (timer.favoriteStop + 1) + " 条音频后暂停";
   if (timer.episode === null) return "本书播完后暂停";
   if (timer.plan.mode === "time" || timer.plan.count === 1) return "本集播完后暂停";
   return "播完第 " + timer.episode + " 集后暂停";

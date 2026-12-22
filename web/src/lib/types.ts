@@ -24,6 +24,8 @@ export interface SiteInfo {
   registration: "open" | "invite" | "closed";
   maintenance: boolean;
   web_playback: boolean;
+  track_favorites?: boolean;
+  collection_tracks?: boolean;
   web_download?: boolean;
   media_notice?: MediaNotice;
 }
@@ -173,6 +175,10 @@ export interface EntityRow {
 }
 
 export interface CollectionEntry {
+  source_track_id?: string;
+  track?: Track;
+  media_version_id?: string;
+  track_current?: boolean;
   preview?: {
     cover_url: string | null;
     duration_ms: number | null;
@@ -190,6 +196,7 @@ export interface Collection {
   name: string | null;
   items: CollectionEntry[];
   item_count?: number;
+  track_count?: number;
   contains_item?: boolean;
 }
 

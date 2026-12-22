@@ -1,16 +1,17 @@
 import { RemoveRecords } from "@/components/RemoveRecords";
 import { useListeningRefresh } from "@/hooks/useListeningRefresh";
 import { useState } from "react";
-import { Link, useSearchParams } from "react-router";
+import { Link, Navigate, useSearchParams } from "react-router";
 import {
   ArrowDown,
   ArrowRight,
   ArrowUp,
+  AudioLines,
+  BookOpen,
   Check,
   Edit3,
   Heart,
   History,
-  ListMusic,
   ListOrdered,
   Play,
   Plus,
@@ -19,15 +20,18 @@ import {
   X,
 } from "lucide-react";
 import { useApp } from "@/contexts/AppContext";
-import { usePlayerControls, type ListeningList } from "@/contexts/PlayerContext";
+import { usePlayerControls } from "@/contexts/PlayerContext";
 import { useToast } from "@/contexts/ToastContext";
 import { useAccountData } from "@/hooks/useAccountData";
 import { ApiError, describeError } from "@/lib/api";
 import { publicAsset } from "@/lib/assets";
-import { formatClock, formatMonthDay, QUEUE_COLLECTION_ID } from "@/lib/format";
+import { formatClock, formatMonthDay } from "@/lib/format";
 import { playbackBlock } from "@/lib/books";
-import { nextPlayable, saveCollection, type Collections } from "@/lib/collections";
-import type { Book, BookDetail, Collection, CollectionEntry, Page, RecentItem } from "@/lib/types";
+import { AudioFavorites, PlayAllFavorites, trackFavoritesLink } from "@/components/book/AudioFavorites";
+import { listPlayback } from "@/lib/listPlayback";
+import { trackLabel } from "@/lib/trackFavorites";
+import { entryKey, isNamedList, listGroups, listSize, nextPlayable, saveCollection, type Collections, type NamedList } from "@/lib/collections";
+import type { Book, BookDetail, CollectionEntry, Page, RecentItem } from "@/lib/types";
 import { BookCover, GlassButton, GlassCard, GlassInput, GlassModal } from "@/components/glass";
 import { EmptyState, LoadError } from "@/components/ReaderState";
 import { BookCard, ShelfLoading } from "@/components/BookCard";
@@ -41,33 +45,39 @@ import "@/styles/collections.css";
 const categories = [
   { id: "favorites", label: "收藏", Icon: Heart },
   { id: "lists", label: "书单", Icon: ListOrdered },
-  { id: "queue", label: "队列", Icon: ListMusic },
   { id: "recent", label: "最近收听", Icon: History },
 ];
 
 export function CollectionsPage() {
+  const { site } = useApp();
   const [params, setParams] = useSearchParams();
   const tab = categories.find((c) => c.id === params.get("tab"))?.id || "favorites";
-  const lists = useAccountData<Collections>(tab === "lists" ? "/me/collections?summary=true" : null);
-  const named = lists.data?.items.filter((row) => row.name !== null) || [];
-  const selectedId =
-    tab === "queue"
-      ? QUEUE_COLLECTION_ID
-      : (named.find((row) => row.collection_id === params.get("list")) || named[0])?.collection_id;
-  const details = useAccountData<Collections>(
-    selectedId ? "/me/collections?preview=true&collection_id=" + selectedId : null,
+  const tracks = tab === "favorites" && params.get("type") === "tracks";
+  const lists = useAccountData<Collections>(
+    tab === "lists" ? "/me/collections?summary=true&named_only=true&include_tracks=true" : null,
   );
-  const selected = details.data?.items.find((row) => row.collection_id === selectedId);
+  const named = lists.data?.items.filter(isNamedList) || [];
+  const selectedId = (named.find((row) => row.collection_id === params.get("list")) || named[0])?.collection_id;
+  const details = useAccountData<Collections>(
+    selectedId ? "/me/collections?preview=true&include_tracks=true&collection_id=" + selectedId : null,
+  );
+  const detail = details.data?.items.find((row) => row.collection_id === selectedId);
+  const selected = detail && isNamedList(detail) ? detail : undefined;
   const reload = () => {
-    if (tab === "lists") lists.reload();
+    lists.reload();
     details.reload();
   };
   const [creating, setCreating] = useState(false);
+  if (params.get("tab") === "queue") return <Navigate replace to="?tab=lists" />;
+  if (tracks && site && !site.track_favorites) return <Navigate replace to="?tab=favorites" />;
   return (
     <div className="collection-page">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <h1 className="page-heading">收藏与书单</h1>
-        {tab === "favorites" && (
+        {tracks && site?.track_favorites && (
+          <PlayAllFavorites albumId={params.get("album") || undefined} />
+        )}
+        {tab === "favorites" && !tracks && (
           <Link className="text-link px-2" to="/reader/search">
             <Search size={16} />
             找书
@@ -89,7 +99,7 @@ export function CollectionsPage() {
         ))}
       </nav>
       {tab === "favorites" ? (
-        <Favorites />
+        site?.track_favorites ? <Favorites tracks={tracks} /> : <FavoriteAlbums />
       ) : tab === "recent" ? (
         <Recent />
       ) : (
@@ -100,32 +110,30 @@ export function CollectionsPage() {
           {details.data && !details.error && !selected && (
             <LoadError message="这份书单已变更，请刷新列表。" retry={reload} />
           )}
-          {lists.data && tab === "lists" && !named.length && (
+          {lists.data && !named.length && (
             <EmptyState title="还没有书单" icon={<ListOrdered size={22} />}>
-              <p>创建书单后，可以批量选书、调整顺序并连续播放。</p>
+              <p>创建书单后，可以加入整本专辑或单集，调整顺序并连续播放。</p>
               <GlassButton variant="tinted" onClick={() => setCreating(true)}>
                 创建第一份书单
               </GlassButton>
             </EmptyState>
           )}
           {selected && (
-            <div className={"collection-manager" + (tab === "lists" ? " with-list-index" : "")}>
-              {tab === "lists" && (
-                <nav className="list-index glass-scroll" aria-label="选择书单">
-                  {named.map((item) => (
-                    <Link
-                      key={item.collection_id}
-                      aria-current={selected.collection_id === item.collection_id ? "page" : undefined}
-                      to={"?tab=lists&list=" + item.collection_id}
-                    >
-                      <span className="min-w-0 flex-1 truncate" title={item.name || ""}>
-                        {item.name}
-                      </span>
-                      <span className="text-xs tabular-nums">{item.item_count ?? item.items.length}</span>
-                    </Link>
-                  ))}
-                </nav>
-              )}
+            <div className="collection-manager">
+              <nav className="list-index glass-scroll" aria-label="选择书单">
+                {named.map((item) => (
+                  <Link
+                    key={item.collection_id}
+                    aria-current={selected.collection_id === item.collection_id ? "page" : undefined}
+                    to={"?tab=lists&list=" + item.collection_id}
+                  >
+                    <span className="min-w-0 flex-1 truncate" title={item.name}>
+                      {item.name}
+                    </span>
+                    <span className="text-xs tabular-nums">{listSize(item)}</span>
+                  </Link>
+                ))}
+              </nav>
               <ListEditor
                 list={selected}
                 key={selected.collection_id}
@@ -185,9 +193,9 @@ function FavoriteSuggestions({ onChange }: { onChange: () => void }) {
       <div className="collection-intro">
         <Heart size={20} aria-hidden="true" />
         <div>
-          <h2 className="font-semibold">还没有收藏</h2>
+          <h2 className="font-semibold">还没有收藏专辑</h2>
           <p className="mt-1 text-[.8125rem] text-[var(--ink-secondary)]">
-            轻点书名下方的爱心，把喜欢的书留在这里。
+            点击专辑详情页的爱心，收藏整张专辑。
           </p>
         </div>
       </div>
@@ -214,9 +222,42 @@ function FavoriteSuggestions({ onChange }: { onChange: () => void }) {
   );
 }
 
-function Favorites() {
+function Favorites({ tracks }: { tracks: boolean }) {
   const [params] = useSearchParams();
-  const { data, loading, error, reload } = useAccountData<Page<{ item: Book; added_at: string }>>(
+  const albumId = params.get("album") || undefined;
+  const all = !albumId && params.get("view") === "all";
+  const grouped = !all && !albumId;
+  const path = usePagePath(
+    grouped ? "/me/track-favorites/albums" : "/me/track-favorites",
+    albumId ? { item_id: albumId } : undefined,
+  );
+  return (
+    <>
+      <div className="favorite-switches">
+        <nav className="choice-strip" aria-label="收藏分类">
+          <SelectionLens variant="tabs" value={Number(tracks)} />
+          <Link to="?tab=favorites" aria-current={!tracks ? "page" : undefined}>
+            <BookOpen size={16} /> 专辑
+          </Link>
+          <Link to={trackFavoritesLink} aria-current={tracks ? "page" : undefined}>
+            <AudioLines size={16} /> 音频
+          </Link>
+        </nav>
+        {tracks && (
+          <nav className="audio-views" aria-label="音频分类">
+            <Link to={trackFavoritesLink} aria-current={!all ? "page" : undefined}>按专辑</Link>
+            <Link to={trackFavoritesLink + "&view=all"} aria-current={all ? "page" : undefined}>全部音频</Link>
+          </nav>
+        )}
+      </div>
+      {tracks ? <AudioFavorites path={path} grouped={grouped} albumId={albumId} /> : <FavoriteAlbums />}
+    </>
+  );
+}
+
+function FavoriteAlbums() {
+  const [params] = useSearchParams();
+  const { data, loading, error, reload, update } = useAccountData<Page<{ item: Book; added_at: string }>>(
     usePagePath("/me/shelf", { cards: "true", recent: "true" }),
   );
   return (
@@ -228,13 +269,20 @@ function Favorites() {
         (params.get("page") ? <p>这一页的收藏已移除。</p> : <FavoriteSuggestions onChange={reload} />)}
       {!!data?.items.length && (
         <div className="shelf-grid">
-          <h2 className="sr-only">已收藏的书</h2>
+          <h2 className="sr-only">已收藏的专辑</h2>
           {data.items.map(({ item, added_at }) => (
             <BookCard
               key={item.item_id}
               book={item}
               metaLines={[formatMonthDay(added_at) + " 收藏"]}
-              onFavorite={reload}
+              onFavorite={(saved) => {
+                if (!saved) update((page) => ({
+                  ...page,
+                  items: page.items.filter((row) => row.item.item_id !== item.item_id),
+                }));
+                // Refill the trailing row only when another page exists.
+                if (saved || data.next_cursor) reload();
+              }}
             />
           ))}
         </div>
@@ -369,7 +417,9 @@ function EntryLink({ item, progress }: { item: CollectionEntry; progress?: numbe
   const { preview } = item;
   const duration = preview?.duration_ms ? formatClock(preview.duration_ms) : "";
   const label =
-    preview && !preview.has_audio
+    item.track_current === false
+      ? "音频已更换，请重新选集"
+      : preview && !preview.has_audio
       ? "暂无音频"
       : preview && !preview.playable
         ? "暂不可播放"
@@ -382,16 +432,23 @@ function EntryLink({ item, progress }: { item: CollectionEntry; progress?: numbe
     <Link to={"/reader/book/" + item.item_id} title={item.title} className="entry-book">
       <BookCover title={item.title} url={preview?.cover_url} size="xs" />
       <span className="min-w-0 flex-1">
-        <span className="line-clamp-2">{item.title}</span>
+        <span className="line-clamp-2">{item.track ? trackLabel(item.track) : item.title}</span>
+        {item.track && (
+          <span className="mt-1 block truncate text-xs font-normal text-[var(--ink-secondary)]" title={item.title}>
+            {item.title}
+          </span>
+        )}
         {label && (
-          <span className="mt-1 block text-xs font-normal tabular-nums text-[var(--ink-muted)]">{label}</span>
+          <span className="mt-1 block text-xs font-normal tabular-nums text-[var(--ink-muted)]">
+            {item.track?.label && item.track.label.replace(/\s/g, "") !== "第" + item.track.ordinal + "集" && item.track_current !== false ? "第 " + item.track.ordinal + " 集 · " : ""}{label}
+          </span>
         )}
       </span>
     </Link>
   );
 }
 
-function StartListening({ item, list }: { item: CollectionEntry; list?: ListeningList }) {
+function StartListening({ item, list, compact }: { item: CollectionEntry; list?: NamedList; compact?: boolean }) {
   const { accountRequest, site } = useApp();
   const { playBook, setExpanded } = usePlayerControls();
   const { notify } = useToast();
@@ -406,7 +463,7 @@ function StartListening({ item, list }: { item: CollectionEntry; list?: Listenin
         notify(reason, "info");
         return;
       }
-      playBook(book, undefined, list);
+      playBook(book, undefined, list ? listPlayback(list, item, book) : undefined);
       setExpanded(true);
     } catch (e) {
       notify(describeError(e), "error");
@@ -414,6 +471,12 @@ function StartListening({ item, list }: { item: CollectionEntry; list?: Listenin
       setBusy(false);
     }
   };
+  if (compact) return (
+    <GlassButton variant="ghost" size="icon" onClick={start} loading={busy}
+      aria-label={"从这里播放 · " + (item.track ? trackLabel(item.track) : item.title)} title="从这里播放">
+      <Play size={15} fill="currentColor" />
+    </GlassButton>
+  );
   return (
     <GlassButton variant={list ? "tinted" : "glass"} size="sm" onClick={start} loading={busy}>
       <Play size={14} fill="currentColor" />
@@ -428,20 +491,20 @@ function ListEditor({
   reload,
   onDelete,
 }: {
-  list: Collection;
+  list: NamedList;
   busy: boolean;
   reload: () => void;
   onDelete: () => void;
 }) {
   const { accountRequest, site } = useApp();
   const { notify } = useToast();
-  const [name, setName] = useState(list.name || "");
+  const [name, setName] = useState(list.name);
   const [dialog, setDialog] = useState<"rename" | "delete" | CollectionEntry>();
   const [saving, setSaving] = useState(false);
   const [adding, setAdding] = useState(false);
   const first = nextPlayable(list.items);
   const skipped = list.items.filter((row) => row.preview?.playable === false).length;
-  const title = list.name ?? "收听队列";
+  const title = list.name;
   const disabled = busy || saving;
   const mutate = async (task: () => Promise<unknown>, message: string, deleting = false) => {
     if (disabled) return;
@@ -462,18 +525,21 @@ function ListEditor({
       setSaving(false);
     }
   };
-  const ids = list.items.map((i) => i.item_id);
+  const ids = list.items.map(entryKey);
+  const groups = listGroups(list.items);
+  const heads = new Map(groups.map((group, index) => [entryKey(group[0]), index]));
   const [requestedPage, setPage] = useState(0);
   const pageSize = 50;
   const last = Math.max(0, Math.ceil(ids.length / pageSize) - 1);
   const page = Math.min(requestedPage, last);
   const offset = page * pageSize;
   const move = (from: number, to: number) => {
-    const next = ids.slice();
+    const next = groups.slice();
     next.splice(to, 0, ...next.splice(from, 1));
     void mutate(async () => {
-      await saveCollection(accountRequest, list, next);
-      setPage(Math.floor(to / pageSize));
+      const ordered = next.flat().map(entryKey);
+      await saveCollection(accountRequest, list, ordered);
+      setPage(Math.floor(ordered.indexOf(entryKey(groups[from][0])) / pageSize));
     }, "顺序已保存");
   };
   const rename = () => {
@@ -485,7 +551,8 @@ function ListEditor({
       void mutate(
         () =>
           accountRequest(
-            "/me/collections/" + list.collection_id + "?expected_revision=" + list.revision,
+            "/me/collections/" + list.collection_id + "?expected_revision=" + list.revision +
+              (list.track_count !== undefined ? "&include_tracks=true" : ""),
             "DELETE",
           ),
         "书单已删除",
@@ -497,9 +564,9 @@ function ListEditor({
           saveCollection(
             accountRequest,
             list,
-            ids.filter((id) => id !== dialog.item_id),
+            ids.filter((id) => id !== entryKey(dialog)),
           ),
-        "已移除书目",
+        "已从书单移除",
       );
     }
   };
@@ -509,44 +576,40 @@ function ListEditor({
         <div className="min-w-0">
           <h2 className="text-lg font-semibold">{title}</h2>
           <p className="mt-1 text-[.8125rem] text-[var(--ink-muted)]">
-            共 {ids.length} 本
+            共 {listSize(list)}{groups.length < ids.length && " · 同专辑按集序排列"}
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-1">
-          {list.name !== null && (
-            <>
-              <GlassButton
-                variant="ghost"
-                size="sm"
-                disabled={disabled}
-                onClick={() => {
-                  setName(title);
-                  setDialog("rename");
-                }}
-              >
-                <Edit3 size={15} />
-                重命名
-              </GlassButton>
-              <GlassButton
-                variant="ghost"
-                size="icon"
-                className="text-[var(--danger)]"
-                disabled={disabled}
-                aria-label="删除书单"
-                title="删除书单"
-                onClick={() => setDialog("delete")}
-              >
-                <Trash2 size={16} />
-              </GlassButton>
-            </>
-          )}
+          <GlassButton
+            variant="ghost"
+            size="sm"
+            disabled={disabled}
+            onClick={() => {
+              setName(title);
+              setDialog("rename");
+            }}
+          >
+            <Edit3 size={15} />
+            重命名
+          </GlassButton>
+          <GlassButton
+            variant="ghost"
+            size="icon"
+            className="text-[var(--danger)]"
+            disabled={disabled}
+            aria-label="删除书单"
+            title="删除书单"
+            onClick={() => setDialog("delete")}
+          >
+            <Trash2 size={16} />
+          </GlassButton>
         </div>
       </div>
       {list.items.length ? (
         <>
           <div className="flex flex-wrap items-center gap-2">
             {site?.web_playback && !site.maintenance && first && (
-              <StartListening item={first} list={{ id: list.collection_id, name: title }} />
+              <StartListening item={first} list={list} />
             )}
             <GlassButton size="sm" onClick={() => setAdding(true)} disabled={disabled}>
               <Plus size={16} />
@@ -554,7 +617,7 @@ function ListEditor({
             </GlassButton>
             {!!skipped && (
               <p className="text-xs text-[var(--ink-muted)]">
-                {first ? "连播会跳过 " + skipped + " 本暂不可播放的书" : "暂无可播放的音频"}
+                {first ? "连播会跳过 " + skipped + " 项暂不可播放的内容" : "暂无可播放的音频"}
               </p>
             )}
           </div>
@@ -570,30 +633,34 @@ function ListEditor({
           <ol className="list-entries" start={offset + 1}>
             {list.items.slice(offset, offset + pageSize).map((row, index) => {
               const i = offset + index;
+              const group = heads.get(entryKey(row));
               return (
-                <li key={row.item_id}>
+                <li key={entryKey(row)}>
                   <span className="list-number">{String(i + 1).padStart(2, "0")}</span>
                   <EntryLink item={row} />
                   <div className="entry-buttons">
-                    {list.items.length > 1 && (
+                    {site?.web_playback && !site.maintenance && row.preview?.playable !== false && row.track_current !== false && (
+                      <StartListening item={row} list={list} compact />
+                    )}
+                    {group !== undefined && groups.length > 1 && (
                       <>
                         <GlassButton
                           variant="ghost"
                           size="icon"
-                          aria-label={"上移《" + row.title + "》"}
-                          title="上移"
-                          disabled={disabled || i === 0}
-                          onClick={() => move(i, i - 1)}
+                          aria-label={"上移《" + row.title + "》" + (row.track ? "的选集" : "")}
+                          title={row.track ? "上移专辑选集" : "上移"}
+                          disabled={disabled || group === 0}
+                          onClick={() => move(group, group - 1)}
                         >
                           <ArrowUp size={16} />
                         </GlassButton>
                         <GlassButton
                           variant="ghost"
                           size="icon"
-                          aria-label={"下移《" + row.title + "》"}
-                          title="下移"
-                          disabled={disabled || i === ids.length - 1}
-                          onClick={() => move(i, i + 1)}
+                          aria-label={"下移《" + row.title + "》" + (row.track ? "的选集" : "")}
+                          title={row.track ? "下移专辑选集" : "下移"}
+                          disabled={disabled || group === groups.length - 1}
+                          onClick={() => move(group, group + 1)}
                         >
                           <ArrowDown size={16} />
                         </GlassButton>
@@ -602,7 +669,7 @@ function ListEditor({
                     <GlassButton
                       variant="ghost"
                       size="icon"
-                      aria-label={"移除《" + row.title + "》"}
+                      aria-label={"移除《" + (row.track ? trackLabel(row.track) : row.title) + "》"}
                       title="移除"
                       disabled={disabled}
                       onClick={() => setDialog(row)}
@@ -616,11 +683,8 @@ function ListEditor({
           </ol>
         </>
       ) : (
-        <EmptyState
-          title={list.name ? "这份书单还是空的" : "收听队列还是空的"}
-          icon={<ListMusic size={22} />}
-        >
-          <p>可以一次选择多本，按选中顺序添加。</p>
+        <EmptyState title="这份书单还是空的" icon={<ListOrdered size={22} />}>
+          <p>先选择专辑，再勾选单集或选择整本。</p>
           <GlassButton variant="tinted" onClick={() => setAdding(true)} disabled={disabled}>
             <Plus size={16} />
             添加书目
@@ -687,7 +751,7 @@ function ListEditor({
         ) : (
           typeof dialog === "object" && (
             <p>
-              将《{dialog.title}》从“{title}”中移除？
+              将《{dialog.track ? trackLabel(dialog.track) : dialog.title}》从“{title}”中移除？
             </p>
           )
         )}

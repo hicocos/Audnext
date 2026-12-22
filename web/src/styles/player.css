@@ -185,6 +185,16 @@
   min-width: 0;
   gap: 0.85rem;
 }
+.playing-heading {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+}
+.playing-heading .favorite-action .save-heart,
+.playing-heading .favorite-action .save-heart > svg {
+  width: 21px;
+  height: 21px;
+}
 .playing-title {
   color: var(--ink-primary);
   display: -webkit-box;
@@ -546,6 +556,11 @@
 }
 @media (width < 40rem) and (orientation: portrait),
   (orientation: landscape) and (30rem <= width < 72rem) and (height < 35rem) {
+  /* Balance the trailing heart on layouts with a centered title. */
+  .playing-heading::before {
+    content: "";
+    flex: 0 0 max(44px, 2.75rem);
+  }
   .player-dialog[open] {
     padding: 0;
     overflow: hidden;

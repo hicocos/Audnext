@@ -40,8 +40,6 @@ export function inviteDisplay(code: string) {
   if (/^[2-9A-HJ-NP-Z]{12}$/i.test(code)) return code.slice(0, 4) + "-" + code.slice(4, 8) + "-" + code.slice(8);
   return /^[2-9A-HJ-NP-Z]{10}$/i.test(code) ? code.slice(0, 5) + "-" + code.slice(5) : code;
 }
-export const QUEUE_COLLECTION_ID = "00000000-0000-0000-0000-000000000000";
-
 export function formatDuration(ms: number | null | undefined): string {
   if (ms === null || ms === undefined) return "时长未知";
   const seconds = Math.floor(ms / 1000);

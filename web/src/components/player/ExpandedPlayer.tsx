@@ -3,7 +3,7 @@ import { TrailPager } from "@/components/Pager";
 import { RibbonMark } from "@/components/glass/SaveMark";
 import { useActionResult } from "@/hooks/useActionResult";
 import { CopyButton } from "@/components/glass";
-import { useCallback, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Link } from "react-router";
 import {
   Clock3,
@@ -12,6 +12,7 @@ import {
   Flag,
   Gauge,
   ListMusic,
+  ListPlus,
   Moon,
   Play,
   RefreshCw,
@@ -28,12 +29,17 @@ import { useApp } from "@/contexts/AppContext";
 import { useToast } from "@/contexts/ToastContext";
 import { describeError } from "@/lib/api";
 import { formatClock } from "@/lib/format";
-import { bookLink } from "@/lib/position";
+import { bookLink, chapterIndexAt } from "@/lib/position";
+import { favoriteDirectory } from "@/lib/favoritePlayback";
 import { sleepLabel, type SleepPlan } from "@/lib/sleep";
 import { useAccountData } from "@/hooks/useAccountData";
+import { useTrackFavoriteChanges } from "@/hooks/useTrackFavorites";
+import { type FavoriteTracks, withTrackFavorite } from "@/lib/trackFavorites";
+import { CollectionPicker } from "@/components/book/CollectionPicker";
+import { TrackFavoriteButton } from "@/components/book/FavoriteButton";
 import { Waveform } from "@/components/Waveform";
 import { LoadError } from "@/components/ReaderState";
-import type { Bookmark, Page, Position } from "@/lib/types";
+import type { Bookmark, Page, Position, Track } from "@/lib/types";
 import { BookCover, Dialog, GlassButton, GlassInput } from "@/components/glass";
 import { ProgressChoiceForm } from "@/components/book/ProgressChoiceForm";
 import { ChapterList } from "@/components/book/ChapterList";
@@ -56,6 +62,7 @@ const panelNames: Record<Panel, string> = {
 };
 export default function ExpandedPlayer({ player, chapter }: { player: Player; chapter?: string }) {
   const book = player.book!;
+  const { site } = useApp();
   const [panel, setPanel] = useState<Panel>();
   const trigger = useRef<HTMLButtonElement | null>(null);
   const { notify } = useToast();
@@ -100,6 +107,9 @@ export default function ExpandedPlayer({ player, chapter }: { player: Player; ch
   const [savedMark, markSaved] = useActionResult();
   const [marked, setMarked] = useState<Position>();
   const [markTitle, setMarkTitle] = useState("");
+  const order = player.favorites;
+  const entries = order?.entries;
+  const directory = useMemo(() => entries && favoriteDirectory(entries), [entries]);
   const next = chapterTarget(player, 1);
   const current = player.position?.book_ms || 0;
   const { seekTo } = player;
@@ -187,27 +197,33 @@ export default function ExpandedPlayer({ player, chapter }: { player: Player; ch
               <BookCover url={book.coverUrl} title={book.title} size="lg" priority />
             </div>
             <div className="playing-info">
-              <div>
-                <Link
-                  to={"/reader/book/" + book.item_id}
-                  onClick={hide}
-                  className="playing-title"
-                  title={book.title}
-                >
-                  {book.title}
-                </Link>
-                <p className="playing-byline">
-                  {chapter ? chapter + " · " : ""}
-                  {book.authorLine}
-                </p>
+              <div className="playing-heading">
+                <div className="min-w-0 flex-1">
+                  <Link
+                    to={"/reader/book/" + book.item_id}
+                    onClick={hide}
+                    className="playing-title"
+                    title={book.title}
+                  >
+                    {book.title}
+                  </Link>
+                  <p className="playing-byline">
+                    {chapter ? chapter + " · " : ""}
+                    {book.authorLine}
+                  </p>
+                </div>
+                {site?.track_favorites && <PlayingFavorite itemId={book.item_id} position={player.position} />}
               </div>
               <SeekBar player={player} />
               <div className="play-controls">
                 <GlassButton
                   size="icon"
                   variant="ghost"
-                  aria-label="上一章或回到本章开头"
-                  onClick={() => player.seekTo({ chapter: chapterTarget(player, -1) || 0 })}
+                  aria-label={order?.list ? "上一条书单音频" : order ? "上一条收藏音频" : "上一章或回到本章开头"}
+                  onClick={() =>
+                    order ? player.selectFavorite(Math.max(0, order.index - 1))
+                      : player.seekTo({ chapter: chapterTarget(player, -1) || 0 })
+                  }
                 >
                   <SkipBack size={19} fill="currentColor" />
                 </GlassButton>
@@ -217,9 +233,12 @@ export default function ExpandedPlayer({ player, chapter }: { player: Player; ch
                 <GlassButton
                   size="icon"
                   variant="ghost"
-                  disabled={next === undefined}
-                  aria-label="下一章"
-                  onClick={() => next !== undefined && player.seekTo({ chapter: next })}
+                  disabled={order ? order.index + 1 >= order.entries.length : next === undefined}
+                  aria-label={order?.list ? "下一条书单音频" : order ? "下一条收藏音频" : "下一章"}
+                  onClick={() =>
+                    order ? player.selectFavorite(order.index + 1)
+                      : next !== undefined && player.seekTo({ chapter: next })
+                  }
                 >
                   <SkipForward size={19} fill="currentColor" />
                 </GlassButton>
@@ -236,6 +255,12 @@ export default function ExpandedPlayer({ player, chapter }: { player: Player; ch
                 反馈问题
               </button>
             </p>
+          )}
+          {order && !order.list && (
+            <div className="sequence-note">
+              <span>收藏连播 · {order.index + 1} / {order.entries.length}</span>
+              <button type="button" onClick={player.stop}>结束连播</button>
+            </div>
           )}
           {player.sequence && (
             <div className="sequence-note">
@@ -288,12 +313,25 @@ export default function ExpandedPlayer({ player, chapter }: { player: Player; ch
                 </div>
               )}
               {panel === "chapters" && (
-                <ChapterList
-                  chapters={player.chapters}
-                  current={current}
-                  onSelect={playChapter}
-                  onClose={closeSheet}
-                />
+                order && directory ? (
+                  <ChapterList
+                    chapters={directory}
+                    current={directory[order.index].start_ms}
+                    label={order.list ? "书单选集" : "收藏连播"}
+                    onSelect={(ms) => {
+                      player.selectFavorite(chapterIndexAt(directory, ms));
+                      closeSheet();
+                    }}
+                    onClose={closeSheet}
+                  />
+                ) : (
+                  <ChapterList
+                    chapters={player.chapters}
+                    current={current}
+                    onSelect={playChapter}
+                    onClose={closeSheet}
+                  />
+                )
               )}
               {panel === "sleep" && <SleepControls player={player} start={startSleep} close={closeSheet} />}
               {panel === "skip" && (
@@ -322,6 +360,42 @@ export default function ExpandedPlayer({ player, chapter }: { player: Player; ch
         </div>
       )}
     </Dialog>
+  );
+}
+
+function PlayingFavorite({ itemId, position }: { itemId: string; position: Position | null }) {
+  const { data, loading, error, reload, update } = useAccountData<FavoriteTracks>(
+    "/me/track-favorites/" + itemId,
+  );
+  const { notify } = useToast();
+  useTrackFavoriteChanges(reload, (change) => {
+    if (change.itemId === itemId) update((current) => withTrackFavorite(current, change));
+  });
+  if (!position || !data || data.media_version_id !== position.media_version_id) {
+    const message = error || (data && position ? "音频版本已更新，请从专辑页重新播放" : "");
+    return (
+      <GlassButton
+        size="icon"
+        loading={loading}
+        disabled={!message}
+        title={message || "正在读取音频收藏"}
+        aria-label={message ? "重新读取音频收藏" : "正在读取音频收藏"}
+        onClick={() => {
+          if (message) notify(message, "info");
+          reload();
+        }}
+      >
+        <RefreshCw size={17} />
+      </GlassButton>
+    );
+  }
+  return (
+    <TrackFavoriteButton
+      itemId={itemId}
+      version={position.media_version_id}
+      trackId={position.track_id}
+      saved={data.track_ids.includes(position.track_id)}
+    />
   );
 }
 
@@ -400,6 +474,10 @@ function AddBookmark({
 
 function More({ player, close }: { player: Player; close: () => void }) {
   const conflict = player.conflict;
+  const { site } = useApp();
+  // Capture the exact pair on tap. Playback can advance while a list is chosen.
+  const [target, setTarget] = useState<{ item_id: string; title: string; track: Track }>();
+  const current = player.book?.timeline.tracks.find((row) => row.track_id === player.position?.track_id);
   const [shareUrl, setShareUrl] = useState("");
   const [volumeSupported] = useState(() => {
     try {
@@ -445,10 +523,18 @@ function More({ player, close }: { player: Player; close: () => void }) {
       <p className="text-xs leading-relaxed text-[var(--ink-muted)]">
         {[player.playbackMode && modes[player.playbackMode], player.syncMessage].filter(Boolean).join(" · ")}
       </p>
+      {target && <CollectionPicker book={target} current={target.track} onClose={() => setTarget(undefined)} />}
       <div className="player-more-actions">
+        {site?.collection_tracks && (
+          <GlassButton size="sm" disabled={!current} onClick={() => {
+            if (current && player.book) setTarget({ item_id: player.book.item_id, title: player.book.title, track: current });
+          }} title="仅加入当前单集">
+            <ListPlus size={15} /> 加入书单
+          </GlassButton>
+        )}
         <GlassButton size="sm" onClick={() => player.seekTo(0)}>
           <SkipBack size={14} />
-          回到书首
+          {player.favorites ? "回到本集开头" : "回到书首"}
         </GlassButton>
         <CopyButton
           size="sm"
@@ -477,7 +563,7 @@ function More({ player, close }: { player: Player; close: () => void }) {
           播放反馈
         </GlassButton>
       </div>
-      <TimeJump player={player} close={close} />
+      {!player.favorites && <TimeJump player={player} close={close} />}
       {shareUrl && (
         <GlassInput
           label="复制后分享给有书库权限的读者"
@@ -522,6 +608,8 @@ function ListeningBookmarks({ player, close }: { player: Player; close: () => vo
       <ul className="bookmark-jumps">
         {data?.items.map((mark) => {
           const current = mark.position.media_version_id === player.book?.timeline.media_version_id;
+          const order = player.favorites;
+          const otherTrack = order && mark.position.track_id !== order.entries[order.index].track.track_id;
           return (
             <li key={mark.bookmark_id}>
               <button
@@ -531,18 +619,18 @@ function ListeningBookmarks({ player, close }: { player: Player; close: () => vo
                   player.seekTo(mark.position.book_ms);
                   close();
                 }}
-                disabled={!current}
+                disabled={!current || !!otherTrack}
               >
                 <span className="min-w-0 flex-1 truncate" title={mark.note}>
                   {mark.note}
                 </span>
-                {current ? (
+                {current && !otherTrack ? (
                   <span className="flex items-center gap-2 text-xs tabular-nums text-[var(--accent)]">
                     {formatClock(mark.position.book_ms)}
                     <Play size={14} />
                   </span>
                 ) : (
-                  <span className="text-xs text-[var(--ink-muted)]">旧版本</span>
+                  <span className="text-xs text-[var(--ink-muted)]">{current ? "其他音频" : "旧版本"}</span>
                 )}
               </button>
             </li>
