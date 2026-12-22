@@ -56,9 +56,7 @@ function HaloMark() {
       <svg viewBox="0 0 120 120" className="auth-orbit" fill="currentColor">
         {rings}
       </svg>
-      <div className="auth-emblem">
-        <BrandMark />
-      </div>
+      <BrandMark className="auth-emblem" />
     </div>
   );
 }

@@ -203,7 +203,6 @@ html {
   backdrop-filter: url(#lens-control) saturate(145%) blur(2px);
 }
 :root[data-optics] .switch-thumb:active,
-:root[data-optics] .auth-emblem,
 :root[data-optics] .button-glass.button-icon:not(:disabled):hover {
   backdrop-filter: url(#lens-round) saturate(135%) blur(2px);
 }
@@ -216,7 +215,6 @@ html {
   .desktop-nav,
   .glass-tabs,
   .player-strip,
-  .auth-emblem,
   [data-glint]
 )::after {
   content: "";
@@ -239,7 +237,6 @@ html {
     .desktop-nav,
     .glass-tabs,
     .player-strip,
-    .auth-emblem,
     [data-glint]
   )[data-lit]::after {
   opacity: 0.46;

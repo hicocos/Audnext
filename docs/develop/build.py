@@ -116,8 +116,10 @@ def build(out):
     for src, (dest, _) in DOWNLOADS.items():
         (out / dest).parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(ROOT / src, out / dest)
-    for asset in ("guide.css", "guide.js", "reference.js", "icon.svg"):
+    for asset in ("guide.css", "guide.js", "reference.js"):
         shutil.copyfile(HERE / "site" / asset, out / "docs/develop" / asset)
+    for asset in ("icon.png", "logo.png", "apple-touch-icon.png"):
+        shutil.copyfile(ROOT / "web/public" / asset, out / "docs/develop" / asset)
     for folder, start in [(out, "docs/develop/api/index.html"), (out / "docs/develop", "api/index.html")]:
         (folder / "index.html").write_text(
             '<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>Audnext 开发与接入</title>'
