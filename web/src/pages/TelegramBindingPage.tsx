@@ -35,7 +35,7 @@ export function TelegramBindingPage() {
         </div>
         {profile?.administrator ? (
           <div className="space-y-4 text-sm">
-            <p>管理员无需绑定读者账号。如需在 Telegram 处理工单，请在管理后台单独授权。</p>
+            <p>管理员无需绑定。处理 Telegram 工单请在后台授权。</p>
             <Link className="glass-button button-tinted button-md" to="/admin/telegram?tab=operations">
               前往工单授权 <ArrowUpRight size={16} aria-hidden />
             </Link>
@@ -69,7 +69,7 @@ function ReaderBinding() {
     if (busy || !data?.running || data.bound || !password) return;
     const normalized = bindingCode(code);
     if (!normalized) {
-      setFailure("请粘贴机器人提供的 12 位绑定码，可以包含短横线。");
+      setFailure("请输入机器人的 12 位绑定码，可带短横线。");
       document.getElementById("telegram-binding-code")?.focus();
       return;
     }
@@ -116,9 +116,7 @@ function ReaderBinding() {
             <CheckCircle2 size={20} aria-hidden />已绑定 Telegram
           </p>
           {data.registered_at && <p>绑定时间 · {formatShortDateTime(data.registered_at)}</p>}
-          <p className="text-[var(--ink-secondary)]">
-            {data.required ? "如需换绑，请联系管理员。" : "可在设备安全中管理绑定和通知。"}
-          </p>
+          {data.required && <p className="text-[var(--ink-secondary)]">换绑请联系管理员</p>}
         </div>
         <div className="flex flex-wrap gap-3">
           <Link className="glass-button button-tinted button-md" to="/reader">返回首页</Link>
@@ -139,7 +137,7 @@ function ReaderBinding() {
         <div className="min-w-0 flex-1">
           <span className="font-semibold">获取绑定码</span>
           <span className="ml-2 inline-block text-xs">10 分钟内有效</span>
-          <p className="mt-1 text-xs">前往 <span className="break-all">@{data.username}</span> 私聊复制</p>
+          <p className="mt-1 break-all text-xs">@{data.username}</p>
         </div>
         <ArrowUpRight size={18} aria-hidden />
       </a>
@@ -166,7 +164,6 @@ function ReaderBinding() {
         type="password"
         name="password"
         autoComplete="current-password"
-        placeholder="输入密码确认是你本人"
         required
         maxLength={2048}
         readOnly={busy}
@@ -182,7 +179,7 @@ function ReaderBinding() {
       </GlassButton>
       <p className="flex items-start gap-2 text-xs leading-relaxed text-[var(--ink-secondary)]">
         <ShieldCheck size={16} aria-hidden className="mt-0.5 shrink-0" />
-        只使用本人从机器人获取的绑定码。请勿转发绑定码或向机器人发送密码。
+        绑定码仅限本人，请勿转发或向机器人发送密码。
       </p>
     </form>
   );

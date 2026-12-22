@@ -67,7 +67,7 @@ export function CopyLimits({
           ))}
         </GlassSelect>
         <p className="text-sm leading-6 text-[var(--ink-secondary)]">
-          将已保存的限额填入「{target}」的草稿。核对并保存后生效，成员和书库权限保持不变。
+          限额将填入「{target}」的草稿，保存后生效。成员和权限不变。
         </p>
         {changes.length && source ? (
           <ul className="limit-changes">

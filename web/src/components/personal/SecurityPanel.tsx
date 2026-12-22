@@ -124,8 +124,7 @@ function Devices({ changed }: { changed: () => void }) {
       </div>
       {profile?.limits && (
         <p className="text-sm leading-6 text-[var(--ink-secondary)]">
-          最多绑定 {profile.limits.device_limit} 台设备，同时播放 {profile.limits.playback_limit}{" "}
-          个会话，同时下载 {profile.limits.download_limit} 项。
+          最多绑定 {profile.limits.device_limit} 台 · 同时播放 {profile.limits.playback_limit} 路 · 同时下载 {profile.limits.download_limit} 项
         </p>
       )}
       <GlassTabs<"active" | "revoked">
@@ -239,15 +238,15 @@ function Devices({ changed }: { changed: () => void }) {
         >
           <p className="text-sm leading-relaxed">
             {confirm.mode === "clear"
-              ? "删除本账号下所有已撤销设备的显示记录。有效设备和收听进度会保留。"
+              ? "清空已撤销设备记录，保留有效设备和进度。"
               : confirm.mode === "others"
-                ? "除当前设备外，所有设备的登录都会失效。"
+                ? "其他设备将全部退出登录。"
                 : confirm.device?.revoked_at
                   ? "将从列表中移除「" + confirm.device.name + "」，收听进度会保留。"
                   : (current
-                      ? "这是当前设备，操作后会立即退出登录。"
-                      : "「" + confirm.device?.name + "」的登录将失效，播放和下载授权也会停止。") +
-                    (confirm.mode === "delete" ? "同时会从设备列表删除该记录。" : "记录会保存在“已撤销”中。")}
+                      ? "当前设备将立即退出登录。"
+                      : "「" + confirm.device?.name + "」将退出登录，播放和下载授权失效。") +
+                    (confirm.mode === "delete" ? "同时删除设备记录。" : "记录移至「已撤销」。")}
           </p>
         </GlassModal>
       )}
@@ -486,7 +485,7 @@ function Events({ revision }: { revision: number }) {
         >
           <p className="text-sm leading-relaxed">
             {confirm.all
-              ? "将清空本次刷新前的全部个人安全记录，包括未展开的记录。"
+              ? "清空本次刷新前的全部安全记录，含未展开的记录。"
               : "将删除 " +
                 formatFullDateTime(confirm.row.occurred_at) +
                 " 的「" +

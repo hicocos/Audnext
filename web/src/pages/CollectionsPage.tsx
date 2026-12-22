@@ -111,10 +111,9 @@ export function CollectionsPage() {
             <LoadError message="这份书单已变更，请刷新列表。" retry={reload} />
           )}
           {lists.data && !named.length && (
-            <EmptyState title="还没有书单" icon={<ListOrdered size={22} />}>
-              <p>创建书单后，可以加入整本专辑或单集，调整顺序并连续播放。</p>
+            <EmptyState title="暂无书单" icon={<ListOrdered size={22} />}>
               <GlassButton variant="tinted" onClick={() => setCreating(true)}>
-                创建第一份书单
+                创建书单
               </GlassButton>
             </EmptyState>
           )}
@@ -192,32 +191,23 @@ function FavoriteSuggestions({ onChange }: { onChange: () => void }) {
     <section className="space-y-5">
       <div className="collection-intro">
         <Heart size={20} aria-hidden="true" />
-        <div>
-          <h2 className="font-semibold">还没有收藏专辑</h2>
-          <p className="mt-1 text-[.8125rem] text-[var(--ink-secondary)]">
-            点击专辑详情页的爱心，收藏整张专辑。
-          </p>
-        </div>
+        <h2 className="font-semibold">暂无收藏专辑</h2>
       </div>
       {error && <LoadError message={error} retry={reload} />}
       {loading && !data && <ShelfLoading />}
-      {data && (
+      {data && (data.items.length ? (
         <>
           <div className="flex flex-wrap items-center justify-between gap-2">
             <h2 className="text-lg font-semibold">从书架挑选</h2>
             <Browse />
           </div>
-          {data.items.length ? (
-            <div className="shelf-grid">
-              {data.items.map((book) => (
-                <BookCard key={book.item_id} book={book} onFavorite={onChange} />
-              ))}
-            </div>
-          ) : (
-            <p className="text-sm text-[var(--ink-muted)]">暂时没有可收藏的书目。</p>
-          )}
+          <div className="shelf-grid">
+            {data.items.map((book) => (
+              <BookCard key={book.item_id} book={book} onFavorite={onChange} />
+            ))}
+          </div>
         </>
-      )}
+      ) : <Browse />)}
     </section>
   );
 }
@@ -350,14 +340,13 @@ function Recent() {
           disabled={loading || !items.length || !!error}
           onRemoved={() => removed(true)}
         >
-          清理「{status}」列表中的全部记录，包括其他页。收听进度、书签、听完标记和统计均保留。
+          清空「{status}」所有页的记录？进度、书签、听完标记和统计均保留。
         </RemoveRecords>
       </div>
       {error && <LoadError message={error} retry={reload} />}
       {!data && loading && <Loading />}
       {done && data && !items.length && (
         <EmptyState title="暂无已听完记录" icon={<Check size={22} />}>
-          <p>在书目详情中标记听完，就能在这里找到。</p>
           <Browse />
         </EmptyState>
       )}
@@ -403,8 +392,7 @@ function RecentIntro() {
         <img src={publicAsset("images/listening.webp")} loading="lazy" decoding="async" alt="" />
       </picture>
       <div>
-        <h2>还没有可续听的书</h2>
-        <p>正在听的书会自动出现在这里。</p>
+        <h2>暂无可续听的书</h2>
         <Link to="/reader/catalog" className="glass-button button-tinted button-md">
           浏览书架 <ArrowRight size={16} aria-hidden="true" />
         </Link>
@@ -683,8 +671,7 @@ function ListEditor({
           </ol>
         </>
       ) : (
-        <EmptyState title="这份书单还是空的" icon={<ListOrdered size={22} />}>
-          <p>先选择专辑，再勾选单集或选择整本。</p>
+        <EmptyState title="书单为空" icon={<ListOrdered size={22} />}>
           <GlassButton variant="tinted" onClick={() => setAdding(true)} disabled={disabled}>
             <Plus size={16} />
             添加书目
@@ -747,7 +734,7 @@ function ListEditor({
             />
           </form>
         ) : dialog === "delete" ? (
-          <p>删除书单“{title}”后无法恢复。书库和收藏里的书会保留。</p>
+          <p>删除「{title}」后无法恢复。书库和收藏不受影响。</p>
         ) : (
           typeof dialog === "object" && (
             <p>

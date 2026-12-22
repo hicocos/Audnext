@@ -90,7 +90,7 @@ function DeliveryLog({ id, revision }: { id: string; revision: AdminFeedback["re
       </div>
       {error && <InfoCallout tone="warning">{error}</InfoCallout>}
       {data?.items.length === 0 && (
-        <p className="text-xs text-[var(--ink-muted)]">暂无外发记录。站内通知单独发送。</p>
+        <p className="text-xs text-[var(--ink-muted)]">暂无外发记录</p>
       )}
       {data?.items.map((item) => (
         <div key={item.notification_id} className="flex flex-wrap items-center justify-between gap-3 text-xs">
@@ -256,7 +256,7 @@ function Review({
               maxLength={36}
               disabled={saving}
               onChange={(event) => setJob(event.target.value)}
-              hint="仅限该书目及版本的复查、预生成或按需转码任务。"
+              hint="仅限本书当前所选版本的复查、预生成或按需转码任务"
             />
           )}
         </div>
@@ -266,7 +266,7 @@ function Review({
           disabled={saving}
           maxLength={2000}
           value={reply}
-          placeholder={row.reply ? "留空保留当前回复，新内容会替换原回复" : "输入回复，最多 2,000 字"}
+          placeholder={row.reply ? "留空保留原回复，填写后替换" : "最多 2,000 字"}
           onChange={(event) => setReply(event.target.value)}
         />
         <div className="flex flex-wrap items-center gap-1.5">
@@ -285,7 +285,7 @@ function Review({
         </div>
         {conflict && (
           <InfoCallout tone="warning" title="反馈已被更新">
-            请核对最新回复后再提交。刷新会保留你正在输入的文字。
+            请刷新核对最新回复，草稿保留。
             <button type="button" className="ml-1 underline" onClick={reload}>
               读取最新状态
             </button>
@@ -464,7 +464,7 @@ export function AdminFeedbackPage() {
                   }}
                 >
                   <p className="mb-2 line-clamp-2 font-semibold">{row.message}</p>
-                  从后台反馈列表移除这条已解决的记录？读者的反馈和已发送的回复会保留。
+                  从后台列表移除？读者的反馈和回复将保留。
                 </RemoveRecords>
               )}
             </div>

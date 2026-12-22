@@ -154,7 +154,7 @@ function Preview({
           {config.username ? "@" + config.username : "Telegram 机器人"}
         </div>
         <div className="tg-bubble">
-          {active.length ? value.prompt : "无需加入频道或群组，直接进入机器人菜单。"}
+          {active.length ? value.prompt : "无需加入社群"}
           {active.map((k) => (
             <div key={k}>
               {roomLabel[k]} ·{" "}
@@ -178,7 +178,6 @@ function Preview({
           </div>
         )}
       </div>
-      <p className="tg-small">只显示还需加入的项目。通过检查后可继续注册或绑定。</p>
     </section>
   );
 }
@@ -281,7 +280,7 @@ export function TelegramCommunity({ config, draft, busy, setBusy, change, saved,
         </div>
         <p className="tg-note">
           {config.enabled && config.new_users_only ? "仅在强制绑定期间注册的读者" : "需要绑定的读者"}
-          须加入所有已选社群。机器人须为社群管理员。
+          须加入全部所选社群，机器人须有管理员权限
         </p>
         {config.enabled && required.length > 0 && stats && (
           <>
@@ -355,7 +354,7 @@ export function TelegramCommunity({ config, draft, busy, setBusy, change, saved,
               <GlassCard className="space-y-3">
                 <h3 className="tg-subtitle">退出后处理</h3>
                 <p className="tg-note">
-                  退出任一必选社群会立即暂停私聊自助。网站可保留一段宽限时间，之后复查仍未加入才会冻结并停止播放和下载。
+                  退出任一必选社群即暂停私聊自助。宽限期后仍未加入，将冻结账号并停止播放和下载。
                 </p>
                 <GlassInput
                   label="退群后保留网站访问（小时）"
@@ -363,7 +362,7 @@ export function TelegramCommunity({ config, draft, busy, setBusy, change, saved,
                   maxLength={3}
                   value={value.graceHours}
                   onChange={(e) => update({ ...value, graceHours: e.target.value })}
-                  hint="0 表示立即冻结，最多 720 小时。仅限已通过验证后离开的读者。修改会重算正在宽限中的期限。"
+                  hint="仅限验证后退出者。0 立即冻结，最长 720 小时。修改后重算现有宽限期。"
                 />
                 <div className="flex flex-wrap gap-2">
                   {["0", "24", "72", "168"].map((valueHours) => (
@@ -381,14 +380,14 @@ export function TelegramCommunity({ config, draft, busy, setBusy, change, saved,
                   label="发送退群提醒"
                   checked={value.notify}
                   onChange={(notify) => update({ ...value, notify })}
-                  description="已验证的读者退出后，私聊加入入口和恢复期限。宽限结束冻结时再次提醒。"
+                  description="退出时私聊发送加入链接和恢复期限，冻结时再次提醒。"
                 />
                 <div className="tg-border space-y-3">
                   <GlassSwitch
                     label="冻结后自动删除账号"
                     checked={value.deletion}
                     onChange={(deletion) => update({ ...value, deletion })}
-                    description="默认只冻结。首次核验时未加入的老账号不会进入删除倒计时。"
+                    description="首次核验未加入的老账号只冻结，不删除。"
                   />
                   {value.deletion && (
                     <>
@@ -398,10 +397,10 @@ export function TelegramCommunity({ config, draft, busy, setBusy, change, saved,
                         maxLength={2}
                         value={value.days}
                         onChange={(e) => update({ ...value, days: e.target.value })}
-                        hint="1 到 90 天。更改天数后，现有待删除账号从保存时重新计时。"
+                        hint="1–90 天。修改后待删除账号从保存时重新计时。"
                       />
                       <InfoCallout tone="warning">
-                        到期后复查，仍未加入会删除账号和个人记录，无法撤销。核验失败将推迟处理。管理员和已手动停用的账号不执行自动删除。
+                        到期仍未加入将永久删除账号和个人记录，核验失败时顺延。管理员和手动停用的账号不会自动删除。
                       </InfoCallout>
                     </>
                   )}
@@ -413,7 +412,7 @@ export function TelegramCommunity({ config, draft, busy, setBusy, change, saved,
                   rows={3}
                   value={value.prompt}
                   onChange={(e) => update({ ...value, prompt: e.target.value })}
-                  hint={Array.from(value.prompt).length + " / 240 · 机器人会自动附加加入状态和操作按钮。"}
+                  hint={Array.from(value.prompt).length + " / 240 · 自动附加加入状态和按钮"}
                 />
               </GlassCard>
             </>

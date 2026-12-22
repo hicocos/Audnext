@@ -51,25 +51,25 @@ const authorSources: Provider[] = [
 ];
 const narratorSources: Provider[] = ["ximalaya", "baike", "bangumi"];
 const hints: Record<Selection, string> = {
-  authors: "点搜索后按笔名查阅文书库、七猫、黑岩、纵横等来源。书名只在本站核对。也可粘贴作者主页或作品链接。",
-  qidian: "按笔名查潇湘书院的阅文书目，也可粘贴起点、潇湘作品或作家链接、QQ 阅读作家主页。",
-  qimao: "输入笔名，或粘贴七猫中文网的作者主页。",
-  heiyan: "输入笔名，或粘贴黑岩网作品链接。",
-  kujiang: "按笔名查酷匠推荐作家，或粘贴酷匠作品链接。",
-  narrators: "点击后按姓名查喜马拉雅热门主播、快懂百科和 Bangumi。也可输入喜马拉雅主播 ID 或粘贴链接。",
-  ximalaya: "按姓名查热门主播，也可输入主播 ID、主页或专辑链接。",
-  baike: "输入姓名、笔名或粘贴快懂百科人物词条链接。",
-  bangumi: "输入作家、配音演员的姓名、别名或 Bangumi 人物主页链接。",
-  lanren: "请输入懒人听书主播 ID 或粘贴主播主页链接。",
-  qingting: "请粘贴蜻蜓 FM 主播主页链接或输入 32 位主播 ID。",
-  weibo: "请输入微博数字 UID，或粘贴含 /u/ 的微博主页或新浪人物链接。新浪公开的头像可能较小。",
-  zongheng: "请输入作者笔名、数字 ID 或粘贴纵横作家主页链接。",
-  tadu: "按笔名查首页推荐作家，或粘贴塔读作者主页、作品链接。",
-  yuewen: "按笔名核对阅文集团 2020 年专题收录的作家。",
-  "17k": "查首页推荐、收藏榜、推荐榜和完本榜，也可输入 17K 作家 ID 或粘贴作家主页。",
-  fanqie: "请输入番茄作家 ID，或粘贴作家主页、作品链接。",
-  wikipedia: "按人物全名查找中文维基百科条目中的图片。",
-  openlibrary: "按中文名、外文名或笔名查找作家资料。",
+  authors: "笔名、作者主页或作品链接。书名仅在本站核对。",
+  qidian: "笔名、起点或潇湘链接、QQ 阅读作家主页",
+  qimao: "笔名或作者主页",
+  heiyan: "笔名或作品链接",
+  kujiang: "推荐作家笔名或作品链接",
+  narrators: "姓名、喜马拉雅主播 ID 或链接",
+  ximalaya: "主播姓名、ID、主页或专辑链接",
+  baike: "姓名、笔名或人物词条链接",
+  bangumi: "姓名、别名或人物主页",
+  lanren: "主播 ID 或主页",
+  qingting: "32 位主播 ID 或主页",
+  weibo: "数字 UID、含 /u/ 的微博主页或新浪人物链接",
+  zongheng: "笔名、数字 ID 或作家主页",
+  tadu: "推荐作家笔名、作者主页或作品链接",
+  yuewen: "仅限阅文 2020 年专题作家笔名",
+  "17k": "推荐或榜单作家笔名、ID 或主页",
+  fanqie: "作家 ID、主页或作品链接",
+  wikipedia: "人物全名",
+  openlibrary: "中文名、外文名或笔名",
 };
 
 function needsIdentifier(source: Selection) {
@@ -425,7 +425,7 @@ export function AvatarSearch({
       link?.source ?? (selection === "narrators" && /^\d+$/.test(query) ? "ximalaya" : selection);
     setMessage("");
     if (!link && /[\\/:|?#@&=\p{Cc}]/u.test(query)) {
-      setMessage("请粘贴支持的人物主页、专辑或作品链接。短链接请先在浏览器打开，再复制地址。");
+      setMessage("请输入人物主页、专辑或作品链接。短链接需先打开再复制。");
       return;
     }
     if (!link && needsIdentifier(selected)) {
@@ -436,7 +436,7 @@ export function AvatarSearch({
             ? /^(?:-\d+|\d+(?:-\d+)?)$/
             : /^\d+$/;
       if (!format.test(input)) {
-        setMessage(hints[selected]);
+        setMessage("请输入" + hints[selected]);
         return;
       }
     }
@@ -597,7 +597,7 @@ export function AvatarSearch({
             搜索
           </GlassButton>
         </div>
-        {!groups.length && <p className="text-xs leading-relaxed">{hints[selection]}</p>}
+        {!groups.length && !message && <p className="text-xs leading-relaxed">{hints[selection]}</p>}
       </form>
       {message && (
         <p role="alert" className="text-[var(--danger)]">
@@ -620,8 +620,7 @@ export function AvatarSearch({
         {loading > 0 && <p>正在验证 {loading} 张图片…</p>}
         {usable > 0 && (
           <p className="avatar-ready">
-            有 {usable} 张可选头像{matching > 0 && usable > 1 ? "，其中 " + matching + " 张书名匹配。" : "，"}
-            请核对人物和使用许可。
+            可选 {usable} 张{matching > 0 && usable > 1 && " · 书名匹配 " + matching + " 张"} · 请核对人物和使用许可
           </p>
         )}
         {!pending.length &&
@@ -629,14 +628,14 @@ export function AvatarSearch({
           !usable &&
           groups.length > 0 &&
           (count > 0 ? (
-            <p>找到了人物资料，但图片都不可用。可打开来源核对，或换个来源再试。</p>
+            <p>图片不可用，请更换来源。</p>
           ) : matchedTitle ? (
-            <p>找到《{matchedTitle}》的作者资料，暂无可用头像。可粘贴其他作者主页或作品链接。</p>
+            <p>《{matchedTitle}》的作者暂无可用头像，请尝试其他主页或作品链接。</p>
           ) : !hasError ? (
             <p>
               {xm && isName
                 ? "暂未找到头像，可粘贴主播主页或专辑链接。"
-                : "未找到匹配的头像，可换个笔名或粘贴作者主页、作品链接。"}
+                : "暂无匹配头像，可换个笔名或链接。"}
             </p>
           ) : groups.some((group) => !group.error) ? (
             <p>已响应的来源未找到匹配的头像。</p>

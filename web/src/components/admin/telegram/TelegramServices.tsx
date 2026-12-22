@@ -18,7 +18,7 @@ export function TelegramServices({
 }) {
   const s = menu.services;
   const update = (patch: Partial<Services>) => change({ ...menu, services: { ...s, ...patch } });
-  const toggle = (key: Flag, label: string, description: string, disabled = false) => (
+  const toggle = (key: Flag, label: string, description?: string, disabled = false) => (
     <GlassSwitch
       label={label}
       description={description}
@@ -47,9 +47,9 @@ export function TelegramServices({
           <BookHeadphones size={18} />
           书库与收听
         </h2>
-        {toggle("search", "搜索有声书", "支持书名、作者和演播者，最多展示 8 本可播放的书。")}
-        {toggle("recent", "最近收听", "读者主动查询时显示最近 2 本书及进度。")}
-        {toggle("library", "我的书库", "按书库显示可播放数量。打开书籍仍需网站登录。")}
+        {toggle("search", "搜索有声书")}
+        {toggle("recent", "最近收听")}
+        {toggle("library", "我的书库")}
       </GlassCard>
       <GlassCard className="tg-service-group">
         <h2 className="tg-subtitle">
@@ -59,28 +59,24 @@ export function TelegramServices({
         {toggle(
           "password_reset",
           "一次性密码重置",
-          "已绑定读者确认后领取 10 分钟有效的链接。修改密码后所有设备需要重新登录。",
+          "链接 10 分钟有效，重置后所有设备须重新登录",
         )}
         {toggle(
           "vouchers",
           "私聊兑换续期码",
-          "允许读者发送 /renew 兑换站点续期码。此开关仅影响私聊，网页兑换始终独立可用。",
+          "关闭 /renew 不影响网页兑换",
         )}
         <Link className="tg-link" to="/admin/invites?kind=renewal">
           前往续期码管理 →
         </Link>
-        {toggle(
-          "announcements",
-          "站点通知订阅",
-          "仅向主动订阅的读者广播。到期提醒在「消息与提醒」单独配置。",
-        )}
+        {toggle("announcements", "站点通知订阅")}
         <GlassInput
           label="首页欢迎图（可选）"
           type="url"
           value={s.welcome_image}
           onChange={(event) => update({ welcome_image: event.target.value })}
           placeholder="https://…"
-          hint="填写公开 HTTPS 图片地址。Telegram 无法加载时会发送文字版首页。"
+          hint="仅限公开 HTTPS 图片，加载失败时显示文字"
         />
       </GlassCard>
       <GlassCard className="tg-service-group">
@@ -88,7 +84,7 @@ export function TelegramServices({
           <MessagesSquare size={18} />
           求书与工单
         </h2>
-        {toggle("requests", "允许求有声书", "网页和私聊共用工单。每人最多同时保留 3 张待处理工单。")}
+        {toggle("requests", "允许求有声书", "网页和私聊合计每人最多 3 张待处理工单")}
         {s.requests && (
           <>
             <GlassTextarea
@@ -101,7 +97,7 @@ export function TelegramServices({
             {toggle(
               "ticket_admin",
               "允许在私聊处理工单",
-              "需在「工单与运营」验证管理员密码并单独授权。只可查看、受理、回复和完成求书工单。",
+              "仅限求书工单，需在「工单与运营」单独授权",
             )}
           </>
         )}
@@ -111,17 +107,17 @@ export function TelegramServices({
           <Gift size={18} />
           积分与邀请
         </h2>
-        {toggle("points", "积分明细", "显示余额、累计获得、签到天数与最近 5 笔变动。")}
+        {toggle("points", "积分明细")}
         {toggle(
           "auto_renew",
           "允许读者开启自动续期",
           canRenew
-            ? "每次续期 30 天，当前需 " + renewalCost(context.points, 30) + " 分。读者确认后才会自动扣分。"
-            : "需要同时开启站点积分和菜单中的积分续期。未满足条件时不会扣分。",
+            ? "每次续期 30 天，扣 " + renewalCost(context.points, 30) + " 分，需读者确认"
+            : "需同时开启站点积分和菜单中的积分续期",
         )}
-        {toggle("leaderboard", "匿名积分榜", "按累计获得积分排序，读者需主动加入，随时可以退出。")}
+        {toggle("leaderboard", "匿名积分榜", "读者自愿加入，按累计积分排名")}
         {s.leaderboard && number("leaderboard_limit", "上榜人数（3–30）", 3, 30)}
-        {toggle("referrals", "邀请好友注册", "使用默认读者组。邀请码限用一次，未使用时重复领取会显示原码。")}
+        {toggle("referrals", "邀请好友注册", "加入默认读者组。邀请码限用一次，未使用时重复领取仍为原码。")}
         {s.referrals && (
           <>
             <div className="tg-number-pair">
@@ -131,7 +127,7 @@ export function TelegramServices({
               {number("referral_reward", "邀请成功奖励（分）", 0, 1000000)}
             </div>
             <p className="tg-small">
-              好友完成注册并同时绑定 Telegram 后才发放奖励。站点暂停注册时无法领取邀请码，关闭积分时不发奖励。
+              好友注册并绑定 Telegram 后发奖。暂停注册时停发邀请码，关闭积分时停发奖励。
             </p>
           </>
         )}

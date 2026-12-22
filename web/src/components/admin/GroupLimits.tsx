@@ -134,7 +134,7 @@ export function GroupLimits({
         {role && value && (
           <>
             <div className="limit-description">
-              <p>{role.is_default && "未入组的账号沿用此组限额。"}加入多个角色组时，各项取最高值。</p>
+              <p>{role.is_default && "未入组账号沿用本组限额。"}多组限额逐项取最高值。</p>
               {groups.length > 1 && (
                 <GlassButton
                   variant="subtle"

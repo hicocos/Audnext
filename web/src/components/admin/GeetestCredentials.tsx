@@ -101,7 +101,7 @@ function CredentialEditor({ saved, busy, onClose, onCommit }: EditorProps) {
     >
       {deleting ? (
         <div className="space-y-3 text-sm leading-relaxed">
-          <p>将从本站删除 ID 和密钥，关闭人机验证并清空所有场景选择。</p>
+          <p>将删除 ID 和密钥，关闭人机验证并清空场景。</p>
           {!!affected.length && (
             <InfoCallout tone="warning">
               {affected.map((s) => s.label).join("、")}的验证也会关闭。
@@ -119,7 +119,7 @@ function CredentialEditor({ saved, busy, onClose, onCommit }: EditorProps) {
         >
           <fieldset className="min-w-0 space-y-4" disabled={busy}>
             <p className="text-sm leading-relaxed text-[var(--ink-secondary)]">
-              验证通过后保存，所有场景共用。
+              验证后保存，所有场景共用
             </p>
             <GlassInput
               label="验证 ID（captcha_id）"
@@ -141,7 +141,7 @@ function CredentialEditor({ saved, busy, onClose, onCommit }: EditorProps) {
               autoComplete="off"
               disabled={!saved.key_available}
               value={key}
-              placeholder={keepingId ? "已保存，留空保留原密钥" : "输入对应的验证密钥"}
+              placeholder={keepingId ? "留空保留原密钥" : undefined}
               onChange={(e) => {
                 setKey(e.target.value.trim());
                 setError("");
@@ -242,7 +242,7 @@ function TestDialog({ saved, onClose }: Pick<EditorProps, "saved" | "onClose">) 
           ))}
         </GlassSelect>
         <p className="text-sm leading-relaxed text-[var(--ink-secondary)]">
-          {modes.find((m) => m.value === mode)?.setup} 测试使用已保存的设置，不会启用任何场景。
+          {modes.find((m) => m.value === mode)?.setup} 测试不启用验证场景。
         </p>
         <a
           target="_blank"
@@ -287,18 +287,16 @@ export function GeetestCredentials({ saved, busy, onCommit }: CredentialsProps) 
         </GlassBadge>
       </div>
       <div className="geetest-profile">
-        <div className="min-w-0 text-sm leading-relaxed text-[var(--ink-secondary)]">
-          {id && (
-            <span className="block font-mono text-sm">
-              ID {id.slice(0, 6)}…{id.slice(-6)}
-            </span>
-          )}
-          {!provider
-            ? "添加一套 ID 和密钥，所有场景共用。"
-            : ready
-              ? "所有场景共用这套凭据。"
-              : "已保留原密钥，验证通过后即可选择场景。"}
-        </div>
+        {provider && (
+          <div className="min-w-0 text-sm leading-relaxed text-[var(--ink-secondary)]">
+            {id && (
+              <span className="block font-mono text-sm">
+                ID {id.slice(0, 6)}…{id.slice(-6)}
+              </span>
+            )}
+            {!ready && "已保留原密钥，请重新验证"}
+          </div>
+        )}
         <div className="geetest-actions">
           <GlassButton
             size="sm"

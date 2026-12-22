@@ -183,8 +183,8 @@ export function AdminJobsPage() {
             }}
             onRemoved={() => afterRemoval(true)}
           >
-            从我的列表移除当前筛选范围内已结束的记录，包括已延后的扫描和其他页的记录。
-            不会停止运行中的任务，也不会清理书目、音频或播放缓存。仍可按编号查询详情。
+            仅清理本人当前筛选下所有页的已结束记录，含已延后的扫描。
+            运行中任务和书库内容不受影响，仍可按编号查询。
           </RemoveRecords>
           <GlassButton
             size="sm"
@@ -220,7 +220,7 @@ export function AdminJobsPage() {
       )}
       {active && (
         <p role="status" className="text-xs text-[var(--ink-muted)]">
-          有任务在进行中，列表每 8 秒自动更新。
+          每 8 秒自动刷新
         </p>
       )}
       {filters && (
@@ -296,9 +296,9 @@ export function AdminJobsPage() {
       {data &&
         (rows.length === 0 ? (
           <GlassCard className="text-center text-sm text-[var(--ink-muted)]">
-            {filterCount ? "当前筛选条件下没有任务" : "暂时没有任务"}
+            {filterCount ? "未找到匹配的任务" : "暂无任务"}
             {canHide && !includeQuiet && (
-              <p className="mt-2 text-xs">无变化的自动扫描已收起，可通过上方开关查看。</p>
+              <p className="mt-2 text-xs">已隐藏无变化的自动扫描</p>
             )}
           </GlassCard>
         ) : (
@@ -338,7 +338,7 @@ export function AdminJobsPage() {
                         onRemoved={() => afterRemoval()}
                       >
                         从我的任务列表移除「{jobTitle(job)}」#{job.job_id.slice(0, 8)}？
-                        书目和音频保留，其他账号不受影响。仍可按编号查询详情。
+                        仅从本人列表移除，仍可按编号查询。
                       </RemoveRecords>
                     )}
                   </li>

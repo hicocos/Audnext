@@ -72,17 +72,14 @@ export function LibraryState() {
   if (libraryError || site.error) return <LoadError message="暂时无法读取书库" retry={recheck} />;
   const noLibraries = site.data?.items.length === 0;
   return (
-    <EmptyState title={noLibraries ? "目前暂无书库" : "暂无可访问的书库"} icon={<Library size={22} />}>
+    <EmptyState title={noLibraries ? "暂无书库" : "暂无可访问的书库"} icon={<Library size={22} />}>
       {profile?.administrator ? (
-        <>
-          <p>{noLibraries ? "新建书库并绑定音频目录后，即可扫描入库。" : "当前账号还没有书库浏览权限。"}</p>
-          <Link className="text-link" to={noLibraries ? "/admin/jobs" : "/admin/users"}>
-            {noLibraries ? "前往新建书库" : "前往账号与权限"}
-            <ArrowRight size={15} aria-hidden="true" />
-          </Link>
-        </>
+        <Link className="text-link" to={noLibraries ? "/admin/jobs" : "/admin/users"}>
+          {noLibraries ? "新建书库" : "账号与权限"}
+          <ArrowRight size={15} aria-hidden="true" />
+        </Link>
       ) : (
-        <p>如果书库已创建，请联系管理员开通访问权限。</p>
+        <p>请联系管理员开通权限</p>
       )}
       <RefreshButton
         onClick={recheck}

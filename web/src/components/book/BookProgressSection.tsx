@@ -217,7 +217,7 @@ export function BookProgressSection({ book, playable }: { book: BookDetail; play
     } catch (error) {
       if (error instanceof ApiError && ["REVISION_MISMATCH", "NOT_FOUND"].includes(error.code)) {
         await loadProgressAndBookmarks(null);
-        notify("书签已在其他设备修改或删除，已刷新列表（你的编辑草稿已保留）", "info");
+        notify("书签已在其他设备变更，列表已刷新，草稿已保留", "info");
       } else {
         notify(describeError(error), "error");
       }
@@ -635,8 +635,7 @@ export function BookProgressSection({ book, playable }: { book: BookDetail; play
                   onRemoved={() => void loadHistory(null)}
                   disabled={historyLoading}
                 >
-                  清理《{book.title}
-                  》的收听明细，包含尚未展开的记录。续播位置、书签、最近收听列表和统计不受影响。
+                  清空《{book.title}》全部收听明细？续播位置、书签、最近收听和统计保留。
                 </RemoveRecords>
               )}
               <RefreshButton
@@ -683,7 +682,7 @@ export function BookProgressSection({ book, playable }: { book: BookDetail; play
                     }}
                   >
                     删除《{book.title}》在 {formatFullDateTime(entry.client_at ?? entry.committed_at)}{" "}
-                    的收听明细？ 保留续播位置、书签和统计。
+                    的收听明细？保留续播位置、书签和统计。
                   </RemoveRecords>
                 </li>
               ))}

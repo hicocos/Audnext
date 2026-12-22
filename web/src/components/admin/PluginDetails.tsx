@@ -212,17 +212,13 @@ export function PluginDetails({
                       <GlassSwitch
                         checked={paused}
                         label="暂停音频下载"
-                        description={
-                          paused
-                            ? "暂停所有渠道的音频下载，在线收听不受影响。"
-                            : "可进一步关闭所有渠道的下载，不改变播放权限。"
-                        }
+                        description="所有渠道生效，在线收听不受影响"
                         disabled={blocked || dirty || stale}
                         onChange={() => setDownloadChange(true)}
                       />
                       {dirty && (
                         <p className="text-xs text-[var(--ink-muted)]">
-                          先保存或撤销网页引导修改，再调整下载限制。
+                          请先保存或撤销网页引导修改。
                         </p>
                       )}
                       {!plugin.enabled && (
@@ -236,8 +232,7 @@ export function PluginDetails({
                   <div>
                     <h3 className="text-xs font-semibold mb-1">权限边界</h3>
                     <p className="text-xs text-[var(--ink-muted)]">
-                      只读扩展仅可查询调用者有权限访问的已发布书目。调用接口时需要 Audnext 原生 Bearer
-                      访问令牌，网页登录状态和 Audiobookshelf 凭据均不适用。
+                      仅可查询已授权的已发布书目。须使用 Audnext 原生 Bearer 令牌。
                     </p>
                   </div>
                   <div>
@@ -366,7 +361,7 @@ export function PluginDetails({
             </>
           }
         >
-          <p className="text-sm">当前网页引导还没有保存。放弃后将保留上次保存的内容。</p>
+          <p className="text-sm">放弃未保存的网页引导修改？</p>
         </GlassModal>
       )}
     </>

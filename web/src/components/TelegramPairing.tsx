@@ -124,7 +124,7 @@ export function TelegramPairing({
           <p className="leading-relaxed text-[var(--ink-secondary)]">
             {operator ? (data.operator ? "本账号已授权工单管理" : "本账号已绑定") : "已绑定 Telegram"}
             {data.registered_at && " · " + formatShortDateTime(data.registered_at)}
-            {data.required && "。如需换绑，请联系管理员。"}
+            {data.required && " · 换绑请联系管理员"}
           </p>
           {!data.required && (
             <GlassButton size="sm" variant="ghost" onClick={() => open("unlink")}>
@@ -136,12 +136,12 @@ export function TelegramPairing({
         <>
           <p className="leading-relaxed text-[var(--ink-secondary)]">
             {operator
-              ? "请用自己的 Telegram 私聊机器人获取绑定码。授权仅允许处理求书工单，账号管理仍在网页完成。"
-              : "绑定后可以在私聊中查询账号、收听进度和工单。每个 Telegram 账号仅可绑定一个网站账号。"}
+              ? "仅授权处理求书工单，账号管理仍在网页进行。"
+              : "每个 Telegram 账号只能绑定一个网站账号。"}
           </p>
           {pending && generated && (
             <div className="space-y-2 rounded-xl bg-[var(--glass-bg-subtle)] p-3">
-              <p>链接有效至 {formatShortDateTime(generated.expires_at)}，仅限本人使用，请勿转发。</p>
+              <p>链接有效至 {formatShortDateTime(generated.expires_at)}，仅限本人，勿转发。</p>
               <div className="flex flex-wrap items-center gap-3">
                 <a
                   className="inline-flex items-center gap-1 font-medium text-[var(--accent-strong)]"
@@ -206,7 +206,7 @@ export function TelegramPairing({
           {action === "authorize" && (
             <>
               <p className="text-sm leading-relaxed">
-                仅填写自己在 @{data.username} 获取的绑定码。请勿使用他人提供的验证码。
+                仅使用本人从 @{data.username} 获取的绑定码。
               </p>
               <GlassInput
                 label="Telegram 绑定码"
@@ -220,7 +220,7 @@ export function TelegramPairing({
           )}
           {action === "unlink" && (
             <p className="text-sm leading-relaxed">
-              解绑后，私聊自助及通知将停止，未使用的 Telegram 密码重置链接失效。网站账号和收听记录会保留。
+              解绑后私聊服务和通知停止，Telegram 重置密码链接失效。账号和收听记录保留。
             </p>
           )}
           <GlassInput

@@ -76,8 +76,7 @@ export function AudioFavorites({
 
 function AudioEmpty({ inAlbum = false }: { inAlbum?: boolean }) {
   return (
-    <EmptyState title={inAlbum ? "这张专辑下没有收藏的音频" : "还没有收藏音频"} icon={<AudioLines size={22} />}>
-      <p>播放时点击播放器里的爱心，收藏正在收听的音频。</p>
+    <EmptyState title={inAlbum ? "本专辑暂无收藏音频" : "暂无收藏音频"} icon={<AudioLines size={22} />}>
       <Link className="text-link" to={inAlbum ? trackFavoritesLink : "/reader/catalog"}>
         {inAlbum ? "返回专辑分组" : "浏览书架"}
         <ChevronRight size={15} />

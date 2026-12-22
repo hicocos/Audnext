@@ -90,12 +90,12 @@ export function PluginReview({
       </p>
       {action === "unchanged" && (
         <InfoCallout tone="success" title="无需再次安装">
-          <p role="status">已安装相同的插件包，无需重复安装。</p>
+          <p role="status">已安装相同插件包</p>
         </InfoCallout>
       )}
       {action === "version_conflict" && (
         <p role="alert" className="text-[var(--danger)]">
-          当前已经是 v{installed?.version}，更新包版本号必须高于当前版本。
+          更新包版本须高于 v{installed?.version}
         </p>
       )}
       {action === "permission_conflict" && (
@@ -123,7 +123,7 @@ export function PluginReview({
                   <p>原下载渠道 · {channels(old.download)}</p>
                 )}
                 {old.active_session !== media.active_session && <p>原始音轨的播放会话要求已变化。</p>}
-                <p>新规则将替换当前规则。网页引导和本站的下载限制会保留。</p>
+                <p>替换规则，保留网页引导和本站下载限制。</p>
               </div>
             </InfoCallout>
           )}
@@ -157,7 +157,7 @@ export function PluginReview({
             </div>
           )}
           {action === "install" && (
-            <p className="text-xs text-[var(--ink-secondary)]">安装后默认停用。手动启用后才会影响读者。</p>
+            <p className="text-xs text-[var(--ink-secondary)]">安装后默认停用</p>
           )}
         </>
       ) : (
@@ -181,7 +181,7 @@ export function PluginReview({
         )}
         <p className="text-xs leading-relaxed text-[var(--ink-muted)]">
           发布者信息来自清单。{!preview.verified_digest && "请与可信来源核对文件摘要。"}
-          只安装本次核对的清单内容，不会执行附带脚本。
+          仅安装清单内容，不执行脚本。
         </p>
       </div>
     </div>
@@ -203,13 +203,6 @@ export function InstallFinished({ plugin, update }: { plugin: InstalledPlugin; u
           : update
             ? "已完成更新，插件当前已停用。"
             : "安装完成，插件默认停用。"}
-      </p>
-      <p className="mx-auto max-w-sm text-sm leading-relaxed text-[var(--ink-secondary)]">
-        {plugin.media
-          ? plugin.enabled
-            ? "可在配置与详情中核对更新后的规则。"
-            : "建议先配置网页引导，再用获准的客户端试播。通过启用前检查后，即可开启插件。"
-          : "请在配置与详情中核对书目接口。需要使用时，再从插件中心启用。"}
       </p>
     </div>
   );

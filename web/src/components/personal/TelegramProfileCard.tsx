@@ -104,14 +104,14 @@ export function TelegramProfileCard() {
               description={
                 time
                   ? data.series
-                    ? "按已选的多次提醒日程发送。"
+                    ? undefined
                     : "到期前 " +
                       time.lead_days +
                       " 天内，北京时间 " +
                       hour(time.hour) +
                       " 至 " +
                       hour(time.end_hour) +
-                      " 私聊提醒一次。"
+                      " 提醒一次"
                   : "提醒已暂停，仍可退订。"
               }
             />
@@ -126,8 +126,7 @@ export function TelegramProfileCard() {
                 "，北京时间 " +
                 hour(time.hour) +
                 " 至 " +
-                hour(time.end_hour) +
-                " 内发送。"
+                hour(time.end_hour)
               }
               onChange={(series) =>
                 choose({ subscribed: true, series }, series ? "已切换为多次提醒" : "已切换为单次提醒")
@@ -141,7 +140,7 @@ export function TelegramProfileCard() {
               disabled={saving || loading}
               description={
                 data.announcements_available
-                  ? "在私聊接收管理员发送的站点公告。退订后仍可收到工单回复。"
+                  ? "退订后仍可收到工单回复"
                   : "站点通知已暂停，仍可退订。"
               }
               onChange={(announcements) =>
@@ -156,7 +155,7 @@ export function TelegramProfileCard() {
               disabled={saving || loading}
               description={
                 data.leaderboard_available
-                  ? "按累计获得的积分参与排名。其他读者只能看到匿名编号和累计积分。"
+                  ? "按累计积分排名，仅公开匿名编号和累计积分"
                   : "匿名积分榜已暂停，仍可退出。"
               }
               onChange={(leaderboard) =>
@@ -172,7 +171,7 @@ export function TelegramProfileCard() {
               description={
                 "每次续期 30 天，最多扣除 " +
                 data.auto_renew_limit +
-                " 分。关闭后如需重新开启，请到私聊中确认价格。"
+                " 分。重新开启需在私聊确认价格。"
               }
               onChange={() => choose({ auto_renew: false }, "已关闭到期自动续期")}
             />

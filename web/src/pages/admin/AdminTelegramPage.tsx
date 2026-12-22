@@ -289,17 +289,9 @@ export function AdminTelegramPage() {
                   <h2 className="break-all font-semibold">
                     {config.username ? "@" + config.username : "连接机器人"}
                   </h2>
-                  <p className="tg-note">
-                    {!config.configured
-                      ? "请使用 BotFather 创建的机器人。"
-                      : !config.running
-                        ? "已配置，当前不接收消息"
-                        : config.online
-                          ? "正在接收私聊消息"
-                          : config.retry_at
-                            ? "暂未连接，正在重试"
-                            : "正在连接…"}
-                  </p>
+                  {config.configured && config.running && !config.online && (
+                    <p className="tg-note">{config.retry_at ? "连接失败，正在重试" : "正在连接…"}</p>
+                  )}
                 </div>
               </div>
               {config.configured && !editing && (
@@ -364,10 +356,8 @@ export function AdminTelegramPage() {
                   }}
                 />
                 <div className="tg-line">
-                  <p className="tg-note">
-                    {config.configured ? "仅可更换同一机器人的令牌。" : "保存凭据后可自愿启动机器人。"}
-                  </p>
-                  <div className="flex flex-wrap gap-2">
+                  {config.configured && <p className="tg-note">仅可更换同一机器人的令牌</p>}
+                  <div className="ml-auto flex flex-wrap gap-2">
                     {editing && (
                       <GlassButton
                         type="button"
@@ -397,11 +387,7 @@ export function AdminTelegramPage() {
               <div className="tg-line tg-border">
                 <GlassSwitch
                   label="启动机器人"
-                  description={
-                    config.enabled
-                      ? "请先关闭强制绑定，再停止机器人。"
-                      : "接收私聊和处理订阅，不影响现有读者登录。"
-                  }
+                  description={config.enabled ? "停用前需关闭强制绑定" : undefined}
                   checked={config.running}
                   disabled={busy || config.enabled || (!ready && !config.running)}
                   onChange={(running) => void perform(running ? "start" : "stop")}
@@ -459,8 +445,8 @@ export function AdminTelegramPage() {
                 <div className="tg-line">
                   <p className="tg-note">
                     {config.new_users_only
-                      ? "强制绑定期间注册的读者必须绑定。其他未绑定读者可正常登录，网页会提醒绑定。"
-                      : "所有普通读者都须绑定 Telegram，未绑定时须先完成绑定才能登录。"}
+                      ? "仅在强制绑定期间注册的读者须绑定，其他读者仅收到提醒。"
+                      : "所有普通读者须绑定后登录。"}
                   </p>
                   <GlassButton
                     size="sm"
@@ -476,15 +462,11 @@ export function AdminTelegramPage() {
                 </div>
                 <p className="tg-note">
                   {targets && "受限制的读者还须加入" + targets + "。"}
-                  关闭后解除冻结并取消待删除任务，保留绑定记录。
+                  关闭后解冻账号、取消待删除任务，保留绑定。
                 </p>
               </>
             ) : (
-              <p className="tg-note">
-                {config.running
-                  ? "当前可自愿绑定。开启时可选择只要求新账号，或要求全部读者绑定。"
-                  : "先启动机器人。强制绑定会限制未绑定账号登录，可按需单独开启。"}
-              </p>
+              !config.running && <p className="tg-note">需先启动机器人</p>
             )}
             {targets && (
               <Link className="tg-link" to="/admin/telegram?tab=community">
@@ -567,16 +549,15 @@ export function AdminTelegramPage() {
                   checked={newOnly}
                   onChange={setNewOnly}
                   description={newOnly
-                    ? "强制绑定期间注册的账号须绑定。其他未绑定读者登录后仅收到网页提醒。"
-                    : "全部普通读者均须绑定，包括之前注册的账号。"}
+                    ? "仅限强制绑定期间注册的账号，其他读者只收到提醒。"
+                    : "含此前注册的所有普通读者。"}
                 />
                 <p>
                   <strong>{newOnly ? config.unbound_new : config.unbound} 个未绑定读者账号</strong>{" "}
-                  将处于冻结状态，退出所有设备并停止播放和下载。站点管理员不受影响。
+                  将被冻结，所有设备退出并停止播放和下载。站点管理员不受影响。
                 </p>
                 <p>
-                  读者向 @{config.username} 获取绑定码，在网页完成绑定并登录即可恢复。每个 Telegram
-                  账号只能绑定一个网站账号。
+                  从 @{config.username} 获取绑定码，在网页绑定后恢复。每个 Telegram 账号限绑一个网站账号。
                 </p>
                 {targets && (
                   <InfoCallout tone="warning">

@@ -71,7 +71,7 @@ function HaloMark() {
 function FormFailure() {
   return (
     <div className="space-y-4">
-      <p role="alert">表单加载失败，请检查网络后重新加载。</p>
+      <p role="alert">表单加载失败</p>
       <GlassButton variant="tinted" onClick={() => window.location.reload()}>
         重新加载
       </GlassButton>
@@ -89,7 +89,7 @@ function GraceRenewal() {
     <div className="space-y-5">
       <h1>账号已到期</h1>
       <p className="text-sm text-[var(--ink-secondary)]">
-        账号「{username}」仍在宽限期内，可使用续期码{membership?.enabled ? "或积分" : ""}恢复访问。
+        「{username}」仍在宽限期内，可用续期码{membership?.enabled ? "或积分" : ""}续期。
       </p>
       <ErrorBoundary fallback={<FormFailure />}>
         <RenewalCode
@@ -177,6 +177,12 @@ export function AuthPage() {
         ? "登录" + siteName
         : "登录书库";
 
+  const subtitle = recovering
+    ? "向管理员或 Telegram 机器人获取恢复码"
+    : binding
+      ? "已有账号无需邀请码"
+      : siteName.length > 9 ? siteName : null;
+
   function changeMode(next: AuthMode) {
     if (busy) return;
     report();
@@ -218,7 +224,7 @@ export function AuthPage() {
           if (!entry.code) return setError("重置链接不完整，请回到 Telegram 重新获取。");
           setMode("recover");
           setRecoverCode(entry.code);
-          setMessage("已填入 Telegram 一次性重置码。请核对用户名并设置新密码。");
+          setMessage("已填入一次性恢复码，请核对账号。");
           return;
         }
         if (!bot) return setError("本站暂未开启 Telegram 绑定，请直接登录。");
@@ -304,7 +310,7 @@ export function AuthPage() {
         if (required) requestAnimationFrame(() => document.getElementById("auth-telegram")?.focus());
         setError(
           reason.code === "TELEGRAM_BINDING_REQUIRED"
-            ? "此账号须先绑定 Telegram。获取绑定码后，点击「绑定并登录」即可继续。"
+            ? "请先绑定 Telegram 再登录"
             : describeError(reason),
         );
         return;
@@ -372,7 +378,7 @@ export function AuthPage() {
                       setTicket(undefined);
                       setInviteLink(undefined);
                       setMode("login");
-                      setMessage("账号已创建，请使用刚设置的密码登录。");
+                      setMessage("账号已创建，请登录");
                     }}
                   />
                 </Suspense>
@@ -382,15 +388,7 @@ export function AuthPage() {
                 <h1 ref={heading} tabIndex={-1}>
                   {title}
                 </h1>
-                <p className="auth-subtitle">
-                  {recovering
-                    ? "使用管理员或 Telegram 机器人提供的一次性恢复码。"
-                    : binding
-                      ? "使用已有网站账号绑定并登录，无需邀请码"
-                      : siteName.length > 9
-                        ? siteName
-                        : "同步收听进度、书签和收藏"}
-                </p>
+                {subtitle && <p className="auth-subtitle">{subtitle}</p>}
                 {message && (
                   <p role="status" className="mb-4 flex items-start gap-2 text-sm text-[var(--positive)]">
                     <CheckCircle2 size={17} className="mt-0.5" />
@@ -414,7 +412,7 @@ export function AuthPage() {
                         spellCheck={false}
                         enterKeyHint="next"
                         maxLength={256}
-                        placeholder="请输入账号"
+                        placeholder="账号"
                         readOnly={busy}
                         value={username}
                         onChange={(e) => setUsername(e.target.value)}
@@ -429,7 +427,7 @@ export function AuthPage() {
                       type="password"
                       autoComplete="off"
                       required
-                      placeholder="输入一次性恢复码"
+                      placeholder="一次性恢复码"
                       value={recoverCode}
                       onChange={(e) => setRecoverCode(e.target.value)}
                     />
@@ -451,7 +449,7 @@ export function AuthPage() {
                         spellCheck={false}
                         maxLength={2048}
                         minLength={recovering ? 9 : 1}
-                        placeholder={recovering ? "至少 9 个字符" : "请输入密码"}
+                        placeholder={recovering ? "至少 9 个字符" : "密码"}
                         readOnly={busy}
                         value={password}
                         onChange={(e) => setPassword(e.target.value)}
@@ -472,7 +470,7 @@ export function AuthPage() {
                   )}
                   {binding && (
                     <p className="text-xs leading-relaxed text-[var(--ink-secondary)]">
-                      绑定码 10 分钟内有效，仅限本人使用。请勿向机器人发送密码。
+                      绑定码仅限本人，10 分钟有效。勿向机器人发送密码。
                     </p>
                   )}
                   {error && (
@@ -529,7 +527,7 @@ export function AuthPage() {
                 </button>
               ) : canRegister ? (
                 <>
-                  {bot && site?.telegram_registration !== false ? (
+                  {bot && site?.telegram_registration !== false && (
                     <a
                       className="auth-link"
                       target="_blank"
@@ -538,11 +536,9 @@ export function AuthPage() {
                     >
                       Telegram 注册
                     </a>
-                  ) : (
-                    <span>还没有账号？</span>
                   )}
                   <button disabled={busy} className="auth-link" onClick={() => changeMode("register")}>
-                    {bot ? "网页注册" : inviteRequired ? "使用邀请码注册" : "创建新账号"}
+                    {bot ? "网页注册" : inviteRequired ? "邀请注册" : "注册账号"}
                   </button>
                 </>
               ) : registrationMode === "unavailable" ? (

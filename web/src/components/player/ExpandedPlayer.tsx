@@ -601,9 +601,7 @@ function ListeningBookmarks({ player, close }: { player: Player; close: () => vo
       )}
       {error && <LoadError message={error} retry={reload} />}
       {data && !data.items.length && (
-        <p className="py-1 text-sm leading-relaxed text-[var(--ink-muted)]">
-          保存当前位置后，可以从这里跳回。
-        </p>
+        <p className="py-1 text-sm text-[var(--ink-muted)]">暂无书签</p>
       )}
       <ul className="bookmark-jumps">
         {data?.items.map((mark) => {

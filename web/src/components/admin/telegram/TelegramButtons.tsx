@@ -125,15 +125,14 @@ export function TelegramButtons({ menu, context, change }: Props) {
             );
           })}
         </div>
-        <p className="tg-small">只调整读者功能开关，保留注册、绑定、公告和自定义内容。</p>
+        <p className="tg-small">保留注册、绑定、公告和自定义内容</p>
         {pointsOff && (
           <div className="tg-soft tg-small">
-            积分或相应奖励未开放，相关按钮会自动隐藏。可先保存菜单，再到
+            未开放的积分功能会自动隐藏。
             <Link target="_blank" className="tg-inline-link" to="/admin/points">
-              积分与会员
+              设置积分
               <ArrowUpRight size={13} aria-hidden />
             </Link>
-            配置。
           </div>
         )}
       </GlassCard>
@@ -149,7 +148,7 @@ export function TelegramButtons({ menu, context, change }: Props) {
             </div>
             {group.map((b, i) => {
               const id = b.id;
-              const [title, description] = features[id];
+              const title = features[id];
               const Icon = icons[id];
               const issue = reason(id, context);
               const expanded = open === id;
@@ -175,11 +174,9 @@ export function TelegramButtons({ menu, context, change }: Props) {
                           {b.label !== title && <span className="tg-custom-label">{b.label}</span>}
                           {b.enabled && issue && <GlassBadge tone="warning">{issue}</GlassBadge>}
                         </span>
-                        <span className="tg-small">
-                          {id === "checkin" && context.checkin_challenge
-                            ? "已启用人机验证，读者需到网页签到。"
-                            : description}
-                        </span>
+                        {id === "checkin" && context.checkin_challenge && (
+                          <span className="tg-small">已开启人机验证，需在网页签到</span>
+                        )}
                       </span>
                       <ChevronDown aria-hidden className="tg-chevron" size={16} />
                     </button>
@@ -255,17 +252,16 @@ export function TelegramButtons({ menu, context, change }: Props) {
                             ))}
                           </GlassSelect>
                           <p className="tg-small">
-                            需要至少三本可播放的书，且有可区分的作者或演播者。每题 10
-                            分钟内有效，每次只能作答一次。
+                            至少 3 本可播放的书，作者或演播者须可区分。每题 10 分钟，限答一次。
                           </p>
                         </>
                       )}
                       {id === "remind" && (
-                        <p className="tg-small">在「消息与提醒」中设置提前天数、发送时段和提醒文案。</p>
+                        <p className="tg-small">提醒时间和文案见「消息与提醒」</p>
                       )}
                       {id === "register" && (
                         <p className="tg-small">
-                          关闭会作废进行中的私聊注册。网页仍按站点规则注册，可使用绑定码。
+                          关闭将取消未完成的私聊注册，网页注册不受影响。
                         </p>
                       )}
                     </div>
@@ -330,7 +326,7 @@ function Plans({ menu, context, change }: Props) {
   return (
     <div className="tg-border space-y-2">
       <h3 className="text-sm font-medium">续期方案</h3>
-      <p className="tg-small">每档 1 至 3650 天，最多 6 档。价格与网站折扣同步。</p>
+      <p className="tg-small">每档 1–3650 天，最多 6 档，沿用站点折扣。</p>
       {plans.map((d, i) => (
         <div className="tg-plan" key={i}>
           <GlassInput
@@ -385,7 +381,7 @@ function CustomLinks({ menu, change }: Props) {
         <h2 className="tg-subtitle">自定义链接</h2>
         <span className="tg-small">{links.length} / 3</span>
       </div>
-      <p className="tg-small">把读者群、帮助中心等 HTTPS 链接放在菜单末尾。请勿包含密钥或个人信息。</p>
+      <p className="tg-small">仅限 HTTPS 链接，请勿包含密钥或个人信息。</p>
       {links.map((l, i) => {
         const title = "链接 " + (i + 1);
         return (

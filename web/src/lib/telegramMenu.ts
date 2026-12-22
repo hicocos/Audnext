@@ -1,19 +1,19 @@
 import type { PointsPolicy, RewardRules } from "./types";
 
 export const features = {
-  register: ["注册新账号", "私聊收集邀请码和用户名，密码留在网页设置。"],
-  bind: ["绑定已有账号", "在网站绑定页输入绑定码和当前密码，无需退出登录或填写邀请码。"],
-  account: ["我的账号", "查询会员到期时间、积分和设备额度。"],
-  checkin: ["每日签到", "按站点规则签到，跨端每天只领一次。"],
-  listening: ["听书任务", "查看今日进度，达标后领取网站积分。"],
-  renew: ["积分续期", "先确认方案与扣分，再延长会员期限。"],
-  report: ["听书周报", "统计近七天的时长、收听天数和连续天数。"],
-  discover: ["随机听一本", "在有播放权限的书库中抽一本，还能换一本。"],
-  quiz: ["猜书挑战", "根据作者或演播者猜书名，不影响积分。"],
-  remind: ["到期提醒", "由读者主动订阅，可随时退订。"],
-  feedback: ["消息与反馈", "打开网站的个人消息与反馈页。"],
-  help: ["公告与帮助", "未绑定和已绑定读者都能查看。"],
-  site: ["打开网站", "打开网站首页，按网站要求登录。"],
+  register: "注册新账号",
+  bind: "绑定已有账号",
+  account: "我的账号",
+  checkin: "每日签到",
+  listening: "听书任务",
+  renew: "积分续期",
+  report: "听书周报",
+  discover: "随机听一本",
+  quiz: "猜书挑战",
+  remind: "到期提醒",
+  feedback: "消息与反馈",
+  help: "公告与帮助",
+  site: "打开网站",
 } as const;
 
 export type Feature = keyof typeof features;
@@ -212,7 +212,7 @@ export function menuProblem(menu: TelegramMenu) {
   }
   for (const b of [...menu.buttons, ...menu.links]) {
     if (!clean(b.label) || [...b.label].length > 18 || b.label !== b.label.trim())
-      return ("id" in b ? features[b.id][0] : "自定义链接") + " · 按钮名需为 1 至 18 个字符，首尾不含空格。";
+      return ("id" in b ? features[b.id] : "自定义链接") + " · 按钮名需为 1 至 18 个字符，首尾不含空格。";
   }
   if (menu.links.some((l) => !validMenuLink(l.url))) return "请为每个链接填写有效的 HTTPS 网址。";
   if (

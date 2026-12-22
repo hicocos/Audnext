@@ -60,9 +60,9 @@ export function DownloadsPage() {
         </div>
         <p className="mt-2 text-sm leading-relaxed text-[var(--ink-muted)]">
           {site?.web_download === false
-            ? "本站未开放网页音频下载。"
-            : profile?.limits && <>同时可下载 {profile.limits.download_limit} 项。</>}
-          此标签页保留最近 30 条记录，已保存的文件请在浏览器下载列表中查看。
+            ? "网页下载已关闭 · "
+            : profile?.limits && <>最多同时下载 {profile.limits.download_limit} 项 · </>}
+          本标签页保留最近 30 条
         </p>
         {site?.web_download === false && !site.maintenance && site.media_notice && (
           <div className="mt-3 flex items-center gap-2 flex-wrap">
@@ -72,7 +72,6 @@ export function DownloadsPage() {
       </div>
       {!items.length ? (
         <EmptyState title="暂无下载记录" icon={<Download size={22} />}>
-          {site?.web_download !== false && <p>有下载权限的书目可在详情页选择音轨下载。</p>}
           <Link to="/reader/catalog" className="glass-button button-subtle button-md">
             浏览书架
             <ArrowRight size={15} />
@@ -140,8 +139,7 @@ export function DownloadsPage() {
                         setItems(forgetDownload(identity, row));
                       }}
                     >
-                      从当前标签页删除《{row.title}》第 {row.index + 1} 轨的请求记录？
-                      文件仍保存在设备上，已占用的下载名额会按原计划释放。
+                      删除《{row.title}》第 {row.index + 1} 轨的下载记录？文件保留，名额照常释放。
                     </RemoveRecords>
                   )}
                 </div>
@@ -155,7 +153,7 @@ export function DownloadsPage() {
           <div className="min-w-40 flex-1">
             <h2 className="font-semibold">本设备的进度草稿</h2>
             <p className="mt-1 text-sm text-[var(--ink-secondary)]">
-              有 {drafts.length} 条本地记录，可导出为 JSON 存档。
+              {drafts.length} 条 · JSON 格式
             </p>
           </div>
           <GlassButton
@@ -185,8 +183,7 @@ export function DownloadsPage() {
         }
       >
         <p className="text-sm leading-relaxed">
-          请确认本设备上《{releasing?.title}
-          》此版本的所有音轨都已下载完毕。释放名额会保留已下载的文件，之后重新下载时会再次申请名额。
+          请确认本机已下载《{releasing?.title}》此版本的全部音轨。文件保留，重新下载需再申请名额。
         </p>
       </GlassModal>
       <GlassModal
@@ -210,7 +207,7 @@ export function DownloadsPage() {
           </>
         }
       >
-        <p>这只会移除当前标签页里的请求记录，已下载的文件会保留。</p>
+        <p>仅清空当前标签页的记录，已下载文件保留。</p>
       </GlassModal>
     </div>
   );

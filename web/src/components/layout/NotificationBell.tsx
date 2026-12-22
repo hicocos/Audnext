@@ -131,7 +131,7 @@ export function NotificationBell() {
                 !error && (
                   <div className="notice-empty" role="status">
                     <MailOpen size={24} aria-hidden="true" />
-                    {loading && !data ? "正在读取消息…" : "暂无消息，收到反馈回复后会在这里提醒你。"}
+                    {loading && !data ? "正在读取消息…" : "暂无消息"}
                   </div>
                 )
               )}

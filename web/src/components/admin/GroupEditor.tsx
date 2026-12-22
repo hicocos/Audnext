@@ -142,7 +142,7 @@ export function GroupEditor({ initial, template, all, libraries, start = "librar
     } catch (e) {
       if (e instanceof ApiError && (e.code === "REVISION_MISMATCH" || e.status === 404)) {
         setConflict(true);
-        fail("角色组、书库或限额已变化，本次未保存。请关闭后重新打开，核对最新设置。");
+        fail("角色组、书库或限额已更新，未保存。请重新打开核对。");
       } else fail(describeError(e));
     } finally {
       setBusy(false);
@@ -197,7 +197,6 @@ export function GroupEditor({ initial, template, all, libraries, start = "librar
               autoComplete="off"
               maxLength={64}
               required
-              placeholder="例如 VIP 听书组"
               value={name}
               onChange={(e) => setName(e.target.value)}
             />
@@ -228,7 +227,7 @@ export function GroupEditor({ initial, template, all, libraries, start = "librar
           {tab === "libraries" ? (
             <fieldset disabled={busy} className="role-pane">
               {protectedGroup && (
-                <p className="role-hint">开启书库后，成员可浏览和收听。关闭仅撤回本组授予的权限。</p>
+                <p className="role-hint">开启即授权浏览和收听，关闭仅撤回本组授权。</p>
               )}
               <GroupLibraries
                 libraries={available}
@@ -239,18 +238,14 @@ export function GroupEditor({ initial, template, all, libraries, start = "librar
               {needsLibrary ? (
                 <InfoCallout tone="warning">本组用于开放注册，请保留至少一座书库。</InfoCallout>
               ) : !grants.length ? (
-                <InfoCallout>目前只设置使用限额。新读者加入本组后暂时无法浏览或收听书籍。</InfoCallout>
+                <InfoCallout>本组仅设限额，新读者无书库权限。</InfoCallout>
               ) : !eligible ? (
                 <InfoCallout tone="warning">
-                  包含编辑、发布或管理权限，请手动添加成员。此组不能通过邀请码加入。
+                  含运营权限，仅支持手动添加成员。
                 </InfoCallout>
               ) : grants.some((g) => g.download) ? (
-                <InfoCallout>本组可邀请注册，受邀读者也会获得已开启的书库下载权限。</InfoCallout>
-              ) : (
-                !protectedGroup && (
-                  <p className="role-hint">本组可通过邀请码加入。个人和其他组的书库权限会保留。</p>
-                )
-              )}
+                <InfoCallout>受邀读者也将获得本组的下载权限。</InfoCallout>
+              ) : null}
               {!!changes.length && !!initial?.pending_invites && (
                 <InfoCallout tone="warning">
                   保存权限更改后，本组 {initial.pending_invites} 个未用完的邀请码将失效。
@@ -262,7 +257,7 @@ export function GroupEditor({ initial, template, all, libraries, start = "librar
               <div className="limit-description">
                 <p>
                   {initial?.is_default ? "未入组账号沿用本组限额。" : ""}
-                  加入多个组时，各项取最高值。下载限额不会授予下载权限。
+                  多组限额逐项取最高值。下载权限需单独授权。
                 </p>
                 {!!sources.length && (
                   <GlassButton size="sm" variant="subtle" disabled={busy} onClick={() => setCopy(true)}>

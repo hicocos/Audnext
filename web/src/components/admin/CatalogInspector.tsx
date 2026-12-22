@@ -334,7 +334,7 @@ export function CatalogInspector({
             <form hidden={!fieldsOpen} id={fieldsId} onSubmit={metadata} className="space-y-4">
               {book.can_edit && (
                 <p className="text-sm leading-relaxed text-[var(--ink-secondary)]">
-                  编辑后将锁定该字段，扫描时保留人工修改。解锁可恢复来源值。多个作者、标签等请每行填写一项。
+                  编辑后锁定，解锁恢复来源值。作者、标签等每行一项。
                 </p>
               )}
               {Object.entries(fieldLabels).map(([key, label]) => {
@@ -435,7 +435,7 @@ export function CatalogInspector({
             <option value="aac-mp4">AAC · MP4 音频</option>
           </GlassSelect>
           <p className="text-sm leading-6 text-[var(--ink-secondary)]">
-            提前生成播放缓存可以减少首次播放的等待时间。任务会占用转码队列和磁盘空间，保留原始音频。
+            预生成会占用转码队列和磁盘空间，原始音频保留。
           </p>
         </div>
       </GlassModal>
@@ -463,7 +463,7 @@ export function CatalogInspector({
           {confirm === "remove"
             ? "移出《" +
               book.title +
-              "》后，读者将看不到这本书。原始音频与收听记录会保留。日后可以恢复为草稿。"
+              "》后，读者不可见。原始音频和收听记录保留，可恢复为草稿。"
             : "关闭后将丢失本次尚未保存的内容。"}
         </p>
       </GlassModal>

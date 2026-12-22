@@ -323,16 +323,14 @@ function Form({
   return (
     <>
       <h1>{registration ? "完成注册" : required ? "邀请注册" : "创建账号"}</h1>
-      <p className="auth-subtitle">
-        {registration
-          ? registration.invited
-            ? "邀请码已验证，注册后自动绑定 Telegram。"
-            : "注册后自动绑定当前 Telegram 账号。"
-          : "用户名和密码至少 6 个字符，不能包含中文"}
-      </p>
+      {registration && (
+        <p className="auth-subtitle">
+          {registration.invited && "邀请码已验证，"}注册后自动绑定当前 Telegram 账号
+        </p>
+      )}
       <form className="auth-form" onSubmit={submit}>
         <div className="auth-field">
-          <label htmlFor="auth-name">用户名</label>
+          <label htmlFor="auth-name">用户名{!registration && "（不区分大小写）"}</label>
           <input
             ref={nameField}
             className="px-3.5"
@@ -346,7 +344,7 @@ function Form({
             enterKeyHint="next"
             minLength={6}
             maxLength={256}
-            placeholder="不区分大小写"
+            placeholder="至少 6 位，不含中文"
             value={username}
             readOnly={busy || !!registration}
             onChange={(event) => {
@@ -364,7 +362,7 @@ function Form({
           autoComplete="new-password"
           minLength={6}
           maxLength={2048}
-          placeholder={registration ? "至少 6 个字符，不能含中文" : "至少 6 个字符"}
+          placeholder="至少 6 位，不含中文"
           readOnly={busy}
           value={password}
           onChange={(event) => {
@@ -465,7 +463,7 @@ function Form({
               setError("");
             }}
           >
-            {optIn ? "取消绑定 Telegram" : "同时绑定 Telegram（可选）"}
+            {optIn ? "取消绑定 Telegram" : "绑定 Telegram（可选）"}
           </button>
         )}
         {needsCode && bot && (
@@ -531,7 +529,7 @@ function Form({
               </div>
               {waiting > 0 && resend?.sent && (
                 <p role="status" className="text-xs text-[var(--auth-muted)]">
-                  验证码已发送，15 分钟内有效
+                  验证码已发送，15 分钟有效
                 </p>
               )}
             </div>

@@ -130,7 +130,7 @@ export function AdminSettingsPage() {
         try {
           setLatest(await accountRequest<AdminRules>(path));
         } catch {
-          setError("站点规则有更新。暂时无法读取最新版本，请刷新核对，草稿会保留。");
+          setError("站点规则已更新，请刷新核对。草稿已保留。");
         }
       } else {
         setError(describeError(e));
@@ -233,7 +233,7 @@ export function AdminSettingsPage() {
                   <ScanAutomationButton />
                   <GlassSwitch
                     label="从书名目录拆分副标题"
-                    description="下次扫描按「书名 - 副标题」拆分，适用于所有书库。"
+                    description="所有书库下次扫描按「书名 - 副标题」拆分"
                     checked={rules.scanner_parse_subtitle}
                     disabled={busy}
                     onChange={(value) => field("scanner_parse_subtitle", value)}
@@ -260,7 +260,7 @@ export function AdminSettingsPage() {
                       value={rules.default_group_id}
                       onChange={(event) => field("default_group_id", event.target.value)}
                       disabled={scope.loading || !!scope.error}
-                      hint="邀请注册使用邀请码指定的组。"
+                      hint="邀请注册按邀请码分组"
                     >
                       {!labels.has(rules.default_group_id) && (
                         <option value={rules.default_group_id} disabled>
@@ -284,7 +284,7 @@ export function AdminSettingsPage() {
                   )}
                   <GlassSwitch
                     label="开启全站维护模式"
-                    description="维护期间暂停新账号注册、音频播放和原始文件下载。"
+                    description="暂停注册、播放和下载"
                     disabled={busy}
                     checked={rules.maintenance}
                     onChange={(value) => field("maintenance", value)}

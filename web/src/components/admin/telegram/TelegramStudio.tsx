@@ -80,14 +80,14 @@ export function TelegramStudio({
             </GlassBadge>
             <p className="tg-small">
               {config.running
-                ? "保存后旧菜单失效，下一次操作会载入新菜单。"
-                : "可先编辑和保存。启动机器人后，读者才会看到菜单。"}
+                ? "保存后旧菜单失效，下次操作时更新。"
+                : "启动机器人后菜单生效"}
             </p>
           </div>
         </aside>
       </div>
       <div className="tg-line px-1">
-        <span className="tg-small">服务、菜单、文案和提醒一起保存。保存不会改变强制绑定状态。</span>
+        <span className="tg-small">一并保存服务、菜单、文案和提醒，不影响强制绑定。</span>
         <GlassButton size="sm" disabled={busy} variant="ghost" onClick={() => setRestore(true)}>
           <RotateCcw size={14} />
           恢复全部默认
@@ -100,12 +100,12 @@ export function TelegramStudio({
           </p>
         )}
         {dirty && config.running && wasOpen("register") && !isOpen("register") && (
-          <p className="tg-small w-full">保存会取消尚未完成的私聊注册，已有账号的绑定码仍然有效。</p>
+          <p className="tg-small w-full">保存将取消未完成的私聊注册，已有绑定码仍有效。</p>
         )}
         {dirty && config.running && !wasOpen("remind") && isOpen("remind") && config.subscribed > 0 && (
           <p className="tg-small w-full">保存会恢复 {config.subscribed} 位读者的提醒订阅。</p>
         )}
-        <span className="tg-small mr-auto tg-save-text">{dirty ? "有未保存的修改" : "与已保存设置一致"}</span>
+        <span className="tg-small mr-auto tg-save-text">{dirty ? "有未保存的修改" : "已保存"}</span>
         <GlassButton size="sm" className="tg-mobile-preview" onClick={() => show(true)}>
           <Eye size={15} />
           预览
@@ -150,7 +150,7 @@ export function TelegramStudio({
         }
       >
         <p className="tg-note">
-          服务、按钮、链接、消息和提醒将恢复为默认值。保存后生效，账号绑定和令牌会保留。
+          保存后重置服务、按钮、链接、消息和提醒，保留账号绑定和令牌。
         </p>
       </GlassModal>
     </>

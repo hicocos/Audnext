@@ -122,7 +122,7 @@ export function AdminMailPage() {
     event.preventDefault();
     if (!smtp || smtpBusy || !smtpDirty || filterError) return;
     if (smtp.enabled && smtp.auth && (clearPass || (!smtpPass && !smtp.password_set))) {
-      setLastSmtpError("启用邮件服务并使用账号认证时，请填写授权码或保留已有授权码。");
+      setLastSmtpError("账号认证需填写或保留授权码。");
       return;
     }
     if (
@@ -163,7 +163,7 @@ export function AdminMailPage() {
     setLastSmtpError(null);
     try {
       await accountRequest("/admin/smtp/test", "POST", { to: testTo.trim() });
-      notify(`测试邮件已交由 SMTP 服务器投递至 ${testTo.trim()}，请检查收件箱`, "success");
+      notify(`测试邮件已交给 SMTP 服务器，收件人 ${testTo.trim()}`, "success");
       setTestTo("");
     } catch (error) {
       const msg = explainSmtpError(error);
@@ -553,7 +553,7 @@ export function AdminMailPage() {
 
               {(activeTemplate.kind === "verify" || activeTemplate.kind === "signup") && (
                 <InfoCallout>
-                  验证邮件正文中必须包含 <code>{"{{code}}"}</code>，发送时会替换为一次性验证码。
+                  正文须包含验证码占位符 <code>{"{{code}}"}</code>
                 </InfoCallout>
               )}
 
@@ -702,7 +702,7 @@ export function AdminMailPage() {
         }
       >
         <p className="text-sm leading-7">
-          「{activeTemplate?.label}」将恢复为系统默认标题和正文，本次草稿会清除。
+          「{activeTemplate?.label}」将恢复默认标题和正文，草稿会清除。
         </p>
       </GlassModal>
     </div>

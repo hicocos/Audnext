@@ -246,24 +246,21 @@ function Management({ kind }: { kind: CodeKind }) {
               <span className="code-emblem">
                 <Icon size={21} />
               </span>
-              <span>
-                <b>{kindLabels[type]}</b>
-                <small>{type === "invite" ? "注册新账号并授予角色组" : "为已有读者延长会员期限"}</small>
-              </span>
+              <b>{kindLabels[type]}</b>
             </button>
           );
         })}
       </div>
       {invitation && (site?.maintenance || site?.registration === "closed") && (
         <InfoCallout tone="warning">
-          站点当前暂停注册，邀请码暂时无法使用。
+          注册已暂停，邀请码暂不可用。
           <Link to="/admin/settings?tab=access" className="underline">
             注册设置
           </Link>
         </InfoCallout>
       )}
       {!invitation && site?.maintenance && (
-        <InfoCallout tone="warning">站点维护中，读者暂时无法兑换续期码。</InfoCallout>
+        <InfoCallout tone="warning">维护中，续期码暂不可用。</InfoCallout>
       )}
       <GlassCard padding="none" className="code-ledger">
         <div className="code-tools">
@@ -447,14 +444,7 @@ function Management({ kind }: { kind: CodeKind }) {
           {data && !shown.length && (
             <div className="code-empty">
               <span className="code-emblem">{empty ? <Search size={24} /> : <Ticket size={24} />}</span>
-              <h2>{empty ? "没有符合条件的记录" : "还没有生成" + name}</h2>
-              <p>
-                {empty
-                  ? "换个关键词，或清除当前筛选。"
-                  : invitation
-                    ? "选择角色组，设置新读者的会员期限，再分享邀请码或注册链接。"
-                    : "设置延长天数，将续期码发给已有读者。网页兑换无需启用 Telegram。"}
-              </p>
+              <h2>{empty ? "未找到匹配的记录" : "暂无" + name}</h2>
               <GlassButton size="sm" variant="subtle" onClick={empty ? reset : issue}>
                 {empty ? "清除筛选" : "生成第一批"}
               </GlassButton>
@@ -486,7 +476,7 @@ function Management({ kind }: { kind: CodeKind }) {
       </GlassCard>
       {!invitation && (
         <p className="code-muted">
-          读者可以在「我的 → 账户概览」兑换，到期后 7 天内也可在登录页续期。
+          「我的 → 账户概览」可兑换，到期后 7 天内可在登录页续期。
           <Link to="/admin/telegram?tab=services" className="underline">
             设置 Telegram 私聊兑换
           </Link>

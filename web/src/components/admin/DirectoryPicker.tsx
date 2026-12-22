@@ -103,7 +103,6 @@ export function DirectoryPicker({
             label="书库名称"
             value={name}
             onChange={(e) => setName(e.target.value)}
-            placeholder="例如 历史与人文"
             maxLength={256}
             autoComplete="off"
           />
@@ -112,7 +111,7 @@ export function DirectoryPicker({
           <GlassSwitch label="允许默认角色组浏览和收听" checked={share} onChange={setShare} disabled={busy} />
         )}
         <p className="text-sm leading-relaxed text-[var(--ink-secondary)]">
-          请选择服务器上的音频目录。扫描会包含其下的子目录。
+          扫描包含所有子目录
         </p>
         <div className="browser-path">
           <HardDrive size={19} className="shrink-0" />
@@ -241,9 +240,9 @@ export function DirectoryPicker({
               {confirm.absolute_path}
             </p>
             <InfoCallout tone="warning">
-              绑定后，后台会定期扫描此目录和子目录。
+              定期扫描此目录及子目录。
               {library?.review_new_items ? "新书需审核后发布。" : "新书默认自动发布。"}
-              关联书目后不能直接解绑。
+              关联书目后无法直接解绑。
             </InfoCallout>
           </div>
         </GlassModal>

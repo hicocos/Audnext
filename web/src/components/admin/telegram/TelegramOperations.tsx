@@ -145,7 +145,7 @@ export function TelegramOperations({ config, dirty }: { config: TelegramSettings
   );
   return (
     <div className="space-y-4">
-      {dirty && <InfoCallout>此处按已保存的设置执行，尚未保存的修改不会生效。</InfoCallout>}
+      {dirty && <InfoCallout>仅使用已保存的设置</InfoCallout>}
       <div className="tg-line">
         <GlassTabs
           ariaLabel="运营工具"
@@ -187,8 +187,7 @@ export function TelegramOperations({ config, dirty }: { config: TelegramSettings
               </div>
             </div>
             <p className="tg-note">
-              读者在个人中心选择「求有声书」，或私聊发送 /request。授权后，机器人会把新工单发到你的私聊。发送
-              /admin 可查看队列。
+              授权后通过私聊接收新工单，发送 /admin 查看队列。
             </p>
           </GlassCard>
           <GlassCard className="space-y-4">
@@ -197,7 +196,7 @@ export function TelegramOperations({ config, dirty }: { config: TelegramSettings
               我的工单权限
             </h2>
             {(!services.requests || !services.ticket_admin) && notice("请先开启求书和私聊工单管理。")}
-            {!config.running && <p className="tg-note">机器人已停止。启动后可获取绑定码。</p>}
+            {!config.running && <p className="tg-note">启动机器人后可获取绑定码</p>}
             <TelegramPairing
               status={pairing}
               operator
@@ -236,8 +235,8 @@ export function TelegramOperations({ config, dirty }: { config: TelegramSettings
                   rows={5}
                   maxLength={1500}
                   onChange={(e) => write(e.target.value)}
-                  placeholder="填写要发给已订阅读者的通知…"
-                  hint="只发送给主动订阅且状态正常的读者。请勿填写令牌、密码或私人信息。"
+                  placeholder="通知内容"
+                  hint="仅发给状态正常的订阅读者。勿填令牌、密码或隐私信息。"
                 />
                 <div className="tg-line">
                   <p className="tg-small">{body.length} / 1500 · 预览不会发出私信</p>
@@ -257,7 +256,7 @@ export function TelegramOperations({ config, dirty }: { config: TelegramSettings
           </GlassCard>
           <GlassCard className="space-y-3">
             <h2 className="tg-subtitle">最近广播</h2>
-            {!data.broadcasts.length && <p className="tg-note">近 30 天没有发送过广播。</p>}
+            {!data.broadcasts.length && <p className="tg-note">近 30 天暂无广播</p>}
             {data.broadcasts.map((item) => (
               <div key={item.broadcast_id} className="tg-border space-y-1">
                 <div className="tg-line">
@@ -280,10 +279,7 @@ export function TelegramOperations({ config, dirty }: { config: TelegramSettings
           <h2 className="tg-subtitle">
             <Check size={18} />近 30 天投递记录
           </h2>
-          <p className="tg-small">
-            统计工单、公告、邀请奖励、到期提醒和自动续期回执。退订、权限变化或工单已更新时，过时消息会跳过。
-          </p>
-          <p className="tg-small">已开启积分自动续期的读者共 {data.auto_renewals} 人。</p>
+          <p className="tg-small">{data.auto_renewals} 人已开启积分自动续期</p>
           <div className="tg-counts">
             <div>
               排队中 <strong>{data.queue.pending}</strong>
@@ -361,7 +357,7 @@ export function TelegramOperations({ config, dirty }: { config: TelegramSettings
         <div className="space-y-3">
           {dialog?.kind === "retry" && (
             <p className="text-sm">
-              将再次尝试发送这条{kinds[dialog.item.kind]}消息。上次如果已送达，收件人可能重复收到。
+              重发{kinds[dialog.item.kind]}消息？如已送达，收件人会重复收到。
             </p>
           )}
           {dialog?.kind === "confirm" && (

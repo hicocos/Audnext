@@ -131,7 +131,7 @@ export function AuditCleanup({
               ))}
             </GlassSelect>
             <p className="text-sm leading-relaxed text-[var(--ink-secondary)]">
-              后台定期分批删除到期的日常记录。对应的个人安全记录也会过期，无需反复手动清理。
+              日常日志和对应的个人安全记录到期后自动清理。
             </p>
           </>
         ) : (
@@ -168,16 +168,16 @@ export function AuditCleanup({
             </GlassSelect>
             {preview?.count === 0 && (
               <p role="status" className="text-sm text-[var(--accent)]">
-                此范围内没有需要清理的日常日志。
+                暂无可清理的日常日志
               </p>
             )}
             <p className="text-sm leading-relaxed text-[var(--ink-secondary)]">
-              手动清理会从后台移除相应日志。个人安全记录保留到期，每批最多处理 10,000 条。
+              每批最多清理 10,000 条后台日志。个人安全记录保留至到期。
             </p>
           </>
         )}
         <InfoCallout title="重要日志保留 180 天">
-          账号和权限变更、站点设置、邀请码领取等记录受到保护。
+          包括账号与权限变更、站点设置、邀请码领取等记录。
         </InfoCallout>
         {error && (
           <p role="alert" className="text-sm text-[var(--danger)]">

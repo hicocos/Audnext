@@ -75,10 +75,10 @@ export function ListeningCard() {
             <div className="listening-plot">
               <div className="plot-track grid place-content-center" aria-hidden={pending || undefined}>
                 {data ? (
-                  <p className="text-sm text-[var(--ink-secondary)]">
-                    这段时间还没有收听记录。
+                  <p className="flex flex-wrap items-center justify-center gap-2 text-sm text-[var(--ink-secondary)]">
+                    暂无收听记录
                     <Link className="text-link" to="/reader/catalog">
-                      去书架选一本 <ChevronRight size={15} />
+                      浏览书架 <ChevronRight size={15} />
                     </Link>
                   </p>
                 ) : (

@@ -126,9 +126,6 @@ export function AdminGroupsPage() {
           </>
         }
       />
-      <p className="text-sm leading-relaxed text-[var(--ink-muted)]">
-        加入多个组时，书库权限合并，各项限额取最高值。个人授权会保留。
-      </p>
       {scope.error && (
         <InfoCallout tone="warning">
           {scope.error}{" "}
@@ -168,8 +165,8 @@ export function AdminGroupsPage() {
       {groups.data && !rows.length && (
         <GlassCard className="space-y-3 text-center">
           <UsersRound size={32} className="mx-auto mt-3 text-[var(--accent)]" />
-          <h2 className="font-semibold">{q || filter !== "all" ? "没有匹配的角色组" : "还没有角色组"}</h2>
-          {q || filter !== "all" ? (
+          <h2 className="font-semibold">{q || filter !== "all" ? "未找到匹配的角色组" : "暂无角色组"}</h2>
+          {(q || filter !== "all") && (
             <GlassButton
               size="sm"
               onClick={() => {
@@ -179,10 +176,6 @@ export function AdminGroupsPage() {
             >
               清除筛选
             </GlassButton>
-          ) : (
-            <p className="mx-auto max-w-md text-sm leading-relaxed text-[var(--ink-muted)]">
-              例如，先创建“家庭听书组”，添加书库并选择“听书”。再从账号列表选入成员，或通过邀请自动入组。
-            </p>
           )}
         </GlassCard>
       )}
@@ -248,10 +241,7 @@ export function AdminGroupsPage() {
                 </>
               ) : (
                 <div className="role-empty">
-                  <span>
-                    <b>尚未分配书库</b>
-                    <small>目前只提供使用限额</small>
-                  </span>
+                  <b>未分配书库</b>
                   <GlassButton
                     size="sm"
                     variant="subtle"
@@ -353,9 +343,9 @@ export function AdminGroupsPage() {
         >
           <p className="text-sm leading-relaxed">
             删除「{dialog.group.name}」后，{dialog.group.member_count}{" "}
-            名成员将失去该组的权限。账号、个人授权和其他组的权限会保留。
+            名成员将失去本组权限。账号及其他授权保留。
             {!!dialog.group.pending_invites &&
-              "该组还有 " + dialog.group.pending_invites + " 个未用完的邀请码，也将立即失效。"}
+              dialog.group.pending_invites + " 个未用完的邀请码将立即失效。"}
           </p>
         </GlassModal>
       )}

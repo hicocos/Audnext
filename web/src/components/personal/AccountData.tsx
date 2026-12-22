@@ -45,7 +45,7 @@ export function AccountData() {
           ) : (
             <>
               <p className="text-sm leading-relaxed text-[var(--ink-secondary)]">
-                申请由管理员审核。审核通过后，账户将无法恢复，收藏和收听进度也会被清除。
+                管理员审核通过后，账号、收藏和收听进度将永久删除。
               </p>
               <GlassSlideToConfirm label="向右滑动申请注销" onConfirm={closure} />
             </>

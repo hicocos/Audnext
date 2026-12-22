@@ -46,10 +46,11 @@
   right: 0.5rem;
 }
 @container (width >= 29rem) {
-  .geetest-profile {
+  .geetest-profile:has(> :nth-child(2)) {
     grid-template-columns: minmax(0, 1fr) auto;
   }
   .geetest-actions {
+    justify-self: end;
     grid-auto-columns: minmax(6rem, 1fr);
   }
 }

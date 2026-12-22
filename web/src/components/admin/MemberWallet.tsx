@@ -163,7 +163,7 @@ export function MemberWallet({
                         value={days}
                         onChange={(event) => setDays(event.target.value)}
                         required
-                        hint="从到期时间或当前时间中较晚的一个开始延长。"
+                        hint="未到期从到期日算起，已到期从现在算起"
                       />
                     ) : (
                       <>
@@ -182,7 +182,7 @@ export function MemberWallet({
                           onChange={(event) => setReason(event.target.value)}
                           maxLength={200}
                           required
-                          hint="会显示在读者的积分账单中。"
+                          hint="读者账单可见"
                         />
                       </>
                     )}

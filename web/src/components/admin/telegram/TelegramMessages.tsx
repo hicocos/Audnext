@@ -138,7 +138,7 @@ export function TelegramMessages({
         <GlassSwitch
           label="允许读者订阅"
           checked={enabled}
-          description={"当前 " + config.subscribed + " 人订阅。关闭后暂停发送，保留订阅记录。"}
+          description={config.subscribed + " 人已订阅，关闭后保留订阅记录"}
           onChange={(on) => {
             change(
               { ...menu, buttons: menu.buttons.map((b) => (b.id === "remind" ? { ...b, enabled: on } : b)) },
@@ -181,13 +181,12 @@ export function TelegramMessages({
           </GlassSelect>
         </div>
         <p className="tg-small">
-          按北京时间，在到期前 1 至 30
-          天内的所选时段提醒一次。仅限主动订阅的限时会员，长期会员和已停用账号不会收到提醒。
+          到期前 1–30 天按北京时间提醒一次，仅限已订阅且未停用的限时会员。
         </p>
         <div className="tg-border space-y-2">
           <h3 className="text-sm font-medium">可选的多次提醒</h3>
           <p className="tg-small">
-            读者单独选择后才会按这些时点接收提醒。留空时仅提供单次提醒，已选择多次的读者会恢复为单次。
+            读者自选。留空时所有订阅恢复为单次提醒。
           </p>
           <div className="flex flex-wrap gap-2">
             {[30, 14, 7, 3, 1, 0].map((day) => {

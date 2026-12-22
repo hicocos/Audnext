@@ -131,6 +131,9 @@
   outline: 0;
   text-wrap: balance;
 }
+.auth-card > h1:not(:has(+ .auth-subtitle)) {
+  margin-bottom: 1rem;
+}
 .auth-subtitle {
   margin: 0.25rem auto 1.45rem;
   color: var(--auth-muted);

@@ -356,7 +356,7 @@ export function TelegramPreview({
           ))}
         </div>
       </div>
-      <p className="tg-small">可点按体验。使用示例账号，不会发送消息或扣分。</p>
+      <p className="tg-small">预览使用示例账号，不发送消息或扣分。</p>
     </div>
   );
 }

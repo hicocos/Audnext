@@ -295,14 +295,8 @@
   font-size: clamp(1.2rem, 2.4vw, 1.7rem);
   font-weight: 680;
 }
-.listening-intro p {
-  margin: 0.625rem 0 1.4rem;
-  color: var(--ink-secondary);
-  font-size: 0.9375rem;
-  text-wrap: pretty;
-  line-height: 1.75;
-}
 .listening-intro a {
+  margin-top: 1.25rem;
   border-radius: 999px;
   min-height: 44px;
   padding-inline: 1.5rem;
@@ -321,11 +315,8 @@
   .listening-intro > div {
     padding: 1.5rem 1rem;
   }
-  .listening-intro p {
-    text-wrap: balance;
-    font-size: 0.875rem;
-    margin: 0.475rem auto 1rem;
-    max-width: 22em;
+  .listening-intro a {
+    margin-top: 1rem;
   }
 }
 
@@ -339,8 +330,8 @@
   .listening-intro > div {
     padding: 0.875rem 0.75rem;
   }
-  .listening-intro p {
-    margin: 0.25rem auto 0.625rem;
+  .listening-intro a {
+    margin-top: 0.625rem;
   }
 }
 .list-entries > li > .tile-row {

@@ -51,7 +51,7 @@ export function PendingProgress() {
         </p>
       ) : !row ? (
         <p className="text-sm text-[var(--ink-muted)]">
-          {trail.length ? "后面没有待处理的进度了" : "暂无需要确认的续播位置。"}
+          {trail.length ? "已无更多待确认进度" : "暂无待确认进度"}
         </p>
       ) : (
         <div className="space-y-4">

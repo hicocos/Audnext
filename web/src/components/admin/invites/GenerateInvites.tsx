@@ -96,15 +96,15 @@ function Generated({
             </div>
           ))}
           {!codes && !error && <p role="status">正在读取…</p>}
-          {codes?.length === 0 && <p role="status">本批暂无可用码，请查看本批记录。</p>}
+          {codes?.length === 0 && <p role="status">本批暂无可用码</p>}
         </div>
         {progress.generated > 8 && (
-          <p className="code-muted">仅显示前 8 个可用码。整批复制和导出包含所有可用码。</p>
+          <p className="code-muted">预览前 8 个，复制和导出包含全部可用码。</p>
         )}
         <div className="code-actions">
           <CopyCodes selection={{ kind, batch_id: progress.batch_id }} exportable />
         </div>
-        <p className="code-muted">请仅交给接收人。关闭后可在管理列表中再次复制可用码。</p>
+        <p className="code-muted">仅发给接收人，可在列表中再次复制。</p>
       </div>
     </GlassModal>
   );
@@ -241,9 +241,6 @@ export function GenerateInvites({ kind, groupId, resume, onClose, viewBatch, rel
     <GlassModal
       open
       title={progress ? "生成进度" : "生成" + name}
-      subtitle={
-        invitation ? "用于注册新读者，并授予选定角色组的权限" : "仅改变现有读者的会员期限，网页和私聊共用"
-      }
       onClose={close}
       footer={
         <>
@@ -318,7 +315,7 @@ export function GenerateInvites({ kind, groupId, resume, onClose, viewBatch, rel
                 )}
                 {group?.grants.length === 0 && (
                   <InfoCallout tone="warning">
-                    该组尚未分配书库。注册后读者仅加入此组，暂时无法浏览或收听书籍。
+                    该组未分配书库，新读者将无法浏览或收听。
                   </InfoCallout>
                 )}
                 {downloads.length > 0 && (
@@ -332,7 +329,7 @@ export function GenerateInvites({ kind, groupId, resume, onClose, viewBatch, rel
                   </InfoCallout>
                 )}
                 {groups.data?.some((g) => !canInviteToGroup(g)) && (
-                  <p className="code-muted">含编辑、发布或管理权限的组，请在角色组页面手动添加成员。</p>
+                  <p className="code-muted">含运营权限的组仅支持手动添加成员。</p>
                 )}
                 {groups.error && (
                   <InfoCallout tone="warning">
@@ -413,7 +410,7 @@ export function GenerateInvites({ kind, groupId, resume, onClose, viewBatch, rel
               )}
               {!invitation && permanent && (
                 <InfoCallout tone="warning">
-                  兑换后读者将长期有效，不再自动扣分续期。确认前请核对发放范围。
+                  兑换后转为长期会员，停止自动扣分续期。
                 </InfoCallout>
               )}
             </div>
@@ -426,7 +423,6 @@ export function GenerateInvites({ kind, groupId, resume, onClose, viewBatch, rel
                 value={limit}
                 required
                 onChange={(e) => setLimit(e.target.value)}
-                hint="默认每人只能兑换一次。"
               />
             )}
             <GlassInput
@@ -435,7 +431,6 @@ export function GenerateInvites({ kind, groupId, resume, onClose, viewBatch, rel
               value={note}
               autoComplete="off"
               onChange={(e) => setNote(e.target.value)}
-              placeholder="方便日后查找，例如春季活动"
             />
             <button className="code-more" type="button" aria-expanded={more} onClick={() => expand(!more)}>
               <Settings2 size={16} />
@@ -451,8 +446,8 @@ export function GenerateInvites({ kind, groupId, resume, onClose, viewBatch, rel
                   autoComplete="off"
                   hint={
                     invitation
-                      ? "仅供这一新用户名注册。指定后限生成一个单次码。"
-                      : "填写已有的限时读者用户名，仅限该账号使用。留空则不限账号。"
+                      ? "仅限指定用户名注册，限生成一个单次码"
+                      : "仅限指定的限时读者兑换，留空不限账号"
                   }
                 />
                 <GlassInput
@@ -460,7 +455,7 @@ export function GenerateInvites({ kind, groupId, resume, onClose, viewBatch, rel
                   type="datetime-local"
                   value={deadline}
                   onChange={(e) => setDeadline(e.target.value)}
-                  hint="按当前设备时区设置。留空表示不限兑换时间。"
+                  hint="按本机时区，留空不限时"
                 />
               </>
             )}

@@ -227,7 +227,7 @@ export function AdminPointsPage() {
                         {field("checkin_points")}
                         {field("streak_bonus")}
                       </div>
-                      <p className="points-help">连续签到每满 7 天再奖励一次，漏签后重新累计。</p>
+                      <p className="points-help">漏签后重新累计</p>
                     </section>
                     <section className="space-y-2">
                       <h3 className="points-subhead">
@@ -238,7 +238,7 @@ export function AdminPointsPage() {
                         {field("listen_points")}
                       </div>
                       {field("weekly_bonus")}
-                      <p className="points-help">按北京时间结算。每周领满 5 天加赠一次，填 0 可关闭对应任务。</p>
+                      <p className="points-help">按北京时间结算，奖励填 0 关闭对应任务</p>
                     </section>
                   </>
                 ) : (
@@ -257,7 +257,7 @@ export function AdminPointsPage() {
                         </div>
                       </div>
                     ))}
-                    <p className="points-help">减免 0–90%，仅限对应天数，折后积分向上取整。</p>
+                    <p className="points-help">减免 0–90%，仅限对应天数，积分向上取整</p>
                   </section>
                 )}
                 {invalid && (
@@ -295,7 +295,7 @@ export function AdminPointsPage() {
                 </div>
                 {!input.enabled && (
                   <p className="points-help">
-                    暂停后保留积分和账单，会员期限不变。
+                    暂停期间积分、账单和会员期限不变。
                   </p>
                 )}
               </form>
@@ -309,13 +309,9 @@ export function AdminPointsPage() {
                 <div className="points-estimate">
                   <span>一周最高可得</span>
                   <strong>{invalid ? "—" : formatPoints(maxWeek)} 分</strong>
-                  <p>
-                    {!invalid && maxWeek
-                      ? "单次最多可续 " +
-                        formatPoints(affordableDays({ ...next, enabled: true }, maxWeek)) +
-                        " 天"
-                      : "设置每日奖励后查看可续天数。"}
-                  </p>
+                  {!invalid && maxWeek > 0 && (
+                    <p>单次最多可续 {formatPoints(affordableDays({ ...next, enabled: true }, maxWeek))} 天</p>
+                  )}
                 </div>
                 <dl className="points-costs">
                   {plans.map((plan) => {

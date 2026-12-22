@@ -59,8 +59,8 @@ export function MessagesPanel() {
                 cleanup={{ path: "/me/notifications/cleanup", scope: { unread: unreadOnly } }}
                 onRemoved={refreshNotices}
               >
-                {unreadOnly ? "只删除未读消息，保留已读消息。" : "将删除所有已读及未读的站内消息。"}
-                包含未展开的消息，反馈内容和回复会保留。
+                {unreadOnly ? "删除全部未读消息。" : "删除全部已读和未读消息。"}
+                含未展开的消息，保留反馈和回复。
               </RemoveRecords>
             )}
             <RefreshButton
@@ -98,8 +98,8 @@ export function MessagesPanel() {
             {inbox.loading
               ? "正在加载…"
               : unreadOnly
-                ? "没有未读消息。"
-                : "暂无消息。管理员的反馈回复会在这里提醒你。"}
+                ? "暂无未读消息"
+                : "暂无消息"}
           </p>
         )}
         <ul className="divide-y divide-[var(--glass-border-subtle)]">
@@ -160,7 +160,7 @@ export function MessagesPanel() {
         {feed.error && <LoadError message={feed.error} retry={feed.reload} />}
         {!feed.rows.length && !feed.error && (
           <p role="status" className="text-sm text-[var(--ink-muted)]">
-            {feed.loading ? "正在加载…" : "还没有提交过反馈。"}
+            {feed.loading ? "正在加载…" : "暂无反馈"}
           </p>
         )}
         <ol className="divide-y divide-[var(--glass-border-subtle)]">
@@ -182,7 +182,7 @@ export function MessagesPanel() {
                   }}
                 >
                   <p className="mb-2 line-clamp-2 font-semibold">{row.message}</p>
-                  从我的反馈列表移除这条记录？后台仍可处理，有更新时会重新显示。已有站内消息将保留。
+                  移除这条反馈？后台仍可处理，更新后会重新显示。站内消息保留。
                 </RemoveRecords>
               </div>
             </li>

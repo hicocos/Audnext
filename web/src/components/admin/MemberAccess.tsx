@@ -16,13 +16,13 @@ import {
 import type { Library, Member } from "@/lib/types";
 import { GlassButton, GlassModal, GlassSelect, GlassSwitch, InfoCallout } from "@/components/glass";
 
-const options: { key: keyof Rights; label: string; help: string }[] = [
-  { key: "read", label: "浏览书库", help: "查看书目和封面。关闭时一并取消收听和下载权限。" },
-  { key: "play", label: "在线收听", help: "允许在已授权的设备上播放音频。" },
-  { key: "group", label: "加入下载组", help: "允许下载该书库的原始音频文件。" },
-  { key: "edit", label: "编辑书目", help: "调整书目信息，批量替换标签。" },
-  { key: "publish", label: "审核与发布", help: "管理书目的发布状态。" },
-  { key: "manage", label: "管理书库", help: "调整审核规则，执行扫描并处理媒体任务。" },
+const options: { key: keyof Rights; label: string; help?: string }[] = [
+  { key: "read", label: "浏览书库", help: "关闭后同时撤销个人收听和下载权限" },
+  { key: "play", label: "在线收听" },
+  { key: "group", label: "加入下载组", help: "可下载原始音频" },
+  { key: "edit", label: "编辑书目" },
+  { key: "publish", label: "审核与发布" },
+  { key: "manage", label: "管理书库", help: "含审核规则、扫描和媒体任务" },
 ];
 
 export function MemberAccess({
@@ -183,7 +183,7 @@ export function MemberAccess({
           {!!member.groups?.length && (
             <InfoCallout title={"当前权限 · " + describeRights(actual)}>
               已加入 {member.groups.map((g) => g.name).join("、")}
-              。下方仅修改个人授权，角色组仍可提供相同权限。
+              。仅修改个人授权，组权限保留。
               <button
                 type="button"
                 className="ml-1 underline"
@@ -196,7 +196,7 @@ export function MemberAccess({
           )}
           {member.disabled_at && (
             <InfoCallout tone="warning">
-              账号已停用。可以预先设置权限，恢复账号后才能使用。当前无法新增下载组成员。
+              账号恢复后授权生效，停用期间无法加入下载组。
             </InfoCallout>
           )}
           <div className="grid gap-3">
@@ -248,7 +248,7 @@ export function MemberAccess({
           </>
         }
       >
-        <p className="text-sm">当前书库的权限尚未保存，离开后本次修改会丢失。</p>
+        <p className="text-sm">离开后将丢失未保存的权限修改。</p>
       </GlassModal>
     </GlassModal>
   );

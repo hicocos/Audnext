@@ -120,7 +120,7 @@ export function CatalogBatch({
             <GlassTextarea
               label="新标签"
               placeholder="用顿号、逗号或换行分隔"
-              hint="新标签将替换所选书目的原有标签。留空会清空所有标签。"
+              hint="替换所选书目的全部标签，留空将清空。"
               value={input}
               disabled={loading}
               onChange={(event) => setInput(event.target.value)}

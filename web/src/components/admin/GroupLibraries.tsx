@@ -121,7 +121,7 @@ export function GroupLibraries({ libraries, grants, readerOnly, apply }: EditorP
         />
       )}
       {max && <InfoCallout tone="warning">已达到每组 {GROUP_LIBRARY_LIMIT} 座书库的上限。</InfoCallout>}
-      {!libraries.length && <p className="role-hint">还没有书库。可以先设置组名和限额，创建书库后再分配。</p>}
+      {!libraries.length && <p className="role-hint">暂无书库，可先设置限额。</p>}
       {!matching.length && !!libraries.length && <p className="role-hint">没有找到匹配的书库。</p>}
       {matching.map((lib) => {
         const grant = assigned.get(lib.library_id);
@@ -208,7 +208,7 @@ function BulkPermissions({
       open
       size="lg"
       title="批量设置书库权限"
-      subtitle="设置会加入草稿，保存角色组后生效"
+      subtitle="保存角色组后生效"
       onClose={close}
       footer={
         <>
@@ -241,9 +241,9 @@ function BulkPermissions({
           </button>
         </div>
         {remove ? (
-          <InfoCallout tone="warning">仅撤回本组对所选书库的授权，个人和其他组的授权保留。</InfoCallout>
+          <InfoCallout tone="warning">仅撤回本组授权，保留其他授权。</InfoCallout>
         ) : readerOnly ? (
-          <p className="role-hint">所选书库将同时开放浏览和收听。</p>
+          <p className="role-hint">所选书库将开放浏览和收听。</p>
         ) : (
           <div className="role-library">
             <PermissionChoices label="批量" rights={rights} change={setRights} />

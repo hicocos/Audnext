@@ -225,7 +225,7 @@ export function GroupMembers({
           <p>
             将 <b>{[...selected.values()].join("、")}</b> {adding ? "加入" : "移出"}「{group.name}」。
           </p>
-          <p>{adding ? "将获得以下书库权限。" : "仅撤回该组提供的权限，保留个人授权和其他组的权限。"}</p>
+          <p>{adding ? "将获得以下权限" : "仅撤回本组授权，保留其他授权。"}</p>
           {group.grants.length ? (
             group.grants.map((g) => (
               <p key={g.library_id} className="text-[var(--ink-secondary)]">

@@ -133,10 +133,10 @@ export function ChapterSkipControls({ itemId, title, close }: Props) {
       <div className="skip-hint" role="status">
         {error ||
           (!valid
-            ? "请输入 0–180 之间的整数秒数。"
+            ? "请输入 0–180 的整数秒数"
             : tooShort
-              ? "本集较短，将完整播放。"
-              : "设为 0 秒可关闭，设置随账号同步。")}
+              ? "本集较短，完整播放"
+              : "0 秒关闭 · 随账号同步")}
       </div>
       <div className="skip-actions">
         <GlassButton

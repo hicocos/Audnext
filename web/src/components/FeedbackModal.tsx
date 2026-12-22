@@ -60,7 +60,7 @@ export function FeedbackComposer({
         category,
         message: message.trim(),
       });
-      notify("反馈已提交，可在消息与反馈中查看回复", "success");
+      notify("反馈已提交", "success");
       setMessage("");
       onSent(row);
     } catch (e) {
@@ -92,19 +92,17 @@ export function FeedbackComposer({
           ))}
       </GlassSelect>
       <GlassTextarea
-        label={book ? "作品信息" : "详细说明"}
+        label={book ? "作品信息" : "问题或建议"}
         required
         readOnly={busy}
         maxLength={limit}
-        placeholder={
-          book ? "第一行填写书名，另起一行补充作者、演播者、版本或链接。" : "请描述遇到的问题或建议…"
-        }
+        placeholder={book ? "首行写书名，另起一行补充作者、演播者、版本或链接" : undefined}
         value={message}
         onChange={(e) => setMessage(e.target.value)}
       />
       {book && (
         <p className="text-sm text-[var(--ink-secondary)]">
-          可同时提交 3 张待处理工单。授权管理员可以在 Telegram 处理，请勿填写个人联系方式。
+          最多 3 张待处理工单。管理员可在 Telegram 查看，请勿留联系方式。
         </p>
       )}
       {error && (

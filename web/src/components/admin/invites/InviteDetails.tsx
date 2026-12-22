@@ -170,12 +170,12 @@ export function ConfirmChange({
             </p>
             <p>
               {action === "disable"
-                ? "这些码会立即暂停使用。启用后可继续使用剩余次数。"
+                ? "立即停用，重新启用后保留剩余次数。"
                 : action === "enable"
-                  ? "未过期的停用码将恢复使用，不会重置已使用次数。"
+                  ? "恢复未过期的码，保留已用次数。"
                   : action === "revoke"
-                    ? "剩余次数将永久失效，已经注册的账号和兑换过的期限不受影响。"
-                    : "仅删除从未使用的码，删除后无法恢复。已使用的码和核销记录会保留。"}
+                    ? "剩余次数永久失效。已注册账号和已兑换期限不受影响。"
+                    : "仅删除未使用的码，无法恢复。已用码和核销记录保留。"}
             </p>
             {preview.more && (
               <InfoCallout tone="warning">一次最多处理 10,000 个码，剩余记录可稍后继续处理。</InfoCallout>
@@ -273,7 +273,7 @@ export function InviteDetails({
                 </GlassButton>
               )}
               {(!single || row.suffix) && <CopyCodes selection={selection} exportable={!single} />}
-              {single && !row.suffix && <p className="code-muted">此历史码仅能用原码兑换，无法重新显示。</p>}
+              {single && !row.suffix && <p className="code-muted">历史码无法显示，需用原码兑换。</p>}
             </div>
           )}
           {error && <p role="alert">{error}</p>}

@@ -16,7 +16,7 @@
   display: flex;
   align-items: center;
   gap: 0.875rem;
-  padding: 1.1rem 1.25rem;
+  padding: 0.8rem 1.1rem;
   text-align: left;
   border: 1px solid var(--glass-border-subtle);
   background: var(--glass-bg-subtle);
@@ -32,7 +32,6 @@
   background: var(--accent-soft);
   color: var(--accent-strong);
 }
-.code-kinds small,
 .code-row small {
   display: block;
   font-size: 0.8rem;
@@ -247,7 +246,7 @@
   color: var(--ink-secondary);
 }
 .code-empty {
-  min-height: 15rem;
+  min-height: 12rem;
   display: grid;
   justify-items: center;
   align-content: center;
@@ -263,11 +262,6 @@
 .code-empty h2,
 .code-log h3 {
   font-weight: 600;
-}
-.code-empty p {
-  color: var(--ink-secondary);
-  font-size: 0.875rem;
-  max-width: 26rem;
 }
 .code-fields,
 .code-editor,
@@ -386,9 +380,6 @@
     padding: 0.85rem;
     gap: 0.6rem;
   }
-  .code-kinds small {
-    font-size: 0.75rem;
-  }
   .code-tools {
     padding: 1rem 1rem 0.75rem;
   }
@@ -463,28 +454,18 @@
 }
 @container codes (max-width:29rem) {
   .code-kinds > button {
-    align-items: flex-start;
-    position: relative;
     padding: 0.75rem 0.7rem;
   }
   .code-kinds .code-emblem {
     height: 1.6rem;
     width: 1.6rem;
     border-radius: 0.5rem;
-    position: absolute;
-    left: 0.7rem;
-    top: 0.65rem;
   }
   .code-kinds .code-emblem svg {
     width: 16px;
   }
   .code-kinds b {
-    padding-left: 2rem;
-    display: block;
     font-size: 0.9rem;
-  }
-  .code-kinds small {
-    margin-top: 0.55rem;
   }
   .code-tools .admin-search {
     flex-basis: 100%;

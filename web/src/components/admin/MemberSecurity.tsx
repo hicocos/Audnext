@@ -13,17 +13,17 @@ import { GlassButton, GlassModal, GlassSlideToConfirm, InfoCallout } from "@/com
 const actions = {
   unbind: {
     title: "解除 Telegram 绑定",
-    description: "请先核实账号归属。受强制绑定规则约束的账号会立即退出并冻结，完成新绑定后可恢复登录。",
+    description: "请核实账号归属。强制绑定的账号将退出并冻结，重新绑定后恢复。",
   },
   recovery: {
     title: "签发恢复码",
-    description: "先核实账号归属。签发后，之前的恢复码立即失效。新恢复码只显示一次，可供读者重设密码。",
+    description: "请核实账号归属。旧恢复码立即失效，新码仅显示一次。",
   },
-  devices: { title: "撤销全部设备", description: "此账号的所有设备都将退出，需要重新登录。" },
-  disable: { title: "停用账号", description: "此账号将立即退出所有设备，无法登录或访问书库。可以稍后恢复。" },
-  restore: { title: "恢复账号", description: "此账号将重新获得原有的书库权限，服务期限保持不变。" },
-  decline: { title: "驳回注销申请", description: "保留账号和个人数据，将本次注销申请标为已处理。" },
-  erase: { title: "批准注销", description: "永久清理此账号及其个人数据。此操作无法撤销。" },
+  devices: { title: "撤销全部设备", description: "所有设备将退出登录。" },
+  disable: { title: "停用账号", description: "所有设备将立即退出。恢复前无法登录或访问书库。" },
+  restore: { title: "恢复账号", description: "恢复原有书库权限，期限不变。" },
+  decline: { title: "驳回注销申请", description: "保留账号和个人数据，申请标为已处理。" },
+  erase: { title: "批准注销", description: "永久删除账号及个人数据，无法撤销。" },
 };
 type Action = keyof typeof actions;
 interface Reset {

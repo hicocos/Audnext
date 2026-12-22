@@ -188,16 +188,13 @@ function Catalog({ explorer: Explorer, scope }: CatalogProps & { scope: string }
               {loading && !data && <ShelfLoading count={12} />}
               {data && !data.items.length && (
                 <EmptyState
-                  title={q ? "没有找到匹配的书目" : "当前范围内暂无书目"}
+                  title={q || filters.length ? "未找到匹配的书目" : "暂无书目"}
                   icon={<Search size={22} />}
                 >
                   {filters.length > 0 ? (
                     <GlassButton onClick={clearFilters}>清空筛选</GlassButton>
                   ) : q ? (
-                    <>
-                      <p>可以试试更短的书名、作者或演播者姓名。</p>
-                      <GlassButton onClick={() => submit("")}>清空关键词</GlassButton>
-                    </>
+                    <GlassButton onClick={() => submit("")}>清空关键词</GlassButton>
                   ) : (
                     <GlassButton onClick={reload}>刷新书架</GlassButton>
                   )}

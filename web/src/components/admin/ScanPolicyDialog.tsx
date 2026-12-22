@@ -102,14 +102,13 @@ export function ScanPolicyDialog({
             value={draftMode}
             disabled={busy}
             onChange={(e) => setDraftMode(e.target.value)}
-            hint={draftMode === "full" ? "重新检查所有文件，耗时可能较长。" : "优先检查新增和发生变化的文件。"}
+            hint={draftMode === "full" ? "将检查所有文件，耗时较长" : undefined}
           >
             <option value="incremental">增量扫描</option>
             <option value="full">全量扫描</option>
           </GlassSelect>
           <GlassSwitch
             label="新书需要审核"
-            description="对这座书库持续生效。开启后，管理员审核通过才会发布新书。"
             checked={review}
             disabled={busy}
             onChange={setReview}
@@ -132,7 +131,7 @@ export function ScanPolicyDialog({
             </GlassButton>
           </div>
           <p className="text-xs leading-relaxed text-[var(--ink-secondary)]">
-            每个字段从上往下取值，人工编辑和 book.json 始终优先。目录已标明的作者和演播者不会被音频标签覆盖。下次扫描生效。
+            从上到下取值，下次扫描生效。人工编辑和 book.json 优先，音频标签不覆盖目录中的作者和演播者。
           </p>
           <ol className="divide-y divide-[var(--glass-border-subtle)]" aria-label="识别来源">
             {priority.map((source, i) => (

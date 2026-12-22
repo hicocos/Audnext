@@ -140,8 +140,8 @@ export function RenewalCode({ username, onRedeemed }: Props) {
                   }}
                   hint={
                     raw && !code
-                      ? "请填写 R- 开头的完整续期码。"
-                      : "由管理员发放。预览不会消耗次数，无需积分。"
+                      ? "请输入 R- 开头的完整续期码"
+                      : "预览不消耗次数或积分"
                   }
                 />
                 {username && (
@@ -177,8 +177,8 @@ export function RenewalCode({ username, onRedeemed }: Props) {
                   </strong>
                 </div>
                 <p className="text-sm leading-6 text-[var(--ink-secondary)]">
-                  将使用尾号 {code.slice(-4)} 的续期码 1 次，不扣积分。
-                  {username && "到期账号从确认时起计算，成功后请重新登录。"}请在{" "}
+                  尾号 {code.slice(-4)} 的续期码将消耗 1 次，不扣积分。
+                  {username && "从确认时起算，续期后请重新登录。"}请在{" "}
                   {formatFullDateTime(preview.valid_until)} 前确认。
                 </p>
               </>

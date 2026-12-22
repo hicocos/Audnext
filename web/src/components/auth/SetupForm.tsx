@@ -39,14 +39,13 @@ export function SetupForm({ onLoginNeeded }: { onLoginNeeded: (name: string, mes
     try {
       await login({ username, password, newlyRegistered: true });
     } catch {
-      onLoginNeeded(username, "管理员已创建，请使用刚设置的密码登录。");
+      onLoginNeeded(username, "管理员已创建，请登录。");
     }
   }
 
   return (
     <>
-      <h1>欢迎使用 Audnext</h1>
-      <p className="auth-subtitle">首次使用，先创建管理员账号</p>
+      <h1>创建管理员账号</h1>
       <form className="auth-form" onSubmit={submit}>
         <GlassInput
           label="站点名称"
@@ -82,7 +81,6 @@ export function SetupForm({ onLoginNeeded }: { onLoginNeeded: (name: string, mes
           name="confirm"
           type="password"
           autoComplete="new-password"
-          placeholder="请再输入一次密码"
           required
           readOnly={busy}
         />

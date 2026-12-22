@@ -74,7 +74,7 @@ export function AccountGroups({
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <p className="text-sm text-[var(--ink-secondary)]">成员同时获得各组和个人授权。</p>
+        <p className="text-sm text-[var(--ink-secondary)]">组权限与个人授权合并</p>
         {!dirty && (
           <Link className="text-link" to="/admin/groups">
             <UsersRound size={15} />
@@ -101,7 +101,7 @@ export function AccountGroups({
       )}
       {groups.data && !rows.length && (
         <p className="text-sm text-[var(--ink-muted)]">
-          {search ? "没有匹配的角色组" : "还没有角色组。可在「管理角色组」中创建并分配权限。"}
+          {search ? "没有匹配的角色组" : "暂无角色组"}
         </p>
       )}
       {rows.map((group) => {

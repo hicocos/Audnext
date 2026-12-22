@@ -333,14 +333,10 @@ export function ScanSettings({
             <div className="scan-empty">
               <FolderPlus size={27} strokeWidth={1.6} className="text-[var(--accent)]" />
               <div>
-                <h3 className="font-semibold">还没有绑定目录</h3>
-                <p>
-                  {canEdit
-                    ? "先把音频放到服务器的媒体目录，再选择要入库的文件夹。"
-                    : isAdmin
-                      ? "请先配置可读取的服务器媒体根目录 AB_SCAN_BASE_DIR。"
-                      : "请联系站点管理员为这座书库绑定目录。"}
-                </p>
+                <h3 className="font-semibold">未绑定目录</h3>
+                {!canEdit && (
+                  <p>{isAdmin ? "请配置可读取的 AB_SCAN_BASE_DIR" : "请联系管理员绑定目录"}</p>
+                )}
               </div>
             </div>
           )}
@@ -418,7 +414,7 @@ export function ScanSettings({
         </>
       ) : (
         <p className="text-sm leading-relaxed text-[var(--ink-secondary)]">
-          {isAdmin ? "新建书库并绑定服务器目录后，即可扫描入库。" : "当前账号没有管理书库目录的权限。"}
+          {isAdmin ? "暂无书库" : "无书库目录管理权限"}
         </p>
       )}
       {isAdmin && !close && <ScanAutomationButton active={roots.data?.automatic} onSaved={roots.reload} />}
@@ -447,7 +443,7 @@ export function ScanSettings({
           }
         >
           <p className="text-sm leading-relaxed">
-            「{library.name}」将不再扫描 {detach.path}。此操作不会删除服务器上的原文件。
+            「{library.name}」将不再扫描 {detach.path}。服务器原文件保留。
           </p>
         </GlassModal>
       )}

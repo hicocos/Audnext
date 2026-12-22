@@ -439,7 +439,7 @@ export function PluginInstaller({ source, listener, close, onInstalled, onOpen }
                     hint={
                       masked
                         ? "已隐藏路径和参数。检查时使用完整链接，点击显示可编辑。"
-                        : "使用公网 HTTPS 文件直链。支持带有效期的链接，不跟随跳转。"
+                        : "仅限公网 HTTPS 直链，支持限时链接，不跟随跳转。"
                     }
                   />
                   <div className="plugin-paste">
@@ -562,8 +562,8 @@ export function PluginInstaller({ source, listener, close, onInstalled, onOpen }
                   placeholder="64 位十六进制字符"
                   hint={
                     mode === "link"
-                      ? "也可在链接末尾加 #sha256=文件摘要。ZIP 请使用整包摘要。"
-                      : "先填摘要再选文件，可粘贴一行 sha256sum 结果。ZIP 请使用整包摘要。"
+                      ? "链接支持 #sha256=文件摘要，ZIP 用整包摘要。"
+                      : "选文件前可粘贴 sha256sum 结果，ZIP 用整包摘要。"
                   }
                   onChange={(e) => {
                     setHash(e.target.value);
@@ -573,8 +573,8 @@ export function PluginInstaller({ source, listener, close, onInstalled, onOpen }
               </details>
               <div className="glass-surface-subtle p-3 rounded-xl text-xs leading-relaxed text-[var(--ink-secondary)]">
                 {mode === "link"
-                  ? "检查时读取一次，本站不保存链接，也不会自动更新。"
-                  : "请勿上传包含密钥的 ZIP。只读取一份 .abplugin.json，不会运行脚本。"}
+                  ? "仅读取一次，不保存链接或自动更新。"
+                  : "ZIP 勿含密钥。仅读取一份 .abplugin.json，不执行脚本。"}
                 {packageLimit}
               </div>
               <div className="flex flex-wrap items-center justify-end gap-2">

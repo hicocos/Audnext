@@ -59,12 +59,12 @@ export function ReaderEmailCard() {
     const at = raw.lastIndexOf("@") + 1;
     const normalized = raw.slice(0, at) + raw.slice(at).toLowerCase();
     if (normalized === emailState.pending_email) {
-      setStatus("此邮箱已在等待验证。如需新验证码，请点击重发验证码。");
+      setStatus("此邮箱待验证，可重发验证码。");
       setStatusError(false);
       return;
     }
     if (normalized === emailState.email) {
-      setStatus("此邮箱已经验证，请填写其他邮箱地址。");
+      setStatus("此邮箱已验证，请更换邮箱。");
       setStatusError(true);
       return;
     }
@@ -78,8 +78,8 @@ export function ReaderEmailCard() {
       setAddress("");
       setCode("");
       const msg = next.delivery_available
-        ? "已申请发送验证码，请查收邮件。"
-        : "待验证邮箱已保存。书库恢复发送后，可重发验证码。";
+        ? "已申请发送验证码，请查收。"
+        : "邮箱已保存，邮件服务恢复后可重发验证码。";
       setStatus(msg);
       notify(msg, "success");
     } catch (error) {
@@ -98,7 +98,7 @@ export function ReaderEmailCard() {
     try {
       await accountRequest("/me/email/resend", "POST");
       setCode("");
-      setStatus("已申请发送新验证码，请使用最新收到的验证码。");
+      setStatus("已申请重发，请使用最新验证码。");
       notify("验证码已重发", "success");
     } catch (error) {
       if (error instanceof ApiError && error.status === 409) {
@@ -130,7 +130,7 @@ export function ReaderEmailCard() {
       if (error instanceof ApiError && error.code === "EMAIL_RESTRICTED") {
         setStatus(describeError(error));
       } else if (error instanceof ApiError && error.code === "EMAIL_VERIFICATION_INVALID") {
-        setStatus("验证码错误、过期或已失效。请核对验证码，或申请新的验证码。");
+        setStatus("验证码有误或已失效，请重试或重新获取。");
       } else {
         setStatus("暂时无法确认验证结果，请刷新邮箱状态核对。");
       }
@@ -234,7 +234,7 @@ export function ReaderEmailCard() {
 
           {!emailState.delivery_available && (
             <p className="text-sm leading-relaxed text-[var(--ink-muted)]">
-              书库暂未开放邮件发送。{emailState.pending_email && "已收到的有效验证码仍可验证。"}
+              邮件发送已暂停。{emailState.pending_email && "已有验证码仍可使用。"}
             </p>
           )}
 
@@ -246,7 +246,7 @@ export function ReaderEmailCard() {
             >
               <div className="flex-1">
                 <GlassInput
-                  label={emailState.email || emailState.pending_email ? "更换邮箱地址" : "绑定邮箱地址"}
+                  label={emailState.email || emailState.pending_email ? "更换邮箱" : "绑定邮箱"}
                   type="email"
                   required
                   maxLength={254}
@@ -274,7 +274,7 @@ export function ReaderEmailCard() {
                 <span>验证待绑定邮箱</span>
               </div>
               <p className="text-xs text-[var(--ink-muted)]">
-                请使用最新收到的 6 位验证码，有效期 15 分钟。换绑成功前，当前邮箱继续保留。
+                最新验证码 15 分钟有效。{emailState.email && "验证前保留原邮箱。"}
               </p>
               <form onSubmit={handleVerify} className="flex flex-wrap items-end gap-2.5">
                 <div className="w-44">

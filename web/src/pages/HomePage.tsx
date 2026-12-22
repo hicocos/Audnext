@@ -261,14 +261,12 @@ function Home() {
           ) : (
             !pick &&
             !error && (
-              <EmptyState title="书库暂时是空的" icon={<BookOpen />}>
-                {profile?.can_scan ? (
+              <EmptyState title="暂无书目" icon={<BookOpen />}>
+                {profile?.can_scan && (
                   <Link className="text-link" to="/admin/jobs">
                     绑定目录并扫描
                     <ArrowRight size={15} />
                   </Link>
-                ) : (
-                  <p>新书入库后将在这里显示。</p>
                 )}
               </EmptyState>
             )

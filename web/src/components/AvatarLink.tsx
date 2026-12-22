@@ -90,7 +90,7 @@ export function AvatarLink({ value, busy, onChange, fallback, onReady }: AvatarL
           disabled={busy}
           value={value}
           onChange={(event) => onChange(event.target.value)}
-          hint="请使用公开的 HTTPS 图片。读者的浏览器会直接访问该地址。"
+          hint="仅限公开 HTTPS 图片，读者浏览器将直连此地址"
         />
       </div>
     </>

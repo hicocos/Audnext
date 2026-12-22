@@ -76,13 +76,9 @@ export function TelegramBindingReminder() {
         </>
       }
     >
-      <div className="space-y-3 text-sm leading-relaxed">
-        <p>当前账号 <strong className="break-all">{profile?.username}</strong></p>
-        <p>本站要求新注册读者绑定 Telegram。你的账号可以继续使用，也可以现在绑定，无需退出登录。</p>
-        <p className="text-[var(--ink-secondary)]">
-          绑定后可在机器人私聊中查询收听进度。稍后可从「我的」进入绑定页。
-        </p>
-      </div>
+      <p className="text-sm leading-relaxed">
+        <strong className="break-all">{profile?.username}</strong> 可继续使用，稍后也可在「我的」中绑定。
+      </p>
     </GlassModal>
   );
 }

@@ -105,7 +105,7 @@ function Inventory({ data, show }: { data: AdminOverview; show: (key: Detail) =>
           </ul>
         </div>
       ) : (
-        <p className="inventory-empty">还没有书目，绑定音频目录后即可扫描入库。</p>
+        <p className="inventory-empty">暂无书目</p>
       )}
       <Link
         className="desk-link mt-auto"
@@ -282,7 +282,7 @@ export function AdminOverviewPage() {
                   最近 {data.activity.window_seconds / 60} 分钟，{formatPoints(data.activity.active_users)}{" "}
                   人累计收听 {formatMediaDuration(data.activity.listened_ms)}。
                 </p>
-                <p>全站统计按已同步记录计算，多台设备的时长会累加。</p>
+                <p>按已同步记录统计，多设备时长累加。</p>
                 <p>
                   启用账号 {formatPoints(data.accounts.enabled)} 个，已停用{" "}
                   {formatPoints(data.accounts.disabled)} 个。
@@ -322,8 +322,8 @@ export function AdminOverviewPage() {
           >
             <p className="text-sm leading-7">
               {pause
-                ? "暂停后，全站将不再领取新的扫描、批量标签和媒体预生成任务。正在执行的任务会继续运行，按需转码不受影响。"
-                : "全站将继续领取队列中等待的扫描、批量标签和媒体预生成任务。"}
+                ? "全站暂停领取扫描、批量标签和媒体预生成任务。运行中任务和按需转码不受影响。"
+                : "全站恢复领取扫描、批量标签和媒体预生成任务。"}
             </p>
           </GlassModal>
         </>
