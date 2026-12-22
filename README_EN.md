@@ -41,6 +41,8 @@
 | **👥&nbsp;Access** | Set library access, download rights, device limits and concurrent streams by group. Manage invitations, email verification, points and memberships. |
 | **🤖&nbsp;Telegram** | Let readers register or link an account in a private chat, check in, see weekly listening stats and subscribe to renewal reminders. |
 
+On the **development branch**, you can [save individual tracks](web/README.md#专辑和音频收藏), [mix full books and selected episodes in one playlist](web/README.md#书单选集), and [skip intros and outros by album](web/README.md#按专辑跳过片头片尾). Before upgrading from `v0.2.1`, read the [unreleased changes](CHANGELOG.md#未发布) and [database upgrade notes](deploy/README.md#升级到-0069) in Chinese.
+
 ## 🚀 Quick start
 
 On a Linux AMD64 or ARM64 host, run the following command. It allows the installer to use Docker’s official installation script if Docker is missing.
@@ -81,6 +83,7 @@ The installer mounts your library read-only at the same absolute path on the hos
 | Client | How to connect | Guide |
 | :--- | :--- | :--- |
 | **Web** | Open the installation URL or your own domain on a phone or computer. | [Player controls](https://docs.audnext.com/docs/reader/player/) |
+| **Android** | On Android 8.0 or later, enter your site's HTTPS URL or scan a sign-in QR code. Use the same account to sync progress and favorites. | [Audnext-App](https://github.com/hicocos/Audnext-App) · [Download APK](https://github.com/hicocos/Audnext-App/releases/latest) |
 | **Audiobookshelf** | Enable the compatibility plugin in the admin panel. Visit `/abs` on your site, copy the full URL into your client and sign in with a reader account. | [Supported features and devices](docs/plugins/audiobookshelf.md) |
 | **Custom app** | Sign in and browse with the native API. Playback uses a separate endpoint with a client certificate. | [API example](docs/develop/api.md) · [Playback and sync](docs/develop/playback.md) |
 | **Linux offline client** | Download an authorized book, listen offline and sync when reconnected. | [Reference client](clients/offline/README.md) |

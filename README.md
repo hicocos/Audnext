@@ -41,6 +41,8 @@
 | **👥&nbsp;账号与权限** | 按角色组分配书库、播放和下载权限，设置设备与并发上限。支持邀请注册、邮箱验证、积分和会员续期。 |
 | **🤖&nbsp;Telegram** | 可选的机器人注册与账号绑定。读者能在私聊中签到、查积分、看听书周报、订阅到期提醒。 |
 
+**开发版新增**　可在播放器[收藏单集](web/README.md#专辑和音频收藏)，把整本和选集放进[同一份书单](web/README.md#书单选集)，并按专辑[跳过片头片尾](web/README.md#按专辑跳过片头片尾)。从 `v0.2.1` 升级前请查看[未发布变更](CHANGELOG.md#未发布)和[数据库升级说明](deploy/README.md#升级到-0069)。
+
 ## 🚀 快速部署
 
 在 Linux AMD64 或 ARM64 主机上执行以下命令。缺少 Docker 时，脚本会使用 Docker 官方安装程序。
@@ -81,6 +83,7 @@ library/
 | 客户端 | 连接方式 | 使用说明 |
 | :--- | :--- | :--- |
 | **网页** | 在手机或电脑浏览器打开安装时显示的地址或自己的域名 | [播放器与定时](https://docs.audnext.com/docs/reader/player/) |
+| **Android** | 在 Android 8.0 及以上设备输入站点 HTTPS 地址或扫码登录，使用同一账号同步进度和收藏 | [Audnext-App](https://github.com/hicocos/Audnext-App) · [下载 APK](https://github.com/hicocos/Audnext-App/releases/latest) |
 | **Audiobookshelf** | 管理员在插件中心启用兼容层。读者打开站点下的 `/abs`，复制完整地址到客户端，用普通读者账号登录 | [兼容范围与设备名额](docs/plugins/audiobookshelf.md) |
 | **自建 App** | 用原生 API 登录和浏览书库，播放时使用独立的设备证书入口 | [接入示例](docs/develop/api.md) · [播放与同步](docs/develop/playback.md) |
 | **Linux 离线客户端** | 下载获准的书目，离线收听，联网后提交记录 | [参考客户端](clients/offline/README.md) |
