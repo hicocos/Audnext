@@ -18,6 +18,7 @@
 | 处理冲突 | `GET /api/v1/sync/conflicts/{conflict_id}` → `POST /api/v1/sync/conflicts/{conflict_id}/resolve` |
 | 接入 ABS | `GET /abs/status` → `POST /abs/login` → `GET /abs/api/libraries` → `POST /abs/api/items/{id}/play` |
 | 读插件目录 | `GET /extensions/{id}/{endpoint}` |
+| [管理员检查服务端更新](../../api/README.md#服务端版本检查) | `GET /api/v1/admin/version` 读取当前版本和缓存，`POST /api/v1/admin/version/check` 立即检查 |
 
 ## 下载完整定义
 

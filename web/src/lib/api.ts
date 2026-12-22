@@ -127,6 +127,7 @@ export async function request<T>(
   if (key) headers.set("Idempotency-Key", key);
   const timeout = timeoutSignal(
     path === "/admin/smtp/test" ||
+      path === "/admin/version/check" ||
       path.startsWith("/admin/telegram") ||
       path === "/admin/plugin-packages/inspect/link" ||
       path === "/auth/registration-code" ||

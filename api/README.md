@@ -133,6 +133,18 @@ App 用设备证书和原生 Bearer 从 App 入口调用 `GET /api/v1/items/{ite
 | 续听与书单 | `GET /me/continue` 和 `GET /me/collections` 可加 `preview=true` 取得封面、时长和播放状态。书单可用 `summary=true` 查询可见数量，用 `collection_id` 只读指定书单。 |
 | 片头片尾 | 用 `GET /items/{item_id}/skip-settings` 读取个人设置，`PUT` 保存两项秒数和预期修订号。详见[按专辑跳过片头片尾](../docs/develop/playback.md#按专辑跳过片头片尾)。 |
 
+### 服务端版本检查
+
+站点管理员通过 `GET /api/v1/admin/version` 读取运行中的服务端版本 `current_version`、检查状态 `status`、最近一次检查完成时间 `checked_at` 和最新正式版 `latest`。公开的 `GET /api/v1/site` 中 `version` 仍为站点规则修订号。无登录凭据返回 401，普通读者和书库运营员访问管理接口返回 403。
+
+每个 API 进程在启动时及之后每 12 小时从 `https://api.github.com/repos/hicocos/Audnext/releases/latest` 检查一次，结果缓存在进程内。手动检查用 `POST /api/v1/admin/version/check`，无需请求体或幂等键。Cookie 请求须提供同源 `Origin`。并发检查复用同一请求，检查不会安装软件。
+
+| 状态 | 显示方式 |
+| --- | --- |
+| `up_to_date`、`update_available`、`ahead` | 当前版本与正式版相同、发现新版、当前版本领先。`latest` 提供 `version`、`published_at` 和 `notes`。发布说明应按外部文本安全展示。 |
+| `checking` | 检查进行中，`checked_at` 和 `latest` 为 `null`。稍后重新读取缓存。 |
+| `unavailable` | GitHub 访问失败或响应无效。接口返回 200 和本机版本，`latest` 为 `null`。 |
+
 ### 书单选集
 
 站点返回 `collection_tracks: true` 时，用 `GET /me/collections?named_only=true&include_tracks=true` 读取整本和选集书单。旧版整本接口及 Audiobookshelf 不展示含单集的书单。连接旧站点时过滤名称为空或 ID 为全零 UUID 的旧播放队列。

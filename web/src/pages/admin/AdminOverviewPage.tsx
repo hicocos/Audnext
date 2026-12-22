@@ -27,6 +27,7 @@ import {
 } from "@/components/admin/overview/Diagnostics";
 import { Listening, type Period } from "@/components/admin/overview/Listening";
 import { Queue, QueueDetail } from "@/components/admin/overview/Queue";
+import { VersionBadge } from "@/components/admin/overview/VersionBadge";
 import { useApp } from "@/contexts/AppContext";
 import { useToast } from "@/contexts/ToastContext";
 import { useAccountData } from "@/hooks/useAccountData";
@@ -166,6 +167,7 @@ export function AdminOverviewPage() {
     <div className="overview-desk">
       <header className="desk-title">
         <h1 className="page-heading">站点总览</h1>
+        <VersionBadge />
         {data && (
           <time dateTime={data.as_of} title={formatFullDateTime(data.as_of)}>
             {time.format(new Date(data.as_of))} 更新

@@ -12,6 +12,7 @@ mod media;
 mod media_access;
 mod playback;
 mod plugin_packages;
+pub(crate) mod releases;
 pub(crate) mod telegram;
 pub use plugin_packages::install_package;
 
@@ -92,6 +93,7 @@ struct Service {
     notification_relay: Option<pg::notifications::Relay>,
     smtp_key: Option<crate::smtp::Key>,
     telegram: Option<telegram::Service>,
+    releases: releases::Checker,
     active: Semaphore,
     waiting: Semaphore,
     readiness: SharedProbe,
@@ -114,6 +116,7 @@ impl Runtime {
         Ok(Self(Arc::new(Service {
             notification_relay: pg::notifications::Relay::from_env()?,
             smtp_key: crate::smtp::Key::from_env()?,
+            releases: releases::Checker::default(),
             telegram: if worker {
                 None
             } else {
@@ -349,6 +352,8 @@ async fn request_context(
         && matches!(*request.method(), Method::PUT | Method::POST)
     {
         runtime.config().request + telegram::ADMIN_TIMEOUT
+    } else if route == "/api/v1/admin/version/check" && request.method() == Method::POST {
+        runtime.config().request + releases::TIMEOUT
     } else if route == "/api/v1/admin/plugin-packages/inspect/link"
         && request.method() == Method::POST
     {

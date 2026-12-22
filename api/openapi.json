@@ -1588,6 +1588,35 @@
     "/api/v1/admin/notification-deliveries/{notification_id}/retry": {
       "post": {"operationId": "retryNotificationDelivery", "tags": ["运营工作台"], "summary": "重新排队终态通知", "description": "仅在配置通知中继后可将 failed 或 capacity 的通知投递重新入队。中继未配置返回 409，没有可重试记录返回 404，队列已满返回 429。", "parameters": [{"$ref": "#/components/parameters/account_cookie_origin"}, {"in": "path", "name": "notification_id", "required": true, "schema": {"$ref": "#/components/schemas/Id"}}], "responses": {"204": {"description": "重新排队终态通知。", "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}}}, "400": {"$ref": "#/components/responses/Error400"}, "401": {"$ref": "#/components/responses/Error401"}, "403": {"$ref": "#/components/responses/AccountForbidden403"}, "404": {"$ref": "#/components/responses/Error404"}, "409": {"$ref": "#/components/responses/AccountConflict409"}, "429": {"$ref": "#/components/responses/Error429"}, "503": {"$ref": "#/components/responses/Error503"}}}
     },
+    "/api/v1/admin/version": {
+      "get": {
+        "operationId": "getServerVersion",
+        "tags": ["管理运维"],
+        "summary": "读取服务端版本及最近一次更新检查结果",
+        "description": "仅站点管理员可用。读取当前 API 进程的编译版本和缓存结果，查询本身不会触发外部请求。API 启动时和之后每 12 小时向 Audnext 的 GitHub Releases 查询最新正式版。检查期间仍可读取当前版本。",
+        "responses": {
+          "200": {"$ref": "#/components/responses/ServerVersionResult"},
+          "401": {"$ref": "#/components/responses/Error401"},
+          "403": {"$ref": "#/components/responses/AccountForbidden403"},
+          "503": {"$ref": "#/components/responses/Error503"}
+        }
+      }
+    },
+    "/api/v1/admin/version/check": {
+      "post": {
+        "operationId": "checkServerVersion",
+        "tags": ["管理运维"],
+        "summary": "立即检查 Audnext 正式版更新",
+        "description": "仅站点管理员可用。无需请求体或幂等键，Cookie 请求须带同源 Origin。并发检查共享结果。GitHub 不可用时返回 200 和 unavailable，保留当前版本。此操作仅检查版本，不安装更新。",
+        "parameters": [{"$ref": "#/components/parameters/native_origin"}],
+        "responses": {
+          "200": {"$ref": "#/components/responses/ServerVersionResult"},
+          "401": {"$ref": "#/components/responses/Error401"},
+          "403": {"$ref": "#/components/responses/AccountForbidden403"},
+          "503": {"$ref": "#/components/responses/Error503"}
+        }
+      }
+    },
     "/api/v1/admin/operations": {
       "get": {"operationId": "getAdminOperations", "tags": ["运营工作台"], "summary": "系统运营概览", "description": "需要管理员身份。馆藏、扫描根及书库队列限于有管理权的书库。清理队列、账号、待处理反馈、站点队列开关和收听活动采用全站范围。请求计数来自当前 API 进程。", "responses": {"200": {"description": "系统运营概览。", "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}}, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/OperationsOverview"}}}}, "401": {"$ref": "#/components/responses/Error401"}, "403": {"$ref": "#/components/responses/AccountForbidden403"}, "503": {"$ref": "#/components/responses/Error503"}}}
     },
@@ -5071,6 +5100,11 @@
       "SetCookie": {"description": "Web 模式单独发送两条 Set-Cookie。访问 cookie 路径为 /api/v1，刷新 cookie 路径为 /api/v1/auth/refresh。均带 Secure、HttpOnly、SameSite=Strict，退出时 Max-Age=0。", "schema": {"type": "string"}}
     },
     "responses": {
+      "ServerVersionResult": {
+        "description": "服务端版本和更新检查状态。",
+        "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}},
+        "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ServerVersion"}}}
+      },
       "Geetest403": {"description": "无权限、来源错误、需要验证（GEETEST_REQUIRED）或验证未通过（GEETEST_FAILED）。", "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}, "X-Error-Code": {"$ref": "#/components/headers/ErrorCode"}}, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
       "Geetest409": {"description": "另一位管理员修改了验证设置。请重新读取后保存。", "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}, "X-Error-Code": {"$ref": "#/components/headers/ErrorCode"}}, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
       "EmailAddress422": {"description": "字段校验失败，或新邮箱不符合当前限制（EMAIL_RESTRICTED）。", "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}, "X-Error-Code": {"$ref": "#/components/headers/ErrorCode"}}, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
@@ -5997,7 +6031,7 @@
           "telegram_registration": {"type": "boolean", "description": "仅在强制绑定开启时返回。为 false 时隐藏私聊注册入口，网页注册仍按站点规则并使用绑定码。"},
           "telegram_bot": {"type": "string", "pattern": "^[A-Za-z0-9_]{1,64}$", "description": "仅在强制绑定开启时返回。机器人用户名不含 @。"},
           "geetest": {"$ref": "#/components/schemas/GeetestPublic"},
-          "version": {"type": "integer", "minimum": 1, "maximum": 9007199254740991},
+          "version": {"type": "integer", "minimum": 1, "maximum": 9007199254740991, "description": "站点规则修订号。软件版本由管理员通过 /api/v1/admin/version 查询。"},
           "name": {"type": "string", "minLength": 1, "maxLength": 100},
           "announcement": {"type": "string", "minLength": 0, "maxLength": 500},
           "help": {"type": "string", "minLength": 0, "maxLength": 300},
@@ -7335,6 +7369,31 @@
       },
       "OperationsBackupStatus": {"oneOf": [{"type": "object", "additionalProperties": false, "properties": {"state": {"type": "string", "enum": ["unknown", "no_sample", "collection_error"]}}, "required": ["state"]}, {"type": "object", "additionalProperties": false, "properties": {"state": {"type": "string", "enum": ["version_mismatch", "collection_error", "stale", "verified", "failed", "unverified", "unsupported_ledger"]}, "schema": {"type": "integer", "format": "int64"}, "checked_at": {"type": "string", "format": "date-time"}, "recoverable_at": {"anyOf": [{"type": "string", "format": "date-time"}, {"type": "null"}]}, "stale_after_seconds": {"type": "integer", "format": "int64"}, "last_success_at": {"anyOf": [{"type": "string", "format": "date-time"}, {"type": "null"}]}, "last_restore_verified_at": {"anyOf": [{"type": "string", "format": "date-time"}, {"type": "null"}]}, "last_verified_integrity_failed_at": {"anyOf": [{"type": "string", "format": "date-time"}, {"type": "null"}]}, "last_verified_decryption_failed_at": {"anyOf": [{"type": "string", "format": "date-time"}, {"type": "null"}]}, "last_verified_restore_failed_at": {"anyOf": [{"type": "string", "format": "date-time"}, {"type": "null"}]}, "latest_bundle_id": {"anyOf": [{"$ref": "#/components/schemas/Id"}, {"type": "null"}]}, "restored_bundle_id": {"anyOf": [{"$ref": "#/components/schemas/Id"}, {"type": "null"}]}, "last_verified_bundle_id": {"anyOf": [{"$ref": "#/components/schemas/Id"}, {"type": "null"}]}, "last_run_id": {"anyOf": [{"$ref": "#/components/schemas/Id"}, {"type": "null"}]}, "backup_outcome": {"anyOf": [{"type": "string", "enum": ["ok", "failed"]}, {"type": "null"}]}, "restore_outcome": {"anyOf": [{"type": "string", "enum": ["ok", "failed"]}, {"type": "null"}]}, "catalog_outcome": {"anyOf": [{"type": "string", "enum": ["ok", "failed"]}, {"type": "null"}]}, "failure_stage": {"anyOf": [{"type": "string", "enum": ["archive_access", "archive_lock", "archive_catalog", "encrypt_and_retain", "decrypt_and_restore"]}, {"type": "null"}]}}, "required": ["state", "schema", "checked_at", "recoverable_at", "stale_after_seconds", "last_success_at", "last_restore_verified_at", "last_verified_integrity_failed_at", "last_verified_decryption_failed_at", "last_verified_restore_failed_at", "latest_bundle_id", "restored_bundle_id", "last_verified_bundle_id", "last_run_id", "backup_outcome", "restore_outcome", "catalog_outcome", "failure_stage"]}]},
       "OperationsFilesystemUsage": {"oneOf": [{"type": "object", "additionalProperties": false, "properties": {"state": {"type": "string", "enum": ["unknown", "collection_error"]}}, "required": ["state"]}, {"type": "object", "additionalProperties": false, "properties": {"state": {"const": "measured"}, "total_bytes": {"type": "integer", "minimum": 0}, "available_bytes": {"type": "integer", "minimum": 0}}, "required": ["state", "total_bytes", "available_bytes"]}]},
+      "ServerVersion": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["current_version", "status", "checked_at", "latest"],
+        "properties": {
+          "current_version": {"type": "string", "description": "当前运行的服务端编译版本，不含 v 前缀。", "examples": ["0.2.2"]},
+          "status": {
+            "type": "string",
+            "enum": ["checking", "up_to_date", "update_available", "ahead", "unavailable"],
+            "description": "依次为正在检查、与最新正式版相同、有新版本、当前版本领先、暂时无法检查。比较遵循语义化版本优先级。"
+          },
+          "checked_at": {"type": ["string", "null"], "format": "date-time", "description": "本次检查完成时间，含失败的尝试。检查期间为 null。"},
+          "latest": {
+            "description": "最新公开正式版，检查期间或失败时为 null。",
+            "type": ["object", "null"],
+            "additionalProperties": false,
+            "required": ["version", "published_at", "notes"],
+            "properties": {
+              "version": {"type": "string", "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$"},
+              "published_at": {"type": "string", "format": "date-time"},
+              "notes": {"type": "string", "description": "GitHub 发布说明，按外部文本处理，缺少说明时为空字符串。"}
+            }
+          }
+        }
+      },
       "OperationsOverview": {
         "type": "object",
         "additionalProperties": false,

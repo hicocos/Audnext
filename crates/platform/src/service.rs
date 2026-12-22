@@ -55,6 +55,11 @@ pub async fn serve(runtime: Runtime, listener: TcpListener, origin: Option<Strin
     if let Some(origin) = origin {
         supervise(
             &mut tasks,
+            "release checks",
+            http::releases::run(runtime.clone(), stop.subscribe()),
+        );
+        supervise(
+            &mut tasks,
             "Telegram bot",
             http::telegram::run(runtime.clone(), origin, stop.subscribe()),
         );

@@ -80,6 +80,7 @@ pub(super) fn routes(runtime: Runtime, origin: String) -> anyhow::Result<Router>
         .route("/api/v1/ops/maintenance", get(maintenance))
         .route("/metrics", get(metrics))
         .merge(accounts::routes())
+        .merge(super::releases::routes())
         .merge(super::geetest::routes())
         .merge(books::routes(crate::scan::max_queue()?))
         .merge(playback::routes())

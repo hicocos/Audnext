@@ -967,3 +967,122 @@
 .desk-attention[data-waiting] > div > button :is(svg, span) {
   color: var(--accent);
 }
+
+.version-trigger {
+  min-height: var(--tap-dense);
+  max-width: 100%;
+  border-radius: 1rem;
+  font-size: 0.8rem;
+}
+.version-chip,
+.version-summary {
+  --version-color: var(--ink-secondary);
+}
+:is(.version-chip, .version-summary)[data-status="up_to_date"] {
+  --version-color: var(--positive);
+}
+:is(.version-chip, .version-summary)[data-status="update_available"] {
+  --version-color: var(--warning);
+}
+.version-chip,
+.version-summary > div {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  color: var(--version-color);
+  font-weight: 550;
+}
+.version-chip {
+  padding: 0.34rem 0.5rem 0.34rem 0.68rem;
+  background: color-mix(in srgb, var(--version-color) 8%, var(--paper));
+  border: 1px solid color-mix(in srgb, var(--version-color) 16%, transparent);
+  border-radius: 1rem;
+  line-height: 1.25;
+  font-size: 0.78rem;
+  overflow-wrap: anywhere;
+}
+.version-chip strong {
+  color: var(--ink-primary);
+  font-weight: 650;
+}
+.version-trigger:hover .version-chip,
+.version-trigger:focus-visible .version-chip {
+  border-color: var(--version-color);
+}
+.version-chip i,
+.version-summary i {
+  width: 0.42rem;
+  height: 0.42rem;
+  border-radius: 50%;
+  background: currentColor;
+  flex: none;
+}
+.version-summary {
+  border-radius: 1rem;
+  background: var(--glass-bg-subtle);
+  padding: 1rem;
+  font-size: 0.875rem;
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+}
+.version-summary dl {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 0.5rem 1rem;
+  margin-top: 0.75rem;
+}
+.version-summary dt {
+  color: var(--ink-muted);
+}
+.version-summary dd {
+  text-align: right;
+  font-weight: 550;
+}
+.version-dialog footer a:first-child {
+  margin-right: auto;
+}
+.release-notes {
+  color: var(--ink-secondary);
+  font-size: 0.875rem;
+  line-height: 1.7;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+.release-notes h4 {
+  color: var(--ink-primary);
+  font-weight: 600;
+  margin-top: 1rem;
+}
+.release-notes p {
+  margin-top: 0.45rem;
+}
+.release-bullet {
+  display: list-item;
+  list-style: disc;
+  margin-left: 1.25rem;
+}
+.release-bullet::marker {
+  color: var(--accent);
+}
+@container (width < 42rem) {
+  .desk-title time {
+    display: none;
+  }
+}
+@container (width < 34rem) {
+  .desk-title {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto auto;
+    row-gap: 0;
+  }
+  .version-trigger {
+    grid-row: 2;
+    grid-column: 1 / -1;
+    justify-self: start;
+  }
+}
+@media (width < 25rem) {
+  .version-dialog footer button {
+    width: 100%;
+  }
+}

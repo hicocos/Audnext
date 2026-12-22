@@ -28,6 +28,7 @@ import {
   type LucideIcon,
 } from "lucide-react";
 import { useApp } from "@/contexts/AppContext";
+import { AdminVersionContext, useAdminVersion } from "@/hooks/useAdminVersion";
 import { BrandMark, Wordmark } from "@/components/Brand";
 import { GlassButton, LiquidDock, type DockItem } from "@/components/glass";
 import { MaintenanceNotice } from "@/components/SiteInfo";
@@ -82,7 +83,16 @@ function revealCurrentEntry(nav: HTMLElement | null) {
   }
 }
 
-function AdminNavigation({ onSelect }: { onSelect?: () => void }) {
+function UpdateIcon({ size = 18 }: { size?: number }) {
+  return (
+    <i className="admin-update-icon">
+      <Activity size={size} aria-hidden="true" />
+      <span className="sr-only">发现新版本</span>
+    </i>
+  );
+}
+
+function AdminNavigation({ update, onSelect }: { update: boolean; onSelect?: () => void }) {
   const { profile } = useApp();
   return (
     <nav
@@ -96,12 +106,15 @@ function AdminNavigation({ onSelect }: { onSelect?: () => void }) {
           entries.length > 0 && (
             <section key={title}>
               <h2>{title}</h2>
-              {entries.map(({ key, label, Icon }) => (
-                <NavLink key={key} to={`/admin/${key}`} aria-label={label} onClick={onSelect}>
-                  <Icon size={18} aria-hidden="true" />
-                  <span>{label}</span>
-                </NavLink>
-              ))}
+              {entries.map(({ key, label, Icon }) => {
+                const badge = key === "overview" && update;
+                return (
+                  <NavLink key={key} to={`/admin/${key}`} aria-label={badge ? label + "，发现新版本" : label} onClick={onSelect}>
+                    {badge ? <UpdateIcon /> : <Icon size={18} aria-hidden="true" />}
+                    <span>{label}</span>
+                  </NavLink>
+                );
+              })}
             </section>
           )
         );
@@ -148,13 +161,15 @@ export function AdminShell() {
     }
   };
   const admin = Boolean(profile?.administrator);
+  const version = useAdminVersion(admin);
+  const update = version.data?.status === "update_available";
   const label = admin ? "管理后台" : "书库管理";
   const quick = admin ? ["overview", "jobs", "users", "invites"] : ["catalog", "jobs"];
   const links = sections.flatMap((s) => s.links).filter(({ key }) => quick.includes(key));
   const dock: DockItem[] = links.map(({ key, Icon, label }) => ({
     id: key,
     label: key === "jobs" ? "入库" : label.split("与")[0].replace("站点", "").replace("邀请码", "邀请"),
-    icon: <Icon />,
+    icon: key === "overview" && update ? <UpdateIcon size={20} /> : <Icon />,
     active: !menuOpen && (pathname === `/admin/${key}` || (key === "users" && pathname === "/admin/groups")),
     to: `/admin/${key}`,
   }));
@@ -221,7 +236,7 @@ export function AdminShell() {
           }}
         >
           <div className="admin-rail" data-fold={fold || undefined}>
-            <AdminNavigation />
+            <AdminNavigation update={update} />
             <button
               type="button"
               className="rail-pin"
@@ -237,7 +252,9 @@ export function AdminShell() {
         </aside>
         <main tabIndex={-1} className="min-w-0">
           <MaintenanceNotice />
-          <PageOutlet />
+          <AdminVersionContext value={version}>
+            <PageOutlet />
+          </AdminVersionContext>
         </main>
       </div>
       <Drawer.Root open={menuOpen} onOpenChange={setMenuOpen} swipeDirection="left">
@@ -257,7 +274,7 @@ export function AdminShell() {
                   <X size={19} aria-hidden="true" />
                 </Drawer.Close>
               </header>
-              <AdminNavigation onSelect={() => setMenuOpen(false)} />
+              <AdminNavigation update={update} onSelect={() => setMenuOpen(false)} />
             </Drawer.Popup>
           </Drawer.Viewport>
         </Drawer.Portal>

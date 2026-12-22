@@ -350,6 +350,12 @@ http {
             proxy_pass http://@API_UPSTREAM@;
         }
 
+        location = /api/v1/admin/version/check {
+            limit_conn ab_edge @HTTP_CONNECTIONS@;
+            proxy_read_timeout 11s;
+            proxy_pass http://@API_UPSTREAM@;
+        }
+
         location = /api/v1/admin/smtp/test {
             limit_conn ab_edge @HTTP_CONNECTIONS@;
             proxy_read_timeout 18s;

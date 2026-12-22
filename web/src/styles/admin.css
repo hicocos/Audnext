@@ -15,6 +15,21 @@
 .admin-nav section + section {
   margin-top: 1.65rem;
 }
+.admin-update-icon {
+  display: grid;
+  position: relative;
+  justify-self: center;
+}
+.admin-update-icon::after {
+  content: "";
+  position: absolute;
+  inset: -2px -4px auto auto;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--sunset);
+  box-shadow: 0 0 0 2px var(--paper);
+}
 .admin-nav h2 {
   font-size: 0.75rem;
   font-weight: 550;
