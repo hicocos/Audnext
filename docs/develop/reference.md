@@ -10,6 +10,9 @@
 | --- | --- |
 | 登录 App | `GET /api/v1/site` → `POST /api/v1/auth/login` → `GET /api/v1/me` → `POST /api/v1/auth/refresh` |
 | 搜索和续听 | `GET /api/v1/libraries` → `GET /api/v1/items` → `GET /api/v1/items/{item_id}`，首页用 `GET /api/v1/me/continue` |
+| [专辑与音频收藏](api.md#专辑与音频收藏) | 整张专辑用 `GET /api/v1/me/shelf`，单集用 `GET /api/v1/me/track-favorites`，按专辑分组用 `GET /api/v1/me/track-favorites/albums` |
+| [书单选集](api.md#书单选集) | `GET /api/v1/me/collections?named_only=true&include_tracks=true` → `PUT /api/v1/me/collections/{collection_id}` |
+| [跳过片头片尾](playback.md#按专辑跳过片头片尾) | `GET /api/v1/items/{item_id}/skip-settings` → `PUT /api/v1/items/{item_id}/skip-settings` |
 | 播放一本书 | `POST /api/v1/playback/sessions` → `GET /api/v1/playback/sessions/{session_id}/playback` → `GET /api/v1/media/{media_version_id}/{kind}/{resource_id}` |
 | 保存进度 | `POST /api/v1/sync/batches` → `GET /api/v1/sync/batches/{batch_id}` → `POST /api/v1/playback/sessions/{session_id}/close` |
 | 处理冲突 | `GET /api/v1/sync/conflicts/{conflict_id}` → `POST /api/v1/sync/conflicts/{conflict_id}/resolve` |

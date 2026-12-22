@@ -6,7 +6,7 @@
 | --- | --- | --- |
 | 同源网页 | `/api/v1` | 登录选择 `transport: "web"`，由浏览器管理 Cookie。持有书库播放权限且站点允许网页播放时可直接使用网页播放器。 |
 | 原生客户端 | `/api/v1` | 登录选择 `transport: "bearer"`，以 `Authorization: Bearer …` 访问。受保护的播放操作同时要求部署配置的 mTLS App 入口。 |
-| Audiobookshelf 客户端 | `/abs` | 管理员开启兼容插件后，普通读者在同一 HTTPS 地址登录、浏览、同步离线进度、书签和单库书单、查询个人统计、直放或转码播放及按授权下载音轨和整书，无需设备证书。停用后返回 404，再次开启需重新登录。[兼容范围](../docs/plugins/audiobookshelf.md) |
+| Audiobookshelf 客户端 | `/abs` | 管理员开启兼容插件后，普通读者在同一 HTTPS 地址登录、浏览、同步离线进度、书签和单库整本书单、查询个人统计、直放或转码播放及按授权下载音轨和整书，无需设备证书。停用后返回 404，再次开启需重新登录。[兼容范围](../docs/plugins/audiobookshelf.md) |
 | [Telegram 注册与读者自助](../docs/telegram.md) | `/api/v1/admin/telegram`、`/api/v1/admin/telegram/menu`、`/api/v1/auth/telegram`、`/api/v1/me/telegram` | 管理员管理绑定策略和菜单。访客用票据衔接注册，读者可管理本人的到期提醒。写请求与票据校验须携带同源 `Origin`。 |
 | 第三方目录插件 | `/extensions/{id}/{endpoint}` | 插件已安装且启用时可用，读取需要 Audnext 原生 Bearer。端点名称和输出字段由插件包声明。[插件包格式](../docs/plugins/README.md) |
 
@@ -128,7 +128,22 @@ App 用设备证书和原生 Bearer 从 App 入口调用 `GET /api/v1/items/{ite
 | 扫描状态 | `deferred` 是本次自动执行的终态，后续检查已合并到目录变动中。局部扫描提供 `local_count`。原自动任务仅有覆盖中断时，成功核对相同目录后会从待处理记录收起，按 ID 查询仍可通过 `reconciled_by` 追溯恢复任务。 |
 | 扫描设置 | 管理员通过 `GET/PUT /admin/rules` 读取和修改全站 `scanner_parse_subtitle`，默认关闭。更新需提交当前 `version` 和其他必填的站点规则字段。省略开关时保留原值。所有书库下次扫描使用新设置。 |
 | 有声书识别 | `GET /operations/libraries` 返回每座书库的 `metadata_precedence`。使用 `PUT /operations/libraries/{library_id}/review` 提交 `review_new_items` 时可同时更新来源顺序，省略时保留原值。来源数组按优先级从低到高排列，默认值为 `["folderStructure","audioMetatags","nfoFile","txtFiles","opfFile","absMetadata"]`。六种来源各出现一次，下次扫描生效。详见[识别规则](../docs/audiobook-scanning.md)。 |
-| 书目与收藏 | `GET /operations/items` 与单本详情可选 `include_cover=true` 和 `include_audio=true`。封面链接要求读权且书目可见。`GET /me/shelf?cards=true&recent=true` 按收藏时间倒序。续听与书单可加 `preview=true` 取得封面、时长和播放状态。书单可用 `summary=true` 查询可见数量，`contains_item` 核对是否已收录，`collection_id` 只读取指定书单。追加书目时传 `base_item_ids: []` 及新增的 `item_ids`，排序时只提交本次改动的成员。每次提交均须使用最新修订号。 |
+| 书目与专辑收藏 | `GET /operations/items` 与单本详情可选 `include_cover=true` 和 `include_audio=true`。封面链接要求读权且书目可见。`GET /me/shelf?cards=true&recent=true` 按收藏时间倒序返回整张专辑。 |
+| 音频收藏 | 站点声明 `track_favorites: true` 后，`GET /me/track-favorites/albums` 按专辑汇总，`GET /me/track-favorites` 读取全部音频，可加 `item_id` 限定专辑。通过 `PUT`、`DELETE /me/track-favorites/{item_id}/{track_id}` 收藏或取消。参见[专辑与音频收藏](../docs/develop/api.md#专辑与音频收藏)。 |
+| 续听与书单 | `GET /me/continue` 和 `GET /me/collections` 可加 `preview=true` 取得封面、时长和播放状态。书单可用 `summary=true` 查询可见数量，用 `collection_id` 只读指定书单。 |
+| 片头片尾 | 用 `GET /items/{item_id}/skip-settings` 读取个人设置，`PUT` 保存两项秒数和预期修订号。详见[按专辑跳过片头片尾](../docs/develop/playback.md#按专辑跳过片头片尾)。 |
+
+### 书单选集
+
+站点返回 `collection_tracks: true` 时，用 `GET /me/collections?named_only=true&include_tracks=true` 读取整本和选集书单。旧版整本接口及 Audiobookshelf 不展示含单集的书单。连接旧站点时过滤名称为空或 ID 为全零 UUID 的旧播放队列。
+
+| 操作 | 字段 |
+| --- | --- |
+| 检查是否已加入 | 在概要查询中传 `contains_item` 检查整本，加 `contains_track` 和 `include_tracks=true` 检查单集。 |
+| 追加 | 用最新的 `expected_revision`、`base_entries: []` 及新增的 `entries`。整本只传 `item_id`，单集另带当前的 `track_id`。旧版整本接口使用 `base_item_ids: []` 和 `item_ids`。 |
+| 排序与移除 | 用 `base_entries` 指明涉及的原条目，已有单集用 `source_track_id` 标识。同一专辑的选集自动按集序归组。删除含单集的整份书单须带 `include_tracks=true`。 |
+
+播放时使用当前音轨，先校验 `track_current`、`preview.playable` 和书目时间轴。失效单集可移除。参见[请求示例和版本冲突处理](../docs/develop/api.md#书单选集)。
 
 ## 处理错误和监控
 

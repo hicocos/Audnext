@@ -3536,3 +3536,60 @@ REVOKE ALL ON FUNCTION erase_skip_settings() FROM PUBLIC;
 CREATE TRIGGER skip_settings_erasure AFTER UPDATE OF erased_at ON users
     FOR EACH ROW WHEN (OLD.erased_at IS NULL AND NEW.erased_at IS NOT NULL)
     EXECUTE FUNCTION erase_skip_settings();
+-- migration: 0067_track_favorites
+-- Album favorites keep their original keys and dates. Reference the immutable
+-- source track so the reader can still identify and remove an obsolete entry.
+CREATE TABLE user_track_favorites (
+    user_id uuid NOT NULL REFERENCES users,
+    item_id uuid NOT NULL REFERENCES catalog_items,
+    track_id uuid NOT NULL REFERENCES media_tracks,
+    added_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (user_id, item_id, track_id)
+);
+CREATE INDEX user_track_favorites_page ON user_track_favorites(user_id, added_at DESC, track_id DESC);
+
+CREATE FUNCTION erase_track_favorites() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER
+SET search_path=pg_catalog,public,pg_temp AS $$
+BEGIN
+    DELETE FROM user_track_favorites WHERE user_id=NEW.user_id;
+    RETURN NEW;
+END $$;
+REVOKE ALL ON FUNCTION erase_track_favorites() FROM PUBLIC;
+CREATE TRIGGER track_favorites_erasure AFTER UPDATE OF erased_at ON users
+    FOR EACH ROW WHEN (OLD.erased_at IS NULL AND NEW.erased_at IS NOT NULL)
+    EXECUTE FUNCTION erase_track_favorites();
+-- migration: 0068_saved_listening_lists
+-- Take one snapshot for the new clients. Legacy clients keep their own
+-- collection and revision. Copy the full order, including temporarily hidden
+-- books, so the usual read-time grant checks still apply to every member.
+INSERT INTO user_collections (user_id, collection_id, name, item_ids, revision)
+SELECT q.user_id, gen_random_uuid(), available.name, q.item_ids, 1
+FROM user_collections q
+CROSS JOIN LATERAL (
+    WITH existing AS (
+        SELECT name FROM user_collections WHERE user_id=q.user_id AND name IS NOT NULL
+    )
+    SELECT candidate.name
+    FROM generate_series(1, (SELECT count(*) + 1 FROM existing)) AS n
+    CROSS JOIN LATERAL (
+        SELECT CASE WHEN n=1 THEN '待听' ELSE '待听 (' || n || ')' END AS name
+    ) candidate
+    WHERE NOT EXISTS (SELECT FROM existing WHERE name=candidate.name)
+    ORDER BY n LIMIT 1
+) available
+WHERE q.name IS NULL AND cardinality(q.item_ids)>0
+  AND NOT EXISTS (
+      SELECT FROM user_collections c
+      WHERE c.user_id=q.user_id AND c.name='待听' AND c.item_ids=q.item_ids
+  );
+-- migration: 0069_collection_tracks
+-- Parallel slots retain the album for visibility and the original track for
+-- edition checks. Whole-book lists keep the legacy NULL representation.
+ALTER TABLE user_collections ADD COLUMN track_ids uuid[],
+    ADD CONSTRAINT collection_track_slots CHECK (
+        track_ids IS NULL OR (
+            name IS NOT NULL AND cardinality(track_ids)=cardinality(item_ids)
+            AND array_ndims(track_ids)=1 AND array_lower(track_ids,1)=1
+            AND cardinality(array_remove(track_ids,NULL))>0
+        )
+    );

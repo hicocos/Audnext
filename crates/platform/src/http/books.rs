@@ -36,6 +36,7 @@ mod collections;
 mod discovery;
 mod home;
 mod job_history;
+mod track_favorites;
 
 pub(super) fn routes(max_queue: u32) -> Router<Api> {
     Router::new()
@@ -44,6 +45,7 @@ pub(super) fn routes(max_queue: u32) -> Router<Api> {
         .merge(discovery::routes())
         .merge(job_history::routes())
         .merge(collections::routes())
+        .merge(track_favorites::routes())
         .route("/api/v1/me/library-home", get(home::get_home))
         .route("/api/v1/items/{item_id}", get(item))
         .route("/api/v1/items/{item_id}/metadata", patch(metadata))

@@ -967,8 +967,8 @@
       "get": {
         "operationId": "listCollections",
         "tags": ["书库与条目"],
-        "summary": "读取当前账号的书单与播放队列",
-        "description": "默认返回播放队列和自定义书单，指定 collection_id 时只返回该书单或队列。队列在首位，ID 为全零 UUID，name 为 null。尚未保存的队列为空且修订为 0。自定义书单按名称和 ID 排序。成员保持保存顺序，仅展示当前可读且未隐藏的书目。",
+        "summary": "读取当前账号的书单",
+        "description": "新版客户端传 named_only=true 和 include_tracks=true 读取整本与选集书单。未传 include_tracks 时只返回纯整本书单及兼容的旧队列。默认兼容旧客户端，首位附带旧播放队列，ID 为全零 UUID，name 为 null。尚未保存的队列为空且修订为 0。指定 collection_id 时只返回匹配的记录。自定义书单按名称和 ID 排序。成员保持保存顺序，仅展示当前可读且未隐藏的书目。",
         "responses": {
           "200": {
             "description": "已读取或保存。",
@@ -994,6 +994,24 @@
             "name": "collection_id",
             "schema": {"$ref": "#/components/schemas/Id"},
             "description": "只读取指定书单，全零 UUID 表示收听队列。"
+          },
+          {
+            "in": "query",
+            "name": "named_only",
+            "schema": {"type": "boolean", "default": false},
+            "description": "只返回普通书单。与全零 collection_id 同时指定时，items 为空数组。"
+          },
+          {
+            "in": "query",
+            "name": "include_tracks",
+            "schema": {"type": "boolean", "default": false},
+            "description": "同时读取含单集的书单，返回可见单集数量 track_count。单集使用原始 source_track_id 标识书单条目，播放时使用当前可用的 track 及 media_version_id。"
+          },
+          {
+            "in": "query",
+            "name": "contains_track",
+            "schema": {"$ref": "#/components/schemas/Id"},
+            "description": "与 contains_item 和 include_tracks=true 一起传入，概要中的 contains_item 表示是否已添加该集。省略时只检查整本。"
           },
           {
             "in": "query",
@@ -1032,8 +1050,8 @@
         "tags": [
           "书库与条目"
         ],
-        "summary": "按修订保存书单或队列顺序",
-        "description": "全零 UUID 表示播放队列，name 省略或为 null。创建自定义书单时使用客户端生成的非零 UUID、非空名称和 expected_revision=0。更新比较当前修订，成功后修订加一。提交的成员须在当前可见范围内。服务端保留不可见成员及编辑快照中缺失的既有成员，支持只提交改动的成员，追加时 base_item_ids 为空数组。相同幂等键和内容重放原收据。",
+        "summary": "按修订保存书单及单集顺序",
+        "description": "单集书单使用 entries 和 base_entries，整本书单也支持旧版 item_ids 和 base_item_ids。单集以首次出现的专辑为组，组内按音轨序号排序，整本独立占位。新增单集必须属于该书的当前版本，编辑已有单集使用 source_track_id。旧格式不能覆写单集书单。全零 UUID 表示旧播放队列，name 省略或为 null。创建自定义书单时使用客户端生成的非零 UUID、非空名称和 expected_revision=0。更新比较当前修订，成功后修订加一。提交的成员须在当前可见范围内。服务端保留不可见成员。局部编辑用 base_entries 或 base_item_ids 指明涉及的原条目，追加时传空数组，省略或传 null 时替换全部可见成员。相同幂等键和内容重放原收据。",
         "responses": {
           "200": {
             "description": "已读取或保存。",
@@ -1117,7 +1135,7 @@
           "书库与条目"
         ],
         "summary": "删除已有书单",
-        "description": "按当前书单修订删除自定义书单。目标已经不存在时返回 204。全零 UUID 的队列不能删除，可提交空的可见成员列表。Cookie 请求须带精确同源 Origin。",
+        "description": "按当前书单修订删除自定义书单。删除含单集的书单须传 include_tracks=true，否则保留原书单并返回 204，与目标不存在时相同。全零 UUID 的队列不能删除，可提交空的可见成员列表。Cookie 请求须带精确同源 Origin。",
         "responses": {
           "204": {
             "description": "书单已删除。",
@@ -1147,6 +1165,12 @@
           }
         },
         "parameters": [
+          {
+            "name": "include_tracks",
+            "in": "query",
+            "schema": {"type": "boolean", "default": false},
+            "description": "删除含单集书单时必须设置为 true。旧客户端不传时保持书单原样。"
+          },
           {
             "name": "expected_revision",
             "in": "query",
@@ -2050,7 +2074,7 @@
       "get": {
         "operationId": "listShelf",
         "tags": ["书库与条目"],
-        "summary": "列出个人书架",
+        "summary": "列出收藏的专辑",
         "parameters": [
           {"$ref": "#/components/parameters/include_total"},
           {"$ref": "#/components/parameters/limit"},
@@ -2080,7 +2104,7 @@
       "put": {
         "operationId": "addToShelf",
         "tags": ["书库与条目"],
-        "summary": "将书目加入个人书架",
+        "summary": "收藏整张专辑",
         "description": "需要目标书目可读且未隐藏。重复加入保留原加入时间，无需幂等键。",
         "parameters": [{"$ref": "#/components/parameters/native_origin"}],
         "responses": {
@@ -2099,11 +2123,114 @@
       "delete": {
         "operationId": "removeFromShelf",
         "tags": ["书库与条目"],
-        "summary": "从个人书架移除书目",
+        "summary": "取消专辑收藏",
         "description": "删除当前账号的收藏关联。关联已不存在时也返回 204，可移除已失去访问权的书目关联，无需幂等键。",
         "parameters": [{"$ref": "#/components/parameters/native_origin"}],
         "responses": {
           "204": {"description": "书架关联已移除或原本不存在。", "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}}},
+          "400": {"$ref": "#/components/responses/Error400"},
+          "401": {"$ref": "#/components/responses/Error401"},
+          "403": {"$ref": "#/components/responses/NativeAccessForbidden"},
+          "503": {"$ref": "#/components/responses/Error503"}
+        }
+      }
+    },
+    "/api/v1/me/track-favorites": {
+      "get": {
+        "operationId": "listTrackFavorites",
+        "tags": ["书库与条目"],
+        "summary": "列出收藏的单条音频",
+        "description": "仅返回当前账号仍可读且未隐藏的专辑下的音频。默认按收藏时间倒序，指定 item_id 时按集序升序。不同专辑、分组与总览的游标不能混用。专辑更新后，同一序号、同一文件和音频流的收藏使用新版本的位置。其他旧版音频保留并可取消收藏。",
+        "parameters": [
+          {"$ref": "#/components/parameters/include_total"},
+          {"$ref": "#/components/parameters/limit"},
+          {"$ref": "#/components/parameters/cursor"},
+          {"in": "query", "name": "item_id", "schema": {"$ref": "#/components/schemas/Id"}, "description": "只返回指定专辑中已收藏的音频，按音轨序号排列。"}
+        ],
+        "responses": {
+          "200": {
+            "description": "音频收藏列表。",
+            "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/TrackFavoritePage"}}}
+          },
+          "400": {"$ref": "#/components/responses/Error400"},
+          "401": {"$ref": "#/components/responses/Error401"},
+          "503": {"$ref": "#/components/responses/Error503"}
+        }
+      }
+    },
+    "/api/v1/me/track-favorites/albums": {
+      "get": {
+        "operationId": "listTrackFavoriteAlbums",
+        "tags": ["书库与条目"],
+        "summary": "按专辑汇总收藏的音频",
+        "description": "只列出当前账号有音频收藏且可见的专辑。汇总所有收藏后按最近收藏时间降序分页。无需先收藏整张专辑。",
+        "parameters": [
+          {"$ref": "#/components/parameters/include_total"},
+          {"$ref": "#/components/parameters/limit"},
+          {"$ref": "#/components/parameters/cursor"}
+        ],
+        "responses": {
+          "200": {
+            "description": "每张专辑一条，包含音频收藏总数及最近收藏时间。",
+            "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/TrackFavoriteAlbumPage"}}}
+          },
+          "400": {"$ref": "#/components/responses/Error400"},
+          "401": {"$ref": "#/components/responses/Error401"},
+          "503": {"$ref": "#/components/responses/Error503"}
+        }
+      }
+    },
+    "/api/v1/me/track-favorites/{item_id}": {
+      "parameters": [{"$ref": "#/components/parameters/item_id"}],
+      "get": {
+        "operationId": "getFavoriteTracks",
+        "tags": ["书库与条目"],
+        "summary": "读取一张专辑当前版本已收藏的音轨编号",
+        "description": "按音轨顺序返回当前账号的收藏。播放器应核对 media_version_id，并用当前位置的 track_id 判断收藏状态。",
+        "responses": {
+          "200": {
+            "description": "当前版本及收藏的音轨编号。没有收藏时数组为空。",
+            "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/FavoriteTracks"}}}
+          },
+          "400": {"$ref": "#/components/responses/Error400"},
+          "401": {"$ref": "#/components/responses/Error401"},
+          "404": {"$ref": "#/components/responses/Error404"},
+          "503": {"$ref": "#/components/responses/Error503"}
+        }
+      }
+    },
+    "/api/v1/me/track-favorites/{item_id}/{track_id}": {
+      "parameters": [
+        {"$ref": "#/components/parameters/item_id"},
+        {"in": "path", "name": "track_id", "required": true, "schema": {"$ref": "#/components/schemas/Id"}}
+      ],
+      "put": {
+        "operationId": "addTrackFavorite",
+        "tags": ["书库与条目"],
+        "summary": "收藏单条音频",
+        "description": "目标专辑须可读、未隐藏，音轨须属于该专辑当前版本。使用旧版本返回 409 MEDIA_VERSION_CHANGED。无需请求体或幂等键。重复收藏保留原收藏时间，不改变专辑收藏、进度或书签。",
+        "parameters": [{"$ref": "#/components/parameters/native_origin"}],
+        "responses": {
+          "204": {"description": "已收藏该音轨。", "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}}},
+          "400": {"$ref": "#/components/responses/Error400"},
+          "401": {"$ref": "#/components/responses/Error401"},
+          "403": {"$ref": "#/components/responses/NativeAccessForbidden"},
+          "404": {"$ref": "#/components/responses/Error404"},
+          "409": {"$ref": "#/components/responses/Error409"},
+          "503": {"$ref": "#/components/responses/Error503"}
+        }
+      },
+      "delete": {
+        "operationId": "removeTrackFavorite",
+        "tags": ["书库与条目"],
+        "summary": "取消单条音频收藏",
+        "description": "仅删除当前账号的音轨收藏。已无访问权也可移除，重复删除返回 204。无需请求体或幂等键。",
+        "parameters": [{"$ref": "#/components/parameters/native_origin"}],
+        "responses": {
+          "204": {"description": "收藏已移除或原本不存在。", "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}}},
           "400": {"$ref": "#/components/responses/Error400"},
           "401": {"$ref": "#/components/responses/Error401"},
           "403": {"$ref": "#/components/responses/NativeAccessForbidden"},
@@ -5877,6 +6004,8 @@
           "contact": {"type": "string", "minLength": 0, "maxLength": 200},
           "registration": {"enum": ["closed", "invite", "open"]},
           "maintenance": {"type": "boolean"},
+          "collection_tracks": {"type": "boolean", "description": "支持选集书单。旧站点缺省时只提供整本书单，不展示播放页单集添加入口。"},
+          "track_favorites": {"type": "boolean", "description": "支持独立的音轨收藏。旧站点省略此项时按不支持处理。"},
           "web_playback": {"type": "boolean", "description": "网页是否允许播放，未启用媒体策略时为 true。"},
           "registration_email_required": {"type": "boolean", "description": "开启后注册必须同时填写邮箱及验证码。可与邀请制并用。"},
           "web_download": {"type": "boolean", "description": "启用媒体策略时返回，仍须有书库下载权限。"},
@@ -6122,6 +6251,15 @@
         },
         "required": ["library_id", "name", "availability"]
       },
+      "CollectionMember": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["item_id"],
+        "properties": {
+          "item_id": {"$ref": "#/components/schemas/Id"},
+          "track_id": {"$ref": "#/components/schemas/Id", "description": "省略表示整本。新增单集使用当前音轨 ID，调整已有单集使用 source_track_id。"}
+        }
+      },
       "CollectionEntry": {
         "type": "object",
         "additionalProperties": false,
@@ -6129,6 +6267,10 @@
         "properties": {
           "item_id": {"$ref": "#/components/schemas/Id"},
           "title": {"type": "string", "maxLength": 512},
+          "source_track_id": {"$ref": "#/components/schemas/Id", "description": "记录最初保存的音轨 ID。与 item_id 共同标识这一项。"},
+          "track": {"$ref": "#/components/schemas/Track"},
+          "media_version_id": {"$ref": "#/components/schemas/Id"},
+          "track_current": {"type": "boolean", "description": "为 false 时只能展示和移除，不能按整本或同名音频播放。"},
           "preview": {"$ref": "#/components/schemas/ListEntryPreview"}
         }
       },
@@ -6155,7 +6297,8 @@
             ],
             "maxLength": 100
           },
-          "item_count": {"type": "integer", "minimum": 0},
+          "item_count": {"type": "integer", "minimum": 0, "description": "整本和单集合计的可见条数。"},
+          "track_count": {"type": "integer", "minimum": 0, "description": "可见单集条数。"},
           "contains_item": {"type": "boolean"},
           "items": {
             "type": "array",
@@ -6168,9 +6311,10 @@
       "CollectionUpdate": {
         "type": "object",
         "additionalProperties": false,
-        "required": [
-          "expected_revision",
-          "item_ids"
+        "required": ["expected_revision"],
+        "oneOf": [
+          {"required": ["item_ids"], "not": {"anyOf": [{"required": ["entries"]}, {"required": ["base_entries"]}]}},
+          {"required": ["entries"], "not": {"anyOf": [{"required": ["item_ids"]}, {"required": ["base_item_ids"]}]}}
         ],
         "properties": {
           "expected_revision": {
@@ -6183,6 +6327,18 @@
               "null"
             ],
             "description": "自定义书单名称去除首尾空白后须为 1 至 100 个字符。播放队列省略 name 或传 null。"
+          },
+          "entries": {
+            "type": "array",
+            "items": {"$ref": "#/components/schemas/CollectionMember"},
+            "uniqueItems": true,
+            "description": "所选整本和单集。相同专辑的不同单集可同时存在，按专辑内原始顺序播放。"
+          },
+          "base_entries": {
+            "type": ["array", "null"],
+            "items": {"$ref": "#/components/schemas/CollectionMember"},
+            "uniqueItems": true,
+            "description": "本次改动的原始条目，追加时传空数组。不可见成员始终保留。"
           },
           "item_ids": {
             "type": "array",
@@ -6502,6 +6658,37 @@
         },
         "anyOf": [{"properties":{"fields":{"minProperties":1}}},{"required":["clear_overrides"],"properties":{"clear_overrides":{"minItems":1}}}],
         "required": ["expected_revision", "fields"]
+      },
+      "FavoriteTracks": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "media_version_id": {"anyOf": [{"$ref": "#/components/schemas/Id"}, {"type": "null"}]},
+          "track_ids": {"type": "array", "items": {"$ref": "#/components/schemas/Id"}, "uniqueItems": true}
+        },
+        "required": ["media_version_id", "track_ids"]
+      },
+      "TrackFavoriteAlbum": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "item": {"$ref": "#/components/schemas/ItemSummary"},
+          "track_count": {"type": "integer", "minimum": 1, "description": "该专辑下收藏的音轨总数。"},
+          "last_added_at": {"type": "string", "format": "date-time", "pattern": "Z$"}
+        },
+        "required": ["item", "track_count", "last_added_at"]
+      },
+      "TrackFavorite": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "item": {"$ref": "#/components/schemas/ItemSummary"},
+          "track": {"$ref": "#/components/schemas/Track"},
+          "playable": {"type": "boolean", "description": "当前版本有此音轨、专辑可用且有书库播放权限。实际播放还须符合站点策略。"},
+          "media_version_id": {"$ref": "#/components/schemas/Id", "description": "track 所属的媒体版本。与 item.media_version_id 不同时为旧版音频，不可按旧偏移播放。"},
+          "added_at": {"type": "string", "format": "date-time", "pattern": "Z$"}
+        },
+        "required": ["item", "track", "media_version_id", "added_at", "playable"]
       },
       "ShelfEntry": {
         "type": "object",
@@ -7289,6 +7476,28 @@
         "additionalProperties": false,
         "properties": {
           "items": {"type": "array", "items": {"$ref": "#/components/schemas/ShelfEntry"}, "maxItems": 100},
+          "total_pages": {"$ref": "#/components/schemas/TotalPages"},
+          "current_page": {"$ref": "#/components/schemas/CurrentPage"},
+          "next_cursor": {"anyOf": [{"$ref": "#/components/schemas/Cursor"}, {"type": "null"}]}
+        },
+        "required": ["items", "next_cursor"]
+      },
+      "TrackFavoritePage": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "items": {"type": "array", "items": {"$ref": "#/components/schemas/TrackFavorite"}, "maxItems": 100},
+          "total_pages": {"$ref": "#/components/schemas/TotalPages"},
+          "current_page": {"$ref": "#/components/schemas/CurrentPage"},
+          "next_cursor": {"anyOf": [{"$ref": "#/components/schemas/Cursor"}, {"type": "null"}]}
+        },
+        "required": ["items", "next_cursor"]
+      },
+      "TrackFavoriteAlbumPage": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "items": {"type": "array", "items": {"$ref": "#/components/schemas/TrackFavoriteAlbum"}, "maxItems": 100},
           "total_pages": {"$ref": "#/components/schemas/TotalPages"},
           "current_page": {"$ref": "#/components/schemas/CurrentPage"},
           "next_cursor": {"anyOf": [{"$ref": "#/components/schemas/Cursor"}, {"type": "null"}]}

@@ -4,8 +4,8 @@ use sha2::{Digest, Sha256};
 
 const HEADER: &str = "-- migration: ";
 // Released SQLx history is immutable. Add new versions after this prefix.
-const PUBLISHED_THROUGH: usize = 64;
-const PUBLISHED_SHA256: &str = "674e4b2a2121f216aa5b940e275381f6dcecee49e1299ae9f0716fd556751792";
+const PUBLISHED_THROUGH: usize = 69;
+const PUBLISHED_SHA256: &str = "823d7b91a82c670e25e7ae2e73024aacf01e9a7453ba5127a53e18ec36b68a5c";
 
 fn main() {
     let dir = "../../migrations";

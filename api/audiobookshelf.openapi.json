@@ -939,7 +939,7 @@
         "operationId": "getAbsLibraryPlaylists",
         "summary": "按书库列出播放列表",
         "tags": ["播放列表"],
-        "description": "按名称排序。仅包含读者本人的单库书单。",
+        "description": "按名称排序。仅包含读者本人的单库书单，排除含单集的书单。",
         "security": [{"absAccessBearer": []}, {"absAccessQuery": []}],
         "responses": {
           "200": {
@@ -985,7 +985,7 @@
         "operationId": "getAbsPlaylists",
         "summary": "列出个人播放列表",
         "tags": ["播放列表"],
-        "description": "收藏夹、无归属的空书单和跨库书单保留在原生端。",
+        "description": "收藏、无归属的空书单、跨库书单和含单集的书单保留在原生端。兼容端无法读取或修改含单集的书单。",
         "security": [{"absAccessBearer": []}, {"absAccessQuery": []}],
         "responses": {
           "200": {
@@ -2450,6 +2450,7 @@
       "get": {
         "operationId": "getAbsCollections",
         "summary": "列出本人可见的单库合集",
+        "description": "与个人播放列表使用相同的可见范围，排除含单集的书单。",
         "tags": ["播放列表"],
         "security": [{"absAccessBearer": []}, {"absAccessQuery": []}],
         "responses": {
@@ -2549,6 +2550,7 @@
       "get": {
         "operationId": "getAbsLibraryCollections",
         "summary": "分页读取本人的单库合集",
+        "description": "与个人播放列表使用相同的可见范围，排除含单集的书单。",
         "tags": ["播放列表"],
         "security": [{"absAccessBearer": []}, {"absAccessQuery": []}],
         "responses": {

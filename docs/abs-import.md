@@ -28,7 +28,7 @@ python3 /opt/audiobook/deploy/ops/abs-export.py \
 }
 ```
 
-使用本地迁移角色的 `AB_MIGRATE_DATABASE_URL_FILE`、目标 `AB_MEDIA_DIR` 和当前发布使用的 `AB_FFPROBE`。首次运行须完成[当前版本的迁移及角色授权](../deploy/README.md#升级到-0064)，并确认正常服务就绪。
+使用本地迁移角色的 `AB_MIGRATE_DATABASE_URL_FILE`、目标 `AB_MEDIA_DIR` 和当前发布使用的 `AB_FFPROBE`。首次运行须完成[当前版本的迁移及角色授权](../deploy/README.md#升级到-0069)，并确认正常服务就绪。
 
 ```bash
 /opt/audiobook/bin/audiobook-api abs-import preview bundle.json mapping.json plan.json
@@ -43,7 +43,7 @@ python3 /opt/audiobook/deploy/ops/abs-export.py \
 
 ## 已有导入记录的兼容性
 
-从 0028 升级时，按[部署指南](../deploy/README.md#升级到-0064)完成迁移和授权。0029 会按已有记录补齐轨道路径。若 ABS 音轨已改名但旧记录中缺少新名称，请先在 ABS 重新扫描，再导出并重新预览。旧计划也需要重新生成。
+从 0028 升级时，按[部署指南](../deploy/README.md#升级到-0069)完成迁移和授权。0029 会按已有记录补齐轨道路径。若 ABS 音轨已改名但旧记录中缺少新名称，请先在 ABS 重新扫描，再导出并重新预览。旧计划也需要重新生成。
 
 ### 已发布媒体时间轴
 

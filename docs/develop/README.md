@@ -2,8 +2,8 @@
 
 | 页面 | 用途 |
 | --- | --- |
-| [原生 API 入门](api.md) | 用 [Python 示例](../../api/examples/app.py)验证登录、凭据刷新和书目列表，按指南读取封面 |
-| [播放会话与进度同步](playback.md) | 接入设备证书、音轨、进度批次、离线队列和冲突处理 |
+| [原生 API 入门](api.md) | 用 [Python 示例](../../api/examples/app.py)验证登录、凭据刷新和书目列表，接入[专辑与音频收藏](api.md#专辑与音频收藏)和[书单选集](api.md#书单选集) |
+| [播放会话与进度同步](playback.md) | 接入设备证书、逐轨播放、[片头片尾设置](playback.md#按专辑跳过片头片尾)、进度批次、离线队列和冲突处理 |
 | [连接 Audiobookshelf 客户端](audiobookshelf.md) | 兼容入口、登录、分页、播放和整书时间 |
 | [安装和编写书目插件](plugins.md) | 安装示例、声明字段、管理版本及排查媒体策略 |
 | [接口速查](reference.md) | 按任务找接口、处理错误、导入两份 OpenAPI |

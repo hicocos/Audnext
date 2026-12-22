@@ -117,8 +117,55 @@ unset ACCESS_TOKEN
 
 书库和书目页的 `limit` 为 1–100，默认 50。将 `next_cursor` 原样交给 URL 编码器作为下次的 `cursor`，值为 `null` 时停止。换账号、筛选或排序时清空游标。某些个人和管理接口使用 `after`，请按[接口速查](reference.md)分别处理。
 
+## 专辑与音频收藏
+
+用 `GET /api/v1/me/shelf` 读取收藏的专辑，用 `PUT /api/v1/me/shelf/{item_id}` 收藏、`DELETE /api/v1/me/shelf/{item_id}` 取消。详情的 `favorite` 和列表的 `card.favorite` 始终表示整张专辑。重复收藏保留原时间。
+
+站点的 `GET /api/v1/site` 返回 `track_favorites: true` 时，播放器可收藏正在播放的单条音频。旧站点缺少此字段时隐藏播放器的音频收藏入口。
+
+| 操作 | 请求与约定 |
+| --- | --- |
+| 点亮播放器爱心 | `GET /api/v1/me/track-favorites/{item_id}` 返回 `media_version_id` 和 `track_ids`。核对媒体版本后，用当前位置的 `track_id` 匹配。音频边界沿用播放时间轴，内嵌章节可以跨越多条音轨。 |
+| 收藏与取消 | `PUT /api/v1/me/track-favorites/{item_id}/{track_id}` 和 `DELETE /api/v1/me/track-favorites/{item_id}/{track_id}` 无需请求体或幂等键。成功返回 204。Cookie 写入须带同源 Origin。重复收藏不改变时间，取消只影响这条音频。 |
+| 按专辑 | `GET /api/v1/me/track-favorites/albums` 按最近收藏时间分页。每组返回 `item`、`track_count` 和 `last_added_at`。收藏了单条音频就可以成组，无需先收藏整张专辑。 |
+| 专辑内的音频 | `GET /api/v1/me/track-favorites?item_id=…` 按音轨序号排列。切换专辑或视图时清除上个列表的游标。 |
+| 全部音频与播放 | `GET /api/v1/me/track-favorites?limit=24&include_total=true` 按收藏时间倒序返回 `item`、`track`、`media_version_id`、`playable` 和 `added_at`。跳过 `playable=false` 的条目。播放前重新读取专辑详情，核对权限、版本和音轨编号，从该轨的 `offset_ms` 播放。 |
+
+专辑追加新集时，同一序号的文件和音频流未变，服务端会返回新版本的音轨和起点。列表中 `media_version_id` 与 `item.media_version_id` 不同的音频可移除，不能沿用旧位置播放。对旧版音轨发起收藏会返回 `409 MEDIA_VERSION_CHANGED`。已隐藏或失去读权的专辑不会出现在列表中，仍可取消自己的收藏。
+
+## 书单选集
+
+`GET /api/v1/site` 返回 `collection_tracks: true` 时，用 `GET /api/v1/me/collections?named_only=true&include_tracks=true&preview=true` 读取书单和播放状态。`named_only` 排除旧队列，`include_tracks` 让含单集的书单也可见。旧站点缺少能力字段时只用 `item_ids` 和 `base_item_ids` 编辑整本书单，并过滤名称为空或 ID 为全零 UUID 的记录。
+
+只要数量时用 `summary=true`。此时 `items` 为空，`item_count` 是整本与单集的可见总数，`track_count` 是其中的单集数。传 `contains_item` 查询整本是否已加入，同时传 `contains_track` 和 `include_tracks=true` 可查询指定音轨。两种查询都读响应中的 `contains_item`。
+
+### 追加和编辑
+
+用 `PUT /api/v1/me/collections/{collection_id}` 保存，带新的 `Idempotency-Key`。创建时用非零 UUID，`expected_revision` 为 0。以下示例向修订号为 3 的书单追加一本书和另一张专辑中的一集。请替换为当前账号可读的书目和音轨 ID。
+
+```json
+{
+  "name": "通勤",
+  "expected_revision": 3,
+  "base_entries": [],
+  "entries": [
+    {"item_id": "10000000-0000-4000-8000-000000000001"},
+    {"item_id": "10000000-0000-4000-8000-000000000002", "track_id": "10000000-0000-4000-8000-000000000003"}
+  ]
+}
+```
+
+- **追加**时传 `base_entries: []` 和新增条目。整本与单集各占一项。同专辑的单集归到首次出现的位置，按集序排列。
+- **移除或重排**时把涉及的原条目放入 `base_entries`，把修改后的条目放入 `entries`。移除一项时后者为空数组。已有单集在两个数组中都用 `source_track_id` 的值填入 `track_id`。省略 `base_entries` 会替换全部可见条目，不可见条目始终保留。
+- **处理冲突**时，收到 `409 REVISION_MISMATCH` 应重新读取书单，核对变更后再提交。新增单集遇到 `409 MEDIA_VERSION_CHANGED` 时，重新读取专辑并选择当前版本的音轨。
+- **删除整份书单**用 `DELETE /api/v1/me/collections/{collection_id}?expected_revision=…&include_tracks=true`。省略 `include_tracks` 时，含单集的书单会保留，即使请求返回 204。
+
+### 播放选集
+
+播放使用当前的 `track.track_id` 和 `media_version_id`。若 `track_current=false` 或 `preview.playable=false`，跳过该项，仍允许移除。播放前对照专辑详情核对音轨序号、起点和时长。进度、书签和播放边界均使用[原专辑的整书毫秒坐标](playback.md#选音轨跨轨与跳转)。
+
 ## 从网页打开 App
 
 存在 `media_notice.open_url` 时，网页会用当前书目的 `item_id` 替换 HTTPS 链接中的 `{item_id}`。App 只接收已关联域名的链接，核对当前站点和账号，登录后重新请求书目详情。打开链接不授予权限。不要在链接或二维码中加入密码、令牌或证书。
 
-下一步可用刚才的两个 ID [验证音频和进度同步](playback.md)。遇到错误时，按[错误码与重试规则](reference.md#错误码与重试规则)排查。
+下一步可用书目详情中的 ID [验证音频和进度同步](playback.md)。遇到错误时，按[错误码与重试规则](reference.md#错误码与重试规则)排查。

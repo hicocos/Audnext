@@ -46,7 +46,8 @@ curl --fail --silent --show-error https://books.example.org/abs/status
 
 - 从 `GET /abs/api/libraries/{id}/authors` 取得作者 ID。用 `GET /abs/api/authors/{id}?include=items,series` 读取作品。`libraryItems` 包含全部可见作品，`series[].items` 按卷序分组，组内的 `media.metadata.series` 是单个对象。作者跨库共用 ID，需要限定书库时追加 `&libraryId=书库UUID`。`imagePath` 有值时可请求 `GET /abs/api/authors/{id}/image`。
 - `GET /abs/api/playlists` 返回 `playlists`。`GET /abs/api/libraries/{id}/playlists?limit=20&page=0` 返回 `results`、`total`、`limit` 和 `page`。每个列表成员包含 `libraryItemId` 和展开的 `libraryItem`。大书单建议开启 gzip。
-- 向 `POST /abs/api/playlists` 提交 `{"libraryId":"书库UUID","name":"通勤","items":[{"libraryItemId":"书目UUID"}]}`。可省略 `items` 创建空列表。个人书单由网页和兼容端共用，收藏夹、跨库书单及没有所属书库的空书单只在原生端显示。
+- 向 `POST /abs/api/playlists` 提交 `{"libraryId":"书库UUID","name":"通勤","items":[{"libraryItemId":"书目UUID"}]}`。可省略 `items` 创建空列表。
+- 网页和兼容端共用单库的整本书单。收藏、跨库书单、没有所属书库的空书单及含单集的书单都不会出现在兼容端。已有书单加入单集后，兼容端无法再读取或编辑整份书单。可通过[原生书单接口](api.md#书单选集)管理选集。
 - `GET /abs/api/playlists/{id}` 读取详情。`PATCH /abs/api/playlists/{id}` 可改名、改说明，或提交全部可见成员的新顺序。向 `POST /abs/api/playlists/{id}/batch/add` 或 `POST /abs/api/playlists/{id}/batch/remove` 提交 `{"items":[{"libraryItemId":"书目UUID"}]}`。移除最后一项会删除列表，也可以用 `DELETE /abs/api/playlists/{id}` 主动删除。
 - `GET /abs/api/me/bookmarks` 读取全部可见书签，`GET /abs/api/me/bookmarks/{id}` 只读一本。向 `POST /abs/api/me/item/{id}/bookmark` 提交 `{"time":75.125,"title":"从这里继续"}`。时间按整书秒数计算，精确到毫秒。重复提交同一位置会更新标题。`PATCH /abs/api/me/item/{id}/bookmark` 仅更新已有记录，`DELETE /abs/api/me/item/{id}/bookmark/{time}` 按时间删除。若原生端在同一位置保留多条书签，操作只影响最近编辑的一条。
 

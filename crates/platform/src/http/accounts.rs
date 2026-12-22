@@ -179,6 +179,8 @@ async fn site(State(api): State<Api>) -> Result<Json<Value>, Problem> {
     .map_err(pg::Error::from)?;
     let mut site = settings.rules.public();
     site["setup_required"] = json!(api.web_setup && !settings.initialized);
+    site["track_favorites"] = json!(true);
+    site["collection_tracks"] = json!(true);
     if let Some(bot) = settings.telegram_bot {
         site["telegram_bot"] = json!(bot);
         site["telegram_registration"] = json!(settings.telegram_registration);

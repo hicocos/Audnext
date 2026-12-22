@@ -72,7 +72,8 @@ const SCOPE: &str = "
     LEFT JOIN catalog_items first_book ON first_book.item_id=c.item_ids[1]
     JOIN library_grants g ON g.user_id=c.user_id AND g.can_read
         AND g.library_id=coalesce(first_book.library_id,c.playlist_library_id)
-    WHERE c.user_id=$1 AND c.name IS NOT NULL AND ($2::uuid IS NULL OR g.library_id=$2)
+    WHERE c.user_id=$1 AND c.name IS NOT NULL AND c.track_ids IS NULL
+      AND ($2::uuid IS NULL OR g.library_id=$2)
       AND NOT EXISTS (
         SELECT FROM unnest(c.item_ids) AS member(id) LEFT JOIN catalog_items i ON i.item_id=member.id
         WHERE i.library_id IS DISTINCT FROM g.library_id

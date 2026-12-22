@@ -37,6 +37,10 @@ GRANT SELECT, INSERT (entity_id,jpeg,image_url), UPDATE (avatar_id,jpeg,image_ur
 GRANT SELECT, INSERT, UPDATE (state,ended_at) ON scan_jobs TO :"api_role";
 GRANT SELECT, INSERT ON catalog_receipts TO :"api_role";
 GRANT SELECT, INSERT, UPDATE (added_at), DELETE ON user_shelf TO :"api_role";
+SELECT to_regclass('public.user_track_favorites') IS NOT NULL AS have_track_favorites \gset
+\if :have_track_favorites
+GRANT SELECT, INSERT, DELETE ON user_track_favorites TO :"api_role";
+\endif
 GRANT SELECT, UPDATE (availability) ON libraries TO :"worker_role";
 GRANT SELECT, UPDATE (generation,availability,reconciled_at) ON library_roots TO :"worker_role";
 GRANT SELECT, INSERT, UPDATE (title,title_key,search_fields,metadata,version_id,cover_id,availability,revision) ON catalog_items TO :"worker_role";
@@ -197,6 +201,11 @@ SELECT EXISTS (SELECT FROM information_schema.columns WHERE table_schema='public
     AND table_name='user_collections' AND column_name='description') AS have_playlist_description \gset
 \if :have_playlist_description
 GRANT UPDATE (description) ON user_collections TO :"api_role";
+\endif
+SELECT EXISTS (SELECT FROM information_schema.columns WHERE table_schema='public'
+    AND table_name='user_collections' AND column_name='track_ids') AS have_collection_tracks \gset
+\if :have_collection_tracks
+GRANT UPDATE (track_ids) ON user_collections TO :"api_role";
 \endif
 GRANT UPDATE (work_id) ON catalog_items TO :"api_role";
 GRANT UPDATE (volume) ON item_entities TO :"api_role";
