@@ -22,7 +22,7 @@ const info = {
   welcome: "首次私聊时显示。",
   greeting: "绑定后打开主菜单时显示。",
   help: "可引用公告、帮助和联系方式。",
-  reminder: "到期仅提醒一次，请保留到期时间变量。",
+  reminder: "用于到期前提醒，请保留到期时间变量。",
 };
 const hours = Array.from({ length: 24 }, (_, i) => i);
 
@@ -131,8 +131,8 @@ export function TelegramMessages({
             <Bell size={17} aria-hidden />
             到期提醒
           </h2>
-          <GlassBadge tone={enabled && config.enabled ? "success" : "neutral"}>
-            {enabled ? (config.enabled ? "已开放订阅" : "等待开启机器人") : "已暂停"}
+          <GlassBadge tone={enabled && config.running ? "success" : "neutral"}>
+            {enabled ? (config.running ? "已开放订阅" : "等待开启机器人") : "已暂停"}
           </GlassBadge>
         </div>
         <GlassSwitch
@@ -184,6 +184,34 @@ export function TelegramMessages({
           按北京时间，在到期前 1 至 30
           天内的所选时段提醒一次。仅限主动订阅的限时会员，长期会员和已停用账号不会收到提醒。
         </p>
+        <div className="tg-border space-y-2">
+          <h3 className="text-sm font-medium">可选的多次提醒</h3>
+          <p className="tg-small">
+            读者单独选择后才会按这些时点接收提醒。留空时仅提供单次提醒，已选择多次的读者会恢复为单次。
+          </p>
+          <div className="flex flex-wrap gap-2">
+            {[30, 14, 7, 3, 1, 0].map((day) => {
+              const current = menu.services.reminder_days;
+              const on = current.includes(day);
+              return (
+                <GlassButton
+                  key={day}
+                  size="sm"
+                  aria-pressed={on}
+                  variant={on ? "tinted" : "glass"}
+                  onClick={() => {
+                    const reminder_days = on
+                      ? current.filter((d) => d !== day)
+                      : [...current, day].sort((a, b) => b - a);
+                    change({ ...menu, services: { ...menu.services, reminder_days } }, "reminder");
+                  }}
+                >
+                  {day ? "提前 " + day + " 天" : "到期后"}
+                </GlassButton>
+              );
+            })}
+          </div>
+        </div>
         {name !== "reminder" && (
           <GlassButton
             size="sm"

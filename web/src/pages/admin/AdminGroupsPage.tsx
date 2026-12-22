@@ -3,6 +3,8 @@ import { Link } from "react-router";
 import {
   ChevronLeft,
   ChevronRight,
+  Copy,
+  SlidersHorizontal,
   LibraryBig,
   Pencil,
   Plus,
@@ -15,7 +17,7 @@ import { useToast } from "@/contexts/ToastContext";
 import { useAccountData } from "@/hooks/useAccountData";
 import { useAdminLibraries } from "@/hooks/useOperationLibraries";
 import { describeError } from "@/lib/api";
-import { describeRights, groupRights, readerGroup } from "@/lib/grants";
+import { describeRights, groupRights, canInviteToGroup } from "@/lib/grants";
 import type { AccessGroup } from "@/lib/types";
 import {
   GlassBadge,
@@ -25,6 +27,7 @@ import {
   GlassModal,
   InfoCallout,
   SectionHeader,
+  RefreshButton,
 } from "@/components/glass";
 import { GroupEditor } from "@/components/admin/GroupEditor";
 import { GroupMembers } from "@/components/admin/GroupMembers";
@@ -48,19 +51,34 @@ export function AdminGroupsPage() {
   const groups = useAccountData<AccessGroup[]>("/admin/groups");
   const scope = useAdminLibraries();
   const [dialog, setDialog] = useState<
-    { action: "new" } | { action: "edit" | "delete" | "members"; group: AccessGroup }
+    { action: "new" } | { action: "edit" | "limits" | "copy" | "delete" | "members"; group: AccessGroup }
   >();
   const [busy, setBusy] = useState(false);
   const [search, setSearch] = useState("");
+  const [filter, setFilter] = useState<"all" | "invite" | "manual" | "empty">("all");
+  const canEdit =
+    !groups.loading &&
+    !scope.loading &&
+    !scope.error &&
+    !groups.error &&
+    !!groups.data?.some((g) => g.is_default);
+  const filters = [
+    { id: "all" as const, title: "全部", test: (_: AccessGroup) => true },
+    { id: "invite" as const, title: "可邀请", test: canInviteToGroup },
+    { id: "manual" as const, title: "手动入组", test: (g: AccessGroup) => !canInviteToGroup(g) },
+    { id: "empty" as const, title: "未分配书库", test: (g: AccessGroup) => !g.grants.length },
+  ];
   const q = search.trim().toLowerCase();
-  const rows =
+  const matches =
     groups.data?.filter((g) =>
       [g.name, g.description, ...g.grants.map((r) => r.library_name)].some((s) =>
         s?.toLowerCase().includes(q),
       ),
     ) || [];
+  const rows = matches.filter(filters.find((f) => f.id === filter)!.test);
   const close = () => {
     setDialog(undefined);
+    if (dialog?.action === "delete") setFilter("all");
     groups.reload();
   };
   const remove = async () => {
@@ -90,18 +108,26 @@ export function AdminGroupsPage() {
       <SectionHeader
         title="角色组"
         actions={
-          <GlassButton
-            variant="tinted"
-            onClick={() => setDialog({ action: "new" })}
-            disabled={scope.loading || !!scope.error}
-          >
-            <Plus size={16} />
-            新建角色组
-          </GlassButton>
+          <>
+            <RefreshButton
+              size="icon"
+              aria-label="刷新角色组"
+              loading={groups.loading || scope.loading}
+              failed={!!scope.error || !!groups.error}
+              onClick={() => {
+                scope.reload();
+                groups.reload();
+              }}
+            />
+            <GlassButton variant="tinted" onClick={() => setDialog({ action: "new" })} disabled={!canEdit}>
+              <Plus size={16} />
+              新建角色组
+            </GlassButton>
+          </>
         }
       />
       <p className="text-sm leading-relaxed text-[var(--ink-muted)]">
-        角色组决定书库权限和使用限额。成员可加入多个组，个人授权会保留。
+        加入多个组时，书库权限合并，各项限额取最高值。个人授权会保留。
       </p>
       {scope.error && (
         <InfoCallout tone="warning">
@@ -120,7 +146,17 @@ export function AdminGroupsPage() {
         </InfoCallout>
       )}
       {groups.loading && !groups.data && <PageLoading />}
-      {(groups.data?.length ?? 0) > 4 && (
+      {groups.data && groups.data.length > 1 && (
+        <div className="role-filters" role="group" aria-label="筛选角色组">
+          {filters.map(({ id, title, test }) => (
+            <button type="button" key={id} aria-pressed={filter === id} onClick={() => setFilter(id)}>
+              {title}
+              <b>{matches.filter(test).length}</b>
+            </button>
+          ))}
+        </div>
+      )}
+      {(!!search || (groups.data?.length ?? 0) > 4) && (
         <GlassInput
           type="search"
           placeholder="查找组名、书库或说明"
@@ -132,8 +168,18 @@ export function AdminGroupsPage() {
       {groups.data && !rows.length && (
         <GlassCard className="space-y-3 text-center">
           <UsersRound size={32} className="mx-auto mt-3 text-[var(--accent)]" />
-          <h2 className="font-semibold">{q ? "没有匹配的角色组" : "还没有角色组"}</h2>
-          {!q && (
+          <h2 className="font-semibold">{q || filter !== "all" ? "没有匹配的角色组" : "还没有角色组"}</h2>
+          {q || filter !== "all" ? (
+            <GlassButton
+              size="sm"
+              onClick={() => {
+                setSearch("");
+                setFilter("all");
+              }}
+            >
+              清除筛选
+            </GlassButton>
+          ) : (
             <p className="mx-auto max-w-md text-sm leading-relaxed text-[var(--ink-muted)]">
               例如，先创建“家庭听书组”，添加书库并选择“听书”。再从账号列表选入成员，或通过邀请自动入组。
             </p>
@@ -161,14 +207,21 @@ export function AdminGroupsPage() {
                     {g.member_count} 名成员
                   </Link>
                   <span>{g.grants.length} 座书库</span>
-                  {readerGroup(g) && (
-                    <Link className="group-invite" to={"/admin/invites?issue=1&group=" + g.group_id}>
-                      <Ticket size={14} />
-                      邀请入组
-                    </Link>
-                  )}
+                  <span>{canInviteToGroup(g) ? "可邀请入组" : "仅可手动入组"}</span>
+                  {g.pending_invites > 0 && <span>{g.pending_invites} 个未用完的邀请码</span>}
                 </div>
               </div>
+              <GlassButton
+                variant="ghost"
+                size="icon"
+                className="-mt-2 shrink-0"
+                title="复制为新组"
+                aria-label={"复制为新组 " + g.name}
+                onClick={() => setDialog({ action: "copy", group: g })}
+                disabled={!canEdit}
+              >
+                <Copy size={16} />
+              </GlassButton>
               {!g.is_default && !g.registration_default && (
                 <GlassButton
                   variant="ghost"
@@ -194,49 +247,89 @@ export function AdminGroupsPage() {
                   )}
                 </>
               ) : (
-                <p className="text-sm text-[var(--ink-muted)]">尚未分配书库</p>
+                <div className="role-empty">
+                  <span>
+                    <b>尚未分配书库</b>
+                    <small>目前只提供使用限额</small>
+                  </span>
+                  <GlassButton
+                    size="sm"
+                    variant="subtle"
+                    disabled={!canEdit}
+                    onClick={() => setDialog({ action: "edit", group: g })}
+                  >
+                    分配书库
+                  </GlassButton>
+                </div>
               )}
             </div>
-            <Link className="group-limits" to={"/admin/settings?tab=limits&group=" + g.group_id}>
+            <button
+              type="button"
+              className="role-quotas"
+              aria-label={g.name + "的使用限额"}
+              onClick={() => setDialog({ action: "limits", group: g })}
+              disabled={!canEdit}
+            >
               <span>
+                <SlidersHorizontal size={15} />
                 使用限额 <ChevronRight size={15} />
               </span>
               {g.limits && (
-                <span>
-                  设备 {g.limits.device_limit} 台 · 同时播放 {g.limits.playback_limit} 路 · 下载{" "}
-                  {g.limits.download_limit} 项
-                </span>
+                <small>
+                  设备 {g.limits.device_limit} 台 · 同时播放 {g.limits.playback_limit} 路
+                  {g.grants.some((grant) => grant.download) && " · 下载 " + g.limits.download_limit + " 项"}
+                </small>
               )}
-            </Link>
-            <div className="flex flex-wrap gap-2">
+            </button>
+            <div className="role-actions">
               <GlassButton
-                className="grow"
                 onClick={() => setDialog({ action: "edit", group: g })}
-                disabled={scope.loading || !!scope.error}
+                disabled={!canEdit}
+                variant="subtle"
               >
                 <Pencil size={15} />
                 编辑权限
               </GlassButton>
-              <GlassButton
-                className="grow"
-                variant="subtle"
-                onClick={() => setDialog({ action: "members", group: g })}
-              >
-                <UsersRound size={16} />
+              <GlassButton variant="subtle" onClick={() => setDialog({ action: "members", group: g })}>
+                <UsersRound size={15} />
                 管理成员
               </GlassButton>
+              {canInviteToGroup(g) && (
+                <Link
+                  className="glass-button button-tinted button-md"
+                  to={"/admin/invites?issue=1&group=" + g.group_id}
+                >
+                  <Ticket size={15} />
+                  邀请入组
+                </Link>
+              )}
             </div>
           </GlassCard>
         ))}
       </div>
-      {(dialog?.action === "new" || dialog?.action === "edit") && (
+      {(dialog?.action === "new" ||
+        dialog?.action === "edit" ||
+        dialog?.action === "copy" ||
+        dialog?.action === "limits") && (
         <GroupEditor
-          initial={dialog.action === "edit" ? dialog.group : undefined}
+          initial={dialog.action === "edit" || dialog.action === "limits" ? dialog.group : undefined}
+          template={dialog.action === "copy" ? dialog.group : undefined}
+          start={dialog.action === "limits" ? "limits" : "libraries"}
           libraries={scope.libraries}
+          all={groups.data ?? []}
           close={close}
           saved={(updated) => {
-            groups.reload();
-            setDialog(dialog.action === "new" ? { action: "members", group: updated } : undefined);
+            const creating = dialog.action === "copy" || dialog.action === "new";
+            groups.update((list) =>
+              creating
+                ? [...list, updated]
+                : list.map((row) => (row.group_id === updated.group_id ? updated : row)),
+            );
+            if (creating) {
+              setSearch("");
+              setFilter("all");
+            }
+            close();
           }}
         />
       )}
@@ -262,7 +355,7 @@ export function AdminGroupsPage() {
             删除「{dialog.group.name}」后，{dialog.group.member_count}{" "}
             名成员将失去该组的权限。账号、个人授权和其他组的权限会保留。
             {!!dialog.group.pending_invites &&
-              "该组还有 " + dialog.group.pending_invites + " 份未领完的邀请，也将立即失效。"}
+              "该组还有 " + dialog.group.pending_invites + " 个未用完的邀请码，也将立即失效。"}
           </p>
         </GlassModal>
       )}

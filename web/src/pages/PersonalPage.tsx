@@ -1,9 +1,22 @@
 import { SelectionLens } from "@/components/glass/SelectionLens";
 import { useCallback, useEffect, useState } from "react";
 import { Link, useSearchParams } from "react-router";
-import { ArrowUpRight, RefreshCcw, Download, MessageSquare, Shield, UserCircle } from "lucide-react";
+import {
+  ArrowUpRight,
+  ChevronRight,
+  RefreshCcw,
+  Download,
+  MessageSquare,
+  Send,
+  Shield,
+  UserCircle,
+} from "lucide-react";
 import { AvatarEditor } from "@/components/personal/AvatarEditor";
+import { RenewalCode } from "@/components/RenewalCode";
+import { useToast } from "@/contexts/ToastContext";
 import { useApp } from "@/contexts/AppContext";
+import { telegramBindingPath } from "@/lib/telegram";
+import { useTelegramPairing } from "@/components/TelegramPairing";
 import { formatPoints, formatShortDateTime } from "@/lib/format";
 import { guardedAction, type Proof } from "@/lib/geetest";
 import { receiptLabels } from "@/lib/membership";
@@ -107,22 +120,49 @@ function useMembership() {
   return { membership, loading, load, setMembership };
 }
 
+function TelegramShortcut() {
+  const { data } = useTelegramPairing();
+  if (data && !data.running) return null;
+  return (
+    <Link
+      to={data?.bound ? "/reader/personal?tab=security" : telegramBindingPath}
+      className="glass-surface glass-interactive flex min-h-14 items-center gap-3 rounded-2xl px-5 py-3 font-semibold"
+    >
+      <Send size={18} className="text-[var(--accent)]" aria-hidden />
+      {data?.bound ? "管理 Telegram 绑定" : "绑定 Telegram"}
+      <ChevronRight size={17} className="ml-auto text-[var(--ink-muted)]" aria-hidden />
+    </Link>
+  );
+}
+
 function Overview({ service }: { service: ReturnType<typeof useMembership> }) {
   const { accountRequest, profile, site } = useApp();
+  const { notify } = useToast();
   const { membership, loading, load, setMembership } = service;
   return (
     <>
+      {!profile?.administrator && (site?.telegram_service || site?.telegram_bot) && <TelegramShortcut />}
       <ListeningCard />
       <GlassCard className="space-y-4">
         <div className="points-heading">
           <h2>{membership?.enabled || membership?.balance ? "积分与会员" : "服务期限"}</h2>
-          {membership?.enabled && <PointsRules policy={membership} />}
+          <div className="flex flex-wrap items-center gap-2">
+            {membership?.enabled && <PointsRules policy={membership} />}
+            {!profile?.administrator && membership?.membership_status === "active" && (
+              <RenewalCode
+                onRedeemed={(message) => {
+                  notify(message, "success");
+                  void load();
+                }}
+              />
+            )}
+          </div>
         </div>
         {profile?.administrator && membership?.enabled ? (
           <AdminRewardPreview policy={membership} loading={loading} reload={load} />
         ) : (
           <MembershipRenewalCard
-            syncWithBot={!!site?.telegram_bot}
+            syncWithBot={!!(site?.telegram_service || site?.telegram_bot)}
             membership={membership}
             loading={loading}
             onReload={load}

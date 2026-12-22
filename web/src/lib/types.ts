@@ -13,6 +13,8 @@ export interface Identity {
 export interface SiteInfo {
   setup_required?: boolean;
   telegram_bot?: string;
+  telegram_service?: string;
+  book_requests?: boolean;
   telegram_registration?: boolean;
   geetest?: import("./geetest").PublicCaptcha;
   registration_email_required: boolean;
@@ -403,6 +405,7 @@ export interface Member extends Partial<MembershipTerm> {
   telegram_binding?: string | null;
   telegram_frozen?: boolean;
   telegram_frozen_at?: string;
+  telegram_grace_until?: string | null;
   telegram_missing?: number;
   telegram_delete_at?: string | null;
   telegram_check_failed?: boolean;
@@ -449,41 +452,6 @@ export interface InviteProgress {
   batch_id: string;
   quantity: number;
   generated: number;
-}
-
-export interface InviteBatch extends InviteProgress {
-  active: number;
-  used: number;
-  revoked: number;
-  joined: number;
-  pending: boolean;
-  mine: boolean;
-  note: string;
-  membership_days: number | null;
-  created_at: string;
-  library_id: string | null;
-  library_name: string | null;
-  group_id: string | null;
-  group_name: string | null;
-}
-
-export type InviteStatus = "active" | "used" | "revoked";
-
-export interface Invite {
-  invite_id: string;
-  position: number;
-  status: InviteStatus;
-  code: string | null;
-  uses: number;
-  max_uses: number;
-  username: string | null;
-  redeemed_at: string | null;
-}
-
-export interface InviteRedemption {
-  user_id: string;
-  username: string | null;
-  redeemed_at: string;
 }
 
 export interface AuditEvent {

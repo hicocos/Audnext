@@ -1,128 +1,124 @@
 import { useEffect, useRef, useState } from "react";
-import { Copy, Link2 } from "lucide-react";
+import { Copy, Download, Link2 } from "lucide-react";
 import { GlassButton, GlassModal } from "@/components/glass";
 import { useApp } from "@/contexts/AppContext";
 import { useToast } from "@/contexts/ToastContext";
 import { describeError } from "@/lib/api";
-import { copyableInvites, inviteLink } from "@/lib/invitations";
+import { kindLabels, receiveCodes, inviteLink, type Selection } from "@/lib/invitations";
 
-const all = new Set<number>();
-
-export function CopyInvites({
-  batch,
-  multiple,
-  selected = all,
+type Output = "code" | "link" | "file";
+export function CopyCodes({
+  selection,
   compact = false,
-  onChange,
+  exportable = false,
+  disabled = false,
 }: {
-  batch: string;
-  multiple: boolean;
-  selected?: ReadonlySet<number>;
+  selection: Selection;
   compact?: boolean;
-  onChange?: () => void;
+  exportable?: boolean;
+  disabled?: boolean;
 }) {
   const { accountRequest } = useApp();
   const { notify } = useToast();
-  const [copying, setCopying] = useState<"codes" | "links">();
-  const [manual, setManual] = useState("");
+  const [working, setWorking] = useState<Output>();
+  const [manual, show] = useState("");
   const task = useRef<AbortController | null>(null);
   useEffect(() => () => task.current?.abort(), []);
-  const prefix = "复制" + (selected.size ? "选中" : multiple ? "全部" : "");
-
-  async function copy(type: "codes" | "links") {
+  const name = kindLabels[selection.kind];
+  const prefix = selection.batch_id ? "整批" : (selection.ids?.length ?? 0) > 1 ? "选中" : "";
+  async function copy(type: Output) {
     if (task.current) return;
     const controller = new AbortController();
     task.current = controller;
-    setCopying(type);
-    const links = type === "links";
-    const retrieval = copyableInvites(accountRequest, batch, selected, controller.signal).then((codes) => {
-      controller.signal.throwIfAborted();
-      return {
-        count: codes.length,
-        text: links
-          ? codes.map((code) => inviteLink(code, window.location.origin)).join("\n")
-          : codes.join("\n"),
-      };
-    });
+    setWorking(type);
+    const retrieval = receiveCodes(accountRequest, selection, controller.signal).then((codes) => ({
+      count: codes.length,
+      text: codes.map(({ code }) => (type === "link" ? inviteLink(code, location.origin) : code)).join("\n"),
+    }));
     try {
-      // Safari requires clipboard access to begin in the original click.
-      // Promise-backed items keep it a single tap even for a multi-page batch.
-      let automatic = true;
-      if (navigator.clipboard?.write && typeof ClipboardItem !== "undefined") {
-        const content = retrieval.then(({ text }) => new Blob([text], { type: "text/plain" }));
-        // A permission denial can occur before the browser reads the item.
-        void content.catch(() => undefined);
-        try {
-          await navigator.clipboard.write([new ClipboardItem({ "text/plain": content })]);
-        } catch {
-          automatic = false;
-        }
+      // Start the Clipboard API from the user gesture even for multi-page batches.
+      const asyncCopy =
+        type !== "file" &&
+        typeof navigator.clipboard?.write === "function" &&
+        typeof ClipboardItem !== "undefined";
+      const writing = asyncCopy
+        ? navigator.clipboard
+            .write([
+              new ClipboardItem({
+                "text/plain": retrieval.then(({ text }) => new Blob([text], { type: "text/plain" })),
+              }),
+            ])
+            .catch(() => false)
+        : null;
+      const { text, count } = await retrieval;
+      controller.signal.throwIfAborted();
+      if (type === "file") {
+        const link = document.createElement("a");
+        const url = URL.createObjectURL(new Blob([text + "\n"], { type: "text/plain;charset=utf-8" }));
+        link.href = url;
+        link.download = name + "-" + (selection.batch_id?.slice(0, 8) ?? Date.now()) + ".txt";
+        link.click();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
       } else {
-        automatic = false;
-      }
-      const { count, text } = await retrieval;
-      if (!automatic) {
         try {
-          await navigator.clipboard.writeText(text);
+          if (writing) {
+            if ((await writing) === false) {
+              show(text);
+              return;
+            }
+          } else await navigator.clipboard.writeText(text);
         } catch {
-          setManual(text);
+          show(text);
           return;
         }
       }
-      if (!controller.signal.aborted) {
-        notify("已复制 " + count + (links ? " 条邀请链接" : " 个邀请码"), "success");
-        if (selected.size && count !== selected.size) onChange?.();
-      }
-    } catch (reason) {
-      if (!controller.signal.aborted) {
-        notify(describeError(reason), "error");
-        onChange?.();
-      }
+      if (!controller.signal.aborted)
+        notify(
+          (type === "file" ? "已导出 " : "已复制 ") +
+            count +
+            (type === "link" ? " 条邀请链接" : " 个" + name),
+          "success",
+        );
+    } catch (err) {
+      if (!controller.signal.aborted) notify(describeError(err), "error");
     } finally {
       task.current = null;
-      if (!controller.signal.aborted) setCopying(undefined);
+      if (!controller.signal.aborted) setWorking(undefined);
     }
   }
-
   return (
     <>
-      {(["codes", "links"] as const).map((type) => {
-        const Icon = type === "codes" ? Copy : Link2;
-        const label = prefix + (type === "codes" ? "邀请码" : "链接");
+      {(["code", "link", "file"] as const).map((type) => {
+        if ((type === "link" && selection.kind !== "invite") || (type === "file" && !exportable)) return null;
+        const Icon = type === "code" ? Copy : type === "link" ? Link2 : Download;
+        const label = (type === "file" ? "导出" : "复制") + prefix + (type === "link" ? "邀请链接" : name);
         return (
           <GlassButton
             key={type}
-            variant={compact ? "ghost" : type === "codes" ? "tinted" : "subtle"}
-            size={compact ? "icon" : "md"}
             aria-label={label}
             title={label}
-            loading={copying === type}
-            pendingLabel="复制中"
-            disabled={Boolean(copying)}
+            size={compact ? "icon" : "sm"}
+            variant={compact ? "ghost" : "subtle"}
+            disabled={disabled || !!working}
+            loading={working === type}
             onClick={() => copy(type)}
           >
-            <Icon size={17} aria-hidden="true" />
-            {!compact && label}
+            <Icon size={16} aria-hidden />
+            {!compact && (type === "file" ? "导出 TXT" : type === "code" ? "复制" + name : "复制链接")}
           </GlassButton>
         );
       })}
-      <ManualCopy manual={manual} onClose={() => setManual("")} />
+      <GlassModal open={!!manual} onClose={() => show("")} title="手动复制" size="sm">
+        <p className="mb-3 text-sm">浏览器无法访问剪贴板，请选中下方内容复制。</p>
+        <textarea
+          className="code-copy-area"
+          aria-label="待复制内容"
+          readOnly
+          value={manual}
+          onClick={(event) => event.currentTarget.select()}
+          onFocus={(event) => event.currentTarget.select()}
+        />
+      </GlassModal>
     </>
-  );
-}
-
-export function ManualCopy({ manual, onClose }: { manual: string; onClose: () => void }) {
-  return (
-    <GlassModal open={!!manual} onClose={onClose} title="手动复制" size="sm">
-      <p className="mb-3 text-sm text-[var(--ink-secondary)]">浏览器无法复制，请选中下方内容后复制。</p>
-      <textarea
-        className="invite-manual"
-        aria-label="待复制内容"
-        readOnly
-        value={manual}
-        onFocus={(event) => event.currentTarget.select()}
-        onClick={(event) => event.currentTarget.select()}
-      />
-    </GlassModal>
   );
 }

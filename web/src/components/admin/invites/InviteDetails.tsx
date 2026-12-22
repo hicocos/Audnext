@@ -1,409 +1,326 @@
-import { TrailPager } from "@/components/Pager";
-import { useLayoutEffect, useRef, useState } from "react";
-import { Link } from "react-router";
-import { Ban, ChevronRight } from "lucide-react";
-import { CopyButton, GlassBadge, GlassButton, GlassModal, InfoCallout } from "@/components/glass";
-import { RemoveRecords } from "@/components/RemoveRecords";
+import { useState, useEffect } from "react";
+import { ArrowRight, Eye, EyeOff, Pause, Play, Ban, Trash2 } from "lucide-react";
+import { GlassBadge, GlassButton, GlassModal, InfoCallout } from "@/components/glass";
 import { useApp } from "@/contexts/AppContext";
 import { useToast } from "@/contexts/ToastContext";
-import { describeError, shouldDiscardData } from "@/lib/api";
-import { formatShortDateTime, inviteDisplay } from "@/lib/format";
-import { accessName, batchPath, inviteLink, readCodes, serviceDays } from "@/lib/invitations";
-import type { Invite, InviteBatch, InviteStatus } from "@/lib/types";
-import { CopyInvites, ManualCopy } from "./CopyInvites";
+import { ApiError, describeError } from "@/lib/api";
+import { formatFullDateTime as date } from "@/lib/format";
+import {
+  actions,
+  endpoint,
+  kindLabels,
+  displayCode,
+  grantLabel,
+  maskedCode,
+  receiveCodes,
+  states,
+  supports,
+  targetLabel,
+  type BatchSummary,
+  type CodeEntry,
+  type CodeAction,
+  type CodeStatus,
+  type Selection,
+} from "@/lib/invitations";
+import { CopyCodes } from "./CopyInvites";
 import { RedemptionLog } from "./RedemptionLog";
 
-interface Props {
-  batch: InviteBatch;
-  onClose: () => void;
-  onRemoved: () => void;
-  onResume: () => void;
-  reload: () => void;
+const actionIcons = { disable: Pause, enable: Play, revoke: Ban, delete: Trash2 };
+export type Change = { selection: Selection; action: CodeAction; label: string };
+type Snapshot = { count: number; more: boolean; snapshot: string };
+const danger = (action: CodeAction) => action === "delete" || action === "revoke";
+
+export function CodeState({ status }: { status: CodeStatus }) {
+  const tones = {
+    active: "success",
+    disabled: "warning",
+    revoked: "danger",
+    expired: "neutral",
+    used: "neutral",
+  } as const;
+  return <GlassBadge tone={tones[status]}>{states[status]}</GlassBadge>;
 }
 
-const filters = [
-  ["", "全部"],
-  ["active", "可用"],
-  ["used", "已使用"],
-  ["revoked", "已撤销"],
-] as const;
+export function CodeActions({ row, change }: { row: CodeEntry | BatchSummary; change: (v: Change) => void }) {
+  const single = "code_id" in row;
+  const selection: Selection = single
+    ? { kind: row.kind, ids: [row.code_id] }
+    : { kind: row.kind, batch_id: row.batch_id };
+  const label = single
+    ? maskedCode(row)
+    : [row.note, "批次 " + row.batch_id.slice(0, 8)].filter(Boolean).join(" · ");
+  const available = (action: CodeAction) => {
+    if (single) return supports(row, action);
+    if (row.pending) return action === "revoke";
+    if (action === "disable") return row.active > 0;
+    if (action === "enable") return row.disabled > 0;
+    if (action === "revoke") return row.active + row.disabled > 0;
+    return row.unused > 0;
+  };
+  return (
+    <div className="code-actions">
+      {(Object.keys(actions) as CodeAction[]).filter(available).map((action) => {
+        const Icon = actionIcons[action];
+        const title = single
+          ? actions[action]
+          : action === "delete"
+            ? "删除未用码"
+            : row.pending
+              ? "停止生成并撤销"
+              : actions[action] + "整批";
+        return (
+          <GlassButton
+            key={action}
+            variant="subtle"
+            size="sm"
+            className={danger(action) ? "code-risk" : ""}
+            onClick={() => change({ selection, action, label })}
+          >
+            <Icon size={15} />
+            {title}
+          </GlassButton>
+        );
+      })}
+    </div>
+  );
+}
 
-export function InviteDetails({ batch, onClose, onResume, onRemoved, reload }: Props) {
+export function ConfirmChange({
+  value,
+  onClose,
+  done,
+}: {
+  value: Change;
+  onClose: () => void;
+  done: () => void;
+}) {
   const { accountRequest } = useApp();
   const { notify } = useToast();
-  const [selected, setSelected] = useState(new Set<number>());
-  const [filter, setFilter] = useState<InviteStatus | "">("");
-  const [trail, setTrail] = useState<number[]>([]);
-  const [rows, setRows] = useState<Invite[]>([]);
-  const [total, setTotal] = useState<number>();
-  const [next, setNext] = useState<number | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState("");
-  const [revision, setRevision] = useState(0);
-  const [manual, setManual] = useState("");
-  const [confirm, setConfirm] = useState<Invite | "all">();
-  const [revoking, setRevoking] = useState(false);
-  const [revokeError, setRevokeError] = useState("");
-  const list = useRef<HTMLDivElement>(null);
-  const after = trail.at(-1) ?? 0;
-  const multiple = batch.generated > 1;
-  const single = multiple ? undefined : rows[0];
-
-  function pageTo(nextTrail: number[]) {
-    setTrail(nextTrail);
-    list.current?.closest(".glass-scroll")?.scrollTo(0, 0);
-  }
-
-  function afterRemoval() {
-    if (batch.active + batch.used + batch.revoked === 1) return onRemoved();
-    if (rows.length === 1 && next === null) {
-      if (trail.length) setTrail(trail.slice(0, -1));
-      else setFilter("");
-    }
-    refresh();
-  }
-
-  function refresh() {
-    setSelected(new Set());
-    setRevision((n) => n + 1);
-    reload();
-  }
-
-  useLayoutEffect(() => {
-    setRows([]);
-    setNext(null);
-    setTotal(undefined);
-  }, [after, batch.batch_id, filter]);
-
-  useLayoutEffect(() => {
-    const controller = new AbortController();
-    setLoading(true);
-    setError("");
-
-    readCodes(accountRequest, batch.batch_id, after, filter, controller.signal, true).then(
-      (page) => {
-        if (controller.signal.aborted) return;
-        setRows(page.items);
-        setNext(page.next_after);
-        setTotal(page.total_pages);
-        setLoading(false);
-      },
-      (reason) => {
-        if (controller.signal.aborted) return;
-        setLoading(false);
-        if (shouldDiscardData(reason)) {
-          setRows([]);
-          setNext(null);
-          setTotal(undefined);
-        }
-        setError(describeError(reason));
-      },
-    );
-    return () => controller.abort();
-  }, [accountRequest, after, batch.batch_id, filter, revision]);
-
-  function toggle(position: number) {
-    setSelected((previous) => {
-      const updated = new Set(previous);
-      if (updated.has(position)) updated.delete(position);
-      else updated.add(position);
-      return updated;
-    });
-  }
-
-  async function revoke() {
-    if (!confirm || revoking) return;
-    setRevoking(true);
-    setRevokeError("");
+  const [preview, setPreview] = useState<Snapshot>();
+  const [busy, setBusy] = useState(false);
+  const [error, fail] = useState("");
+  const { action, selection, label } = value;
+  const name = kindLabels[selection.kind];
+  const verb = actions[action];
+  useEffect(() => {
+    const c = new AbortController();
+    void accountRequest<Snapshot>(endpoint + "/change", "POST", { ...selection, action }, undefined, c.signal)
+      .then((v) => {
+        if (!c.signal.aborted) setPreview(v);
+      })
+      .catch((e) => {
+        if (!c.signal.aborted)
+          fail(
+            e instanceof ApiError && e.code === "STATE_CONFLICT"
+              ? "状态已变化，已使用的码不能删除。请刷新后重试。"
+              : describeError(e),
+          );
+      });
+    return () => c.abort();
+  }, [accountRequest, selection, action]);
+  async function submit() {
+    if (!preview || busy) return;
+    setBusy(true);
     try {
-      if (confirm === "all") {
-        const { revoked } = await accountRequest<{ revoked: number }>(
-          batchPath(batch.batch_id) + "/revoke",
-          "POST",
-        );
-        notify("已撤销 " + revoked + " 个邀请码", "success");
-      } else {
-        await accountRequest("/admin/invites/" + confirm.invite_id + "/revoke", "POST");
-        notify("邀请码已撤销", "success");
-      }
-      setConfirm(undefined);
-      if (confirm === "all" || !multiple) {
-        reload();
-        onClose();
-      } else {
-        setTrail([]);
-        refresh();
-      }
-    } catch (reason) {
-      setRevokeError(describeError(reason));
-      refresh();
+      const re = await accountRequest<Snapshot>(endpoint + "/change", "POST", {
+        ...selection,
+        action,
+        snapshot: preview.snapshot,
+      });
+      notify(re.count ? "已" + verb + " " + re.count + " 个" + name : "已停止后续生成", "success");
+      done();
+    } catch (e) {
+      fail(
+        e instanceof ApiError && e.status === 409
+          ? "记录已变化，本次操作未执行。请刷新后重新选择。"
+          : describeError(e),
+      );
     } finally {
-      setRevoking(false);
+      setBusy(false);
     }
   }
-
-  function removeButton(entry: Invite) {
-    if (batch.pending) return null;
-    const active = entry.status === "active";
-    return (
-      <RemoveRecords
-        label={"删除第 " + entry.position + " 个邀请码记录"}
-        title="删除邀请记录"
-        text={active && entry.code && multiple ? undefined : "删除"}
-        remove={() =>
-          accountRequest("/admin/invites/" + entry.invite_id + (active ? "?revoke=true" : ""), "DELETE")
-        }
-        onRemoved={afterRemoval}
-      >
-        删除{multiple ? "第 " + entry.position + " 个邀请码" : "这个邀请码"}的记录？
-        {active && <strong className="block text-[var(--danger)]">该邀请码和链接会立即失效。</strong>}
-        {entry.username ? "「" + entry.username + "」的" : "已注册账号的"}
-        服务期限和权限均保留。删除后无法恢复。
-      </RemoveRecords>
-    );
-  }
-
-  const canCopy = multiple ? batch.active > 0 : !!single?.code;
-  const available = multiple ? batch.active > 0 || batch.pending : single?.status === "active";
   return (
-    <>
-      <GlassModal
-        open
-        title={batch.note || (multiple ? "邀请码" : "邀请码详情")}
-        subtitle={accessName(batch) + " · " + serviceDays(batch.membership_days)}
-        size={multiple ? "md" : "sm"}
-        className={multiple ? "invite-details invite-many" : "invite-details"}
-        onClose={onClose}
-        footer={
-          canCopy && (
-            <div className="invite-copy-bar">
-              {selected.size > 0 && (
-                <div className="invite-selection">
-                  已选 {selected.size} 个
-                  <button type="button" onClick={() => setSelected(new Set())}>
-                    取消选择
-                  </button>
-                </div>
-              )}
-              <CopyInvites
-                batch={batch.batch_id}
-                multiple={multiple}
-                selected={selected}
-                onChange={refresh}
-              />
-            </div>
-          )
-        }
-      >
-        <div ref={list} className="space-y-3">
-          {batch.pending && batch.mine && (
-            <GlassButton variant="tinted" onClick={onResume}>
-              继续生成 · 已完成 {batch.generated}/{batch.quantity}
-            </GlassButton>
-          )}
-          {multiple && (
-            <div className="invite-filters" role="group" aria-label="按邀请码状态筛选">
-              {filters.map(([id, name]) => (
-                <button
-                  type="button"
-                  key={id}
-                  aria-pressed={filter === id}
-                  onClick={() => {
-                    if (filter === id) return;
-                    setSelected(new Set());
-                    setFilter(id);
-                    setTrail([]);
-                  }}
-                >
-                  {name}
-                </button>
-              ))}
-            </div>
-          )}
-          {loading && (
-            <span role="status" className="sr-only">
-              正在更新邀请码
-            </span>
-          )}
-          {error && (
-            <InfoCallout tone="warning">
-              {error}{" "}
-              <button type="button" className="underline" onClick={refresh}>
-                重新加载
-              </button>
-            </InfoCallout>
-          )}
-          {!loading && !error && !rows.length && <p className="invite-empty">暂无符合条件的邀请码</p>}
-          {single?.code && (
-            <div className="invite-single">
-              <code className="ticket-code">{inviteDisplay(single.code)}</code>
-              {typeof navigator.share === "function" && (
-                <CopyButton
-                  size="sm"
-                  variant="ghost"
-                  value={inviteLink(single.code, window.location.origin)}
-                  share={{ title: "邀请注册" }}
-                >
-                  分享
-                </CopyButton>
-              )}
-            </div>
-          )}
-          <ul className="invite-code-list" aria-busy={loading} inert={loading}>
-            {rows.map((entry) =>
-              !multiple && entry.code ? null : (
-                <li key={entry.invite_id} data-state={entry.status}>
-                  {entry.code && multiple && (
-                    <>
-                      <label className="invite-select">
-                        <input
-                          type="checkbox"
-                          checked={selected.has(entry.position)}
-                          onChange={() => toggle(entry.position)}
-                          aria-label={"选择第 " + entry.position + " 个邀请码"}
-                        />
-                        <code className="ticket-code">{inviteDisplay(entry.code)}</code>
-                      </label>
-                      <div className="invite-line-actions">
-                        <CopyButton
-                          variant="ghost"
-                          size="icon"
-                          aria-label={"复制第 " + entry.position + " 个邀请码"}
-                          title="复制邀请码"
-                          value={entry.code}
-                          onManual={setManual}
-                        />
-                        <CopyButton
-                          variant="ghost"
-                          size="icon"
-                          kind="link"
-                          aria-label={"复制第 " + entry.position + " 条链接"}
-                          title="复制链接"
-                          value={inviteLink(entry.code, window.location.origin)}
-                          onManual={setManual}
-                        />
-                        <GlassButton
-                          size="icon"
-                          variant="ghost"
-                          className="invite-revoke"
-                          aria-label={"撤销第 " + entry.position + " 个邀请码"}
-                          title="撤销邀请码"
-                          onClick={() => {
-                            setConfirm(entry);
-                            setRevokeError("");
-                          }}
-                        >
-                          <Ban size={16} aria-hidden="true" />
-                        </GlassButton>
-                        {removeButton(entry)}
-                      </div>
-                    </>
-                  )}
-                  {!entry.code && (
-                    <>
-                      <div className="flex min-w-0 flex-wrap items-center gap-2">
-                        {multiple && (
-                          <span className="text-sm text-[var(--ink-muted)]">#{entry.position}</span>
-                        )}
-                        <GlassBadge tone={entry.status === "used" ? "accent" : "neutral"}>
-                          {entry.status === "active" ? "可用" : entry.status === "used" ? "已使用" : "已撤销"}
-                        </GlassBadge>
-                        {entry.status === "active" && <span className="text-xs">原码无法重新读取</span>}
-                        {entry.username && (
-                          <Link
-                            className="invite-member"
-                            to={"/admin/users?q=" + encodeURIComponent(entry.username)}
-                          >
-                            {entry.username}
-                            <ChevronRight size={14} />
-                          </Link>
-                        )}
-                      </div>
-                      {entry.redeemed_at && (
-                        <span className="text-xs text-[var(--ink-muted)]">
-                          {formatShortDateTime(entry.redeemed_at)}
-                        </span>
-                      )}
-                      {removeButton(entry)}
-                      {multiple && entry.status === "active" && (
-                        <GlassButton
-                          variant="ghost"
-                          size="sm"
-                          className="invite-revoke"
-                          onClick={() => {
-                            setConfirm(entry);
-                            setRevokeError("");
-                          }}
-                        >
-                          撤销
-                        </GlassButton>
-                      )}
-                    </>
-                  )}
-                </li>
-              ),
+    <GlassModal
+      open
+      title={verb + name}
+      size="sm"
+      onClose={() => !busy && onClose()}
+      footer={
+        <>
+          <GlassButton disabled={busy} onClick={onClose}>
+            取消
+          </GlassButton>
+          <GlassButton
+            variant={danger(action) ? "danger" : "tinted"}
+            disabled={!preview || !!error}
+            loading={busy}
+            onClick={submit}
+          >
+            确认{verb}
+          </GlassButton>
+        </>
+      }
+    >
+      <div className="space-y-3 text-sm">
+        <p className="break-all">{label}</p>
+        {preview && (
+          <>
+            <p className="font-semibold text-base">
+              {preview.count ? "将" + verb + " " + preview.count + " 个" + name : "将停止本批后续生成"}
+            </p>
+            <p>
+              {action === "disable"
+                ? "这些码会立即暂停使用。启用后可继续使用剩余次数。"
+                : action === "enable"
+                  ? "未过期的停用码将恢复使用，不会重置已使用次数。"
+                  : action === "revoke"
+                    ? "剩余次数将永久失效，已经注册的账号和兑换过的期限不受影响。"
+                    : "仅删除从未使用的码，删除后无法恢复。已使用的码和核销记录会保留。"}
+            </p>
+            {preview.more && (
+              <InfoCallout tone="warning">一次最多处理 10,000 个码，剩余记录可稍后继续处理。</InfoCallout>
             )}
-          </ul>
-          {single && single.max_uses > 1 && single.uses > 0 && <RedemptionLog invite={single} />}
-          <TrailPager
-            label="邀请码翻页"
-            trail={trail}
-            setTrail={pageTo}
-            busy={loading}
-            next={next}
-            total={total}
-          />
-          {available && (
-            <div className="invite-end">
-              <GlassButton
-                variant="ghost"
-                size="sm"
-                className="invite-revoke"
-                onClick={() => {
-                  setRevokeError("");
-                  setConfirm(multiple ? "all" : single);
-                }}
-              >
-                <Ban size={15} />
-                {multiple ? "撤销本批可用码" : "撤销邀请码"}
-              </GlassButton>
-              {single?.code && removeButton(single)}
+          </>
+        )}
+        {error ? (
+          <p role="alert" className="text-[var(--danger)]">
+            {error}
+          </p>
+        ) : (
+          !preview && <p role="status">正在核对记录…</p>
+        )}
+      </div>
+    </GlassModal>
+  );
+}
+
+export function InviteDetails({
+  row,
+  onClose,
+  change,
+  viewBatch,
+  resume,
+}: {
+  row: CodeEntry | BatchSummary;
+  onClose: () => void;
+  change: (v: Change) => void;
+  viewBatch: (id: string) => void;
+  resume: (b: BatchSummary) => void;
+}) {
+  const { accountRequest } = useApp();
+  const [clear, setClear] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, fail] = useState("");
+  const single = "code_id" in row;
+  const title = kindLabels[row.kind];
+  const active = single ? row.status === "active" : row.active > 0;
+  const selection: Selection = single
+    ? { kind: row.kind, ids: [row.code_id] }
+    : { kind: row.kind, batch_id: row.batch_id };
+  async function reveal() {
+    if (clear) {
+      setClear("");
+      return;
+    }
+    setBusy(true);
+    try {
+      fail("");
+      const [first] = await receiveCodes(accountRequest, selection, new AbortController().signal);
+      setClear(displayCode(first.code, row.kind));
+    } catch (err) {
+      fail(describeError(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+  useEffect(() => {
+    if (!clear) return;
+    const timer = setTimeout(() => setClear(""), 30000);
+    const hide = () => {
+      if (document.hidden) setClear("");
+    };
+    document.addEventListener("visibilitychange", hide);
+    return () => {
+      clearTimeout(timer);
+      document.removeEventListener("visibilitychange", hide);
+    };
+  }, [clear]);
+  return (
+    <GlassModal open title={title + (single ? "详情" : "批次")} onClose={onClose}>
+      <div className="space-y-4 code-detail">
+        <div className="code-info">
+          <div className="code-split">
+            {single ? (
+              <>
+                <code>{clear || maskedCode(row)}</code>
+                <CodeState status={row.status} />
+              </>
+            ) : (
+              <>
+                <strong>{row.note || "未备注批次"}</strong>
+                <GlassBadge>
+                  {row.active} / {row.total} 可用
+                </GlassBadge>
+              </>
+            )}
+          </div>
+          {active && (
+            <div className="code-actions">
+              {single && row.suffix && (
+                <GlassButton variant="subtle" size="sm" loading={busy} onClick={reveal}>
+                  {clear ? <EyeOff size={15} /> : <Eye size={15} />}
+                  {clear ? "隐藏" : "查看完整码"}
+                </GlassButton>
+              )}
+              {(!single || row.suffix) && <CopyCodes selection={selection} exportable={!single} />}
+              {single && !row.suffix && <p className="code-muted">此历史码仅能用原码兑换，无法重新显示。</p>}
             </div>
+          )}
+          {error && <p role="alert">{error}</p>}
+        </div>
+        <dl>
+          <dt>会员期限</dt>
+          <dd>{grantLabel(row)}</dd>
+          {row.kind === "invite" && (
+            <>
+              <dt>授权角色组</dt>
+              <dd>{row.group_name || "历史授权"}</dd>
+            </>
+          )}
+          <dt>适用账号</dt>
+          <dd>{targetLabel(row)}</dd>
+          <dt>使用次数</dt>
+          <dd>
+            {row.uses} / {single ? row.max_uses : row.capacity}
+            {row.kind === "renewal" && " · 每人每码最多 " + row.per_user_limit + " 次"}
+          </dd>
+          <dt>兑换截止</dt>
+          <dd>{row.expires_at ? date(row.expires_at) : "不限时间"}</dd>
+          <dt>生成时间</dt>
+          <dd>{date(row.created_at)}</dd>
+          <dt>发放人</dt>
+          <dd>{row.issuer}</dd>
+          <dt>批次编号</dt>
+          <dd>
+            {row.batch_id.slice(0, 8)}
+            {single && " · 第 " + row.position + " 个"}
+          </dd>
+          <dt>备注</dt>
+          <dd>{row.note || "无"}</dd>
+        </dl>
+        <div className="code-split">
+          <GlassButton size="sm" variant="ghost" onClick={() => viewBatch(row.batch_id)}>
+            查看本批 <ArrowRight size={14} />
+          </GlassButton>
+          {!single && row.pending && row.mine && (
+            <GlassButton size="sm" variant="tinted" onClick={() => resume(row)}>
+              继续生成
+            </GlassButton>
           )}
         </div>
-      </GlassModal>
-      <ManualCopy manual={manual} onClose={() => setManual("")} />
-      <GlassModal
-        open={!!confirm}
-        onClose={() => {
-          if (!revoking) setConfirm(undefined);
-        }}
-        size="sm"
-        title={confirm === "all" ? "撤销本批可用码？" : "撤销邀请码？"}
-        footer={
-          <>
-            <GlassButton variant="ghost" disabled={revoking} onClick={() => setConfirm(undefined)}>
-              取消
-            </GlassButton>
-            <GlassButton variant="danger" loading={revoking} pendingLabel="撤销中" onClick={revoke}>
-              确认撤销
-            </GlassButton>
-          </>
-        }
-      >
-        <p className="text-sm leading-6">
-          {confirm === "all"
-            ? "本批所有未使用的邀请码和链接将立即失效。"
-            : "此邀请码和对应的链接将立即失效。"}
-          {confirm === "all" && batch.pending && "未完成的生成任务也会结束。"}
-          已注册账号不受影响。
-        </p>
-        {revokeError && (
-          <p role="alert" className="mt-2 text-sm text-[var(--danger)]">
-            {revokeError}
-          </p>
-        )}
-      </GlassModal>
-    </>
+        <CodeActions row={row} change={change} />
+        {single && row.uses > 0 && <RedemptionLog row={row} />}
+      </div>
+    </GlassModal>
   );
 }

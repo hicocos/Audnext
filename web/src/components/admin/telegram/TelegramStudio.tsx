@@ -3,6 +3,7 @@ import { Eye, RotateCcw, Save } from "lucide-react";
 import { GlassBadge, GlassButton, GlassModal } from "@/components/glass";
 import type { TelegramSettings } from "@/lib/telegram";
 import { menuProblem, type TelegramMenu, type TelegramTemplate } from "@/lib/telegramMenu";
+import { TelegramServices } from "./TelegramServices";
 import { TelegramButtons } from "./TelegramButtons";
 import { TelegramMessages } from "./TelegramMessages";
 import { TelegramPreview } from "./TelegramPreview";
@@ -10,6 +11,7 @@ import { TelegramPreview } from "./TelegramPreview";
 interface Props {
   config: TelegramSettings;
   messages: boolean;
+  services: boolean;
   menu: TelegramMenu;
   busy: boolean;
   dirty: boolean;
@@ -23,6 +25,7 @@ interface Props {
 export function TelegramStudio({
   config,
   messages,
+  services,
   menu,
   busy,
   dirty,
@@ -53,7 +56,9 @@ export function TelegramStudio({
     <>
       <div className="tg-studio">
         <fieldset disabled={busy} className="min-w-0 space-y-4">
-          {messages ? (
+          {services ? (
+            <TelegramServices menu={menu} context={config.context} change={update} />
+          ) : messages ? (
             <TelegramMessages
               config={config}
               menu={menu}
@@ -70,19 +75,19 @@ export function TelegramStudio({
         <aside className="tg-preview-sticky">
           {sample}
           <div className="tg-live-state">
-            <GlassBadge tone={config.enabled ? "success" : "neutral"}>
-              {config.enabled ? "机器人已开启" : "机器人已关闭"}
+            <GlassBadge tone={config.running ? "success" : "neutral"}>
+              {config.running ? "机器人已开启" : "机器人已关闭"}
             </GlassBadge>
             <p className="tg-small">
-              {config.enabled
+              {config.running
                 ? "保存后旧菜单失效，下一次操作会载入新菜单。"
-                : "可先编辑和保存。开启强制绑定后，读者才会看到菜单。"}
+                : "可先编辑和保存。启动机器人后，读者才会看到菜单。"}
             </p>
           </div>
         </aside>
       </div>
       <div className="tg-line px-1">
-        <span className="tg-small">菜单、文案和提醒一起保存。保存不会改变强制绑定状态。</span>
+        <span className="tg-small">服务、菜单、文案和提醒一起保存。保存不会改变强制绑定状态。</span>
         <GlassButton size="sm" disabled={busy} variant="ghost" onClick={() => setRestore(true)}>
           <RotateCcw size={14} />
           恢复全部默认
@@ -94,10 +99,10 @@ export function TelegramStudio({
             {warning}
           </p>
         )}
-        {dirty && config.enabled && wasOpen("register") && !isOpen("register") && (
+        {dirty && config.running && wasOpen("register") && !isOpen("register") && (
           <p className="tg-small w-full">保存会取消尚未完成的私聊注册，已有账号的绑定码仍然有效。</p>
         )}
-        {dirty && config.enabled && !wasOpen("remind") && isOpen("remind") && config.subscribed > 0 && (
+        {dirty && config.running && !wasOpen("remind") && isOpen("remind") && config.subscribed > 0 && (
           <p className="tg-small w-full">保存会恢复 {config.subscribed} 位读者的提醒订阅。</p>
         )}
         <span className="tg-small mr-auto tg-save-text">{dirty ? "有未保存的修改" : "与已保存设置一致"}</span>
@@ -144,7 +149,9 @@ export function TelegramStudio({
           </>
         }
       >
-        <p className="tg-note">按钮、链接、消息和提醒将恢复为默认值。保存后生效，账号绑定和令牌会保留。</p>
+        <p className="tg-note">
+          服务、按钮、链接、消息和提醒将恢复为默认值。保存后生效，账号绑定和令牌会保留。
+        </p>
       </GlassModal>
     </>
   );

@@ -1,508 +1,352 @@
 import { useState } from "react";
-import { Check, ChevronDown, ListChecks, Plus, Trash2 } from "lucide-react";
+import { BookOpen, Copy, RotateCcw, SlidersHorizontal } from "lucide-react";
 import { useApp } from "@/contexts/AppContext";
 import { useToast } from "@/contexts/ToastContext";
-import { describeError } from "@/lib/api";
-import {
-  GROUP_LIBRARY_LIMIT,
-  applyGroupRights,
-  describeRights,
-  groupGrant,
-  groupRights,
-  rightLabels,
-  updateRights,
-  type Rights,
-} from "@/lib/grants";
+import { ApiError, describeError } from "@/lib/api";
+import { canInviteToGroup, groupChanges, groupGrant, groupRights } from "@/lib/grants";
+import { quotas } from "@/lib/rules";
 import type { AccessGroup, Library, GroupGrant } from "@/lib/types";
-import { GlassButton, GlassInput, GlassModal, GlassSelect, InfoCallout } from "@/components/glass";
+import { GlassButton, GlassInput, GlassModal, GlassTabs, InfoCallout } from "@/components/glass";
+import { GroupLibraries } from "./GroupLibraries";
+import { GroupLimitFields } from "./GroupLimitFields";
+import { CopyLimits } from "./CopyLimits";
+import "@/styles/role-groups.css";
 
-const browse: Rights = { read: true, play: false, group: false, edit: false, publish: false, manage: false };
-const listen = { ...browse, play: true };
-const presets = [
-  { label: "仅浏览", rights: browse },
-  { label: "听书", rights: listen },
-  { label: "可下载", rights: { ...listen, group: true } },
-  { label: "书库运营", rights: { ...listen, edit: true, publish: true, manage: true } },
-];
-
-function PermissionChoices({
-  readerOnly,
-  label,
-  rights,
-  change,
-}: {
-  readerOnly?: boolean;
-  label: string;
-  rights: Rights;
-  change: (rights: Rights) => void;
-}) {
-  const keys = Object.keys(rightLabels) as (keyof Rights)[];
-  return (
-    <>
-      <div className="choice-strip" role="group" aria-label={label + "权限模板"}>
-        {(readerOnly ? presets.slice(0, 2) : presets).map(({ label, rights: preset }) => (
-          <button
-            type="button"
-            key={label}
-            aria-pressed={keys.every((key) => rights[key] === preset[key])}
-            onClick={() => change(preset)}
-          >
-            {label}
-          </button>
-        ))}
-      </div>
-      {!readerOnly && (
-        <div className="grant-toggles" role="group" aria-label={label + "详细权限"}>
-          {keys.map((key) => (
-            <button
-              type="button"
-              key={key}
-              aria-pressed={rights[key]}
-              disabled={!rights.read && (key === "play" || key === "group")}
-              onClick={() => change(updateRights(rights, key, !rights[key]))}
-            >
-              <span>{rights[key] && <Check size={14} strokeWidth={2.5} />}</span>
-              {rightLabels[key]}
-            </button>
-          ))}
-        </div>
-      )}
-      {!keys.some((k) => rights[k]) && (
-        <p className="text-xs text-[var(--warning)]">请勾选至少一项权限，或移除这座书库。</p>
-      )}
-    </>
-  );
-}
-
-function LibraryGrant({
-  readerOnly,
-  library,
-  rights,
-  change,
-  remove,
-  expanded,
-  toggle,
-}: {
-  readerOnly?: boolean;
-  library: Library;
-  rights: Rights;
-  change: (rights: Rights) => void;
-  remove: () => void;
-  expanded: boolean;
-  toggle?: () => void;
-}) {
-  return (
-    <section className="group-grant">
-      <div className="flex items-center justify-between gap-2">
-        {toggle ? (
-          <button
-            type="button"
-            className="flex min-h-11 min-w-0 flex-1 items-center gap-2 text-left"
-            aria-expanded={expanded}
-            onClick={toggle}
-          >
-            <ChevronDown size={16} className={expanded ? "shrink-0 -rotate-180" : "shrink-0"} />
-            <span className="min-w-0">
-              <strong className="text-sm font-semibold">{library.name}</strong>
-              <span
-                className={
-                  "mt-0.5 block text-xs " +
-                  (Object.values(rights).some(Boolean) ? "text-[var(--ink-muted)]" : "text-[var(--warning)]")
-                }
-              >
-                {Object.values(rights).some(Boolean) ? describeRights(rights) : "请至少选择一项权限"}
-              </span>
-            </span>
-          </button>
-        ) : (
-          <h3 className="min-w-0 text-[.95rem] font-semibold">{library.name}</h3>
-        )}
-        <GlassButton
-          size="icon"
-          variant="ghost"
-          className="shrink-0"
-          aria-label={"移除" + library.name}
-          onClick={remove}
-        >
-          <Trash2 size={16} />
-        </GlassButton>
-      </div>
-      {expanded && (
-        <PermissionChoices readerOnly={readerOnly} label={library.name} rights={rights} change={change} />
-      )}
-    </section>
-  );
-}
-
-function BulkPermissions({
-  readerOnly,
-  libraries,
-  grants,
-  apply,
-  close,
-}: {
-  readerOnly?: boolean;
-  libraries: Library[];
-  grants: GroupGrant[];
-  apply: (grants: GroupGrant[]) => void;
-  close: () => void;
-}) {
-  const [selected, setSelected] = useState(() => new Set<string>());
-  const [rights, setRights] = useState<Rights>(listen);
-  const [term, setTerm] = useState("");
-  const assignment = new Map(grants.map((row) => [row.library_id, row]));
-  const matches = libraries.filter((lib) =>
-    lib.name.toLocaleLowerCase().includes(term.trim().toLocaleLowerCase()),
-  );
-  const all = matches.length > 0 && matches.every((lib) => selected.has(lib.library_id));
-  const existing = [...selected].filter((id) => assignment.has(id)).length;
-  const overLimit = grants.length + selected.size - existing > GROUP_LIBRARY_LIMIT;
-  function select(rows: Library[], add: boolean) {
-    const next = new Set(selected);
-    for (const row of rows) {
-      if (add) next.add(row.library_id);
-      else next.delete(row.library_id);
-    }
-    setSelected(next);
-  }
-  return (
-    <GlassModal
-      open
-      size="lg"
-      title="批量设置书库权限"
-      subtitle="设置会加入草稿，保存角色组后生效"
-      onClose={close}
-      footer={
-        <>
-          <GlassButton onClick={close}>取消</GlassButton>
-          <GlassButton
-            variant="tinted"
-            disabled={!selected.size || overLimit || !Object.values(rights).some(Boolean)}
-            onClick={() => apply(applyGroupRights(grants, selected, rights))}
-          >
-            应用到 {selected.size} 座书库
-          </GlassButton>
-        </>
-      }
-    >
-      <div className="space-y-4">
-        <section className="group-grant">
-          <PermissionChoices readerOnly={readerOnly} label="批量" rights={rights} change={setRights} />
-        </section>
-        {libraries.length > 6 && (
-          <GlassInput
-            aria-label="搜索书库"
-            type="search"
-            placeholder="搜索书库"
-            value={term}
-            onChange={(event) => setTerm(event.target.value)}
-          />
-        )}
-        <div>
-          <div className="flex flex-wrap items-center justify-between gap-x-3 text-sm">
-            <span className="text-[var(--ink-secondary)]" role="status">
-              已选 {selected.size} 座{existing > 0 ? " · 将覆盖其中 " + existing + " 座的权限" : ""}
-            </span>
-            <div className="flex gap-3 text-[var(--accent)]">
-              {!!selected.size && (
-                <button type="button" className="min-h-11" onClick={() => setSelected(new Set())}>
-                  清空
-                </button>
-              )}
-              {!!matches.length && (
-                <button type="button" className="min-h-11 font-medium" onClick={() => select(matches, !all)}>
-                  {all ? "取消全选" : term.trim() ? "全选结果" : "全选书库"}
-                </button>
-              )}
-            </div>
-          </div>
-          {overLimit && (
-            <p role="alert" className="mb-1 text-sm text-[var(--danger)]">
-              每个角色组最多可配置 {GROUP_LIBRARY_LIMIT} 座书库。
-            </p>
-          )}
-          <div className="divide-y divide-[var(--glass-border-subtle)]">
-            {matches.map((lib) => {
-              const grant = assignment.get(lib.library_id);
-              return (
-                <label key={lib.library_id} className="member-pick">
-                  <input
-                    type="checkbox"
-                    className="size-5 shrink-0 accent-[var(--accent)]"
-                    checked={selected.has(lib.library_id)}
-                    onChange={(event) => select([lib], event.target.checked)}
-                  />
-                  <span className="min-w-0">
-                    <strong className="font-medium">{lib.name}</strong>
-                    <span className="mt-1 block text-xs text-[var(--ink-muted)]">
-                      {grant ? "已设置 · " + describeRights(groupRights(grant)) : "尚未设置"}
-                    </span>
-                  </span>
-                </label>
-              );
-            })}
-            {!matches.length && (
-              <p className="py-5 text-center text-sm text-[var(--ink-muted)]">未找到匹配的书库</p>
-            )}
-          </div>
-        </div>
-      </div>
-    </GlassModal>
-  );
-}
-
-function asDraft(grant: GroupGrant) {
-  return groupGrant(grant.library_id, groupRights(grant));
-}
-
-export function GroupEditor({
-  initial,
-  libraries,
-  close,
-  saved,
-}: {
+type Tab = "libraries" | "limits";
+type Limits = AccessGroup["limits"];
+interface Props {
   initial?: AccessGroup;
+  template?: AccessGroup;
+  all: AccessGroup[];
   libraries: Library[];
+  start?: Tab;
   close: () => void;
   saved: (group: AccessGroup) => void;
-}) {
-  const { accountRequest } = useApp();
+}
+
+export function GroupEditor({ initial, template, all, libraries, start = "libraries", close, saved }: Props) {
+  const { accountRequest, refreshProfile } = useApp();
   const { notify } = useToast();
-  const [name, setName] = useState(initial?.name || "");
-  const [description, setDescription] = useState(initial?.description || "");
-  const [grants, setGrants] = useState<GroupGrant[]>(() => initial?.grants.map(asDraft) ?? []);
-  const [selected, setSelected] = useState("");
-  const [bulk, setBulk] = useState(false);
-  const [opened, setOpened] = useState("");
-  const compact = grants.length > 3;
-  const [error, setError] = useState("");
+  const [tab, show] = useState<Tab>(start);
+  const [name, setName] = useState(initial?.name ?? "");
+  const [description, setDescription] = useState(initial?.description ?? "");
+  const source = initial ?? template;
+  const [grants, setGrants] = useState<GroupGrant[]>(
+    () => source?.grants.map((g) => groupGrant(g.library_id, groupRights(g))) ?? [],
+  );
+  const [base] = useState(() => initial?.limits ?? all.find((g) => g.is_default)?.limits);
+  const [limits, update] = useState(() => template?.limits ?? base);
+  const [copy, setCopy] = useState(false);
+  const [error, fail] = useState("");
   const [busy, setBusy] = useState(false);
   const [confirm, setConfirm] = useState<"apply" | "discard">();
-  const remaining = libraries.filter((lib) => !grants.some((g) => g.library_id === lib.library_id));
-  const pending = selected || remaining[0]?.library_id;
-  const changed = JSON.stringify(initial?.grants.map(asDraft) ?? []) !== JSON.stringify(grants);
-  const dirty = changed || name !== (initial?.name || "") || description !== (initial?.description || "");
-  const readerOnly = initial?.is_default || initial?.registration_default;
-  const needsLibrary = initial?.registration_default && !initial?.is_default;
-  const valid =
-    (!needsLibrary || grants.length > 0) &&
-    !!name.trim() &&
-    grants.every((g) => Object.values(groupRights(g)).some(Boolean));
-  const closeEditor = () => {
+  const [conflict, setConflict] = useState(false);
+  const modified = quotas.filter(({ field }) => limits && base && base[field] !== limits[field]);
+  const invalid = quotas.find(
+    ({ field, min, max }) =>
+      limits && (!Number.isInteger(limits[field]) || limits[field] < min || limits[field] > max),
+  );
+  const changes = groupChanges(initial?.grants ?? [], grants);
+  const profileChanged =
+    changes.length > 0 ||
+    name.trim() !== (initial?.name ?? "") ||
+    description.trim() !== (initial?.description ?? "");
+  const dirty = profileChanged || modified.length > 0;
+  const protectedGroup = !!(initial?.is_default || initial?.registration_default);
+  const needsLibrary = initial?.registration_default && !initial.is_default && !grants.length;
+  const missingRights = grants.some((g) => !Object.values(groupRights(g)).some(Boolean));
+  const eligible = canInviteToGroup({ grants });
+  const sources = all.filter((g) => g.group_id !== initial?.group_id);
+  const assigned = new Set(libraries.map((l) => l.library_id));
+  const available = [
+    ...libraries,
+    ...(initial?.grants ?? template?.grants ?? [])
+      .filter((g) => !assigned.has(g.library_id))
+      .map((g) => ({
+        library_id: g.library_id,
+        name: g.library_name || "书库 " + g.library_id.slice(0, 8),
+        availability: "unknown" as const,
+      })),
+  ];
+  const tabs = [
+    { value: "libraries" as const, label: "书库权限", icon: <BookOpen size={16} /> },
+    {
+      value: "limits" as const,
+      label: "使用限额",
+      icon: <SlidersHorizontal size={16} />,
+      badge: modified.length || undefined,
+    },
+  ];
+  const requestClose = () => {
     if (!busy) dirty ? setConfirm("discard") : close();
   };
-  const submit = async (confirmed = false) => {
-    if (!dirty || !valid || busy) return;
-    if (!confirmed && changed && initial && (initial.member_count || initial.pending_invites)) {
+  async function submit(confirmed = false) {
+    if (busy || !dirty || conflict) return;
+    fail("");
+    if (!name.trim() || needsLibrary || missingRights) {
+      show("libraries");
+      fail(
+        !name.trim()
+          ? "请填写组名"
+          : needsLibrary
+            ? "用于开放注册的自定义组必须保留至少一座书库。"
+            : "请为已开放的每座书库设置权限。",
+      );
+      return;
+    }
+    if (invalid) {
+      show("limits");
+      fail(invalid.label + "应为 " + invalid.min + " 至 " + invalid.max + " 的整数");
+      requestAnimationFrame(() => document.getElementById("limit-" + invalid.field)?.focus());
+      return;
+    }
+    if (
+      !confirmed &&
+      initial &&
+      ((changes.length > 0 && (initial.member_count || initial.pending_invites)) ||
+        (modified.length > 0 && (initial.member_count || initial.is_default)))
+    ) {
       setConfirm("apply");
       return;
     }
     setConfirm(undefined);
-    setError("");
     setBusy(true);
     try {
-      const data = await accountRequest<AccessGroup>(
-        "/admin/groups" + (initial ? "/" + initial.group_id : ""),
-        initial ? "PUT" : "POST",
-        {
-          name: name.trim(),
-          description: description.trim(),
-          grants,
-          revision: initial?.revision,
-        },
-      );
-      notify(initial ? "角色组已更新" : "已创建「" + data.name + "」", "success");
+      let data: AccessGroup;
+      if (initial && !profileChanged && limits) {
+        const value = await accountRequest<Limits>(
+          "/admin/groups/" + initial.group_id + "/limits",
+          "PUT",
+          limits,
+        );
+        data = { ...initial, limits: value };
+      } else {
+        data = await accountRequest<AccessGroup>(
+          "/admin/groups" + (initial ? "/" + initial.group_id : ""),
+          initial ? "PUT" : "POST",
+          {
+            name: name.trim(),
+            description: description.trim(),
+            grants,
+            revision: initial?.revision,
+            limits:
+              limits && (modified.length || template)
+                ? { ...limits, revision: initial ? limits.revision : 1 }
+                : undefined,
+          },
+        );
+      }
+      if (modified.length) void refreshProfile().catch(() => notify("请刷新页面查看最新限额", "info"));
+      notify(initial ? "已保存「" + data.name + "」" : "已创建「" + data.name + "」", "success");
       saved(data);
     } catch (e) {
-      setError(describeError(e));
+      if (e instanceof ApiError && (e.code === "REVISION_MISMATCH" || e.status === 404)) {
+        setConflict(true);
+        fail("角色组、书库或限额已变化，本次未保存。请关闭后重新打开，核对最新设置。");
+      } else fail(describeError(e));
     } finally {
       setBusy(false);
     }
-  };
+  }
+
   return (
-    <GlassModal
-      open
-      onClose={closeEditor}
-      size="lg"
-      title={initial ? "编辑角色组" : "新建角色组"}
-      footer={
-        <>
-          <GlassButton disabled={busy} onClick={closeEditor}>
-            取消
-          </GlassButton>
-          <GlassButton
-            type="submit"
-            form="group-editor"
-            loading={busy}
-            disabled={!dirty || !valid}
-            variant="tinted"
-          >
-            {initial ? "保存修改" : "创建角色组"}
-          </GlassButton>
-        </>
-      }
-    >
-      <form
-        id="group-editor"
-        onSubmit={(event) => {
-          event.preventDefault();
-          void submit();
-        }}
-        className="space-y-4"
+    <>
+      <GlassModal
+        open
+        size="lg"
+        title={initial ? "编辑角色组" : "新建角色组"}
+        subtitle={
+          initial
+            ? initial.name + " · " + initial.member_count + " 名成员"
+            : template
+              ? "复制「" + template.name + "」的书库权限与限额，不复制成员和邀请码。"
+              : undefined
+        }
+        className="role-editor"
+        onClose={requestClose}
+        footer={
+          <>
+            <GlassButton disabled={busy} onClick={requestClose}>
+              取消
+            </GlassButton>
+            <GlassButton
+              variant="tinted"
+              type="submit"
+              form="group-editor"
+              loading={busy}
+              disabled={!dirty || conflict}
+            >
+              {initial ? "保存修改" : "创建角色组"}
+            </GlassButton>
+          </>
+        }
       >
-        <fieldset disabled={busy} className="grid min-w-0 gap-4 sm:grid-cols-2">
-          <GlassInput
-            label="组名"
-            autoComplete="off"
-            maxLength={64}
-            required
-            placeholder="例如 家庭听书组"
-            value={name}
-            onChange={(e) => setName(e.target.value)}
-          />
-          <GlassInput
-            label="说明（选填）"
-            maxLength={256}
-            placeholder="适用成员或用途"
-            value={description}
-            onChange={(e) => setDescription(e.target.value)}
-          />
-        </fieldset>
-        <div>
-          <div className="flex flex-wrap items-center justify-between gap-x-3">
-            <h3 className="text-sm font-semibold">书库权限{grants.length ? " · " + grants.length : ""}</h3>
-            {libraries.length > 1 && (
-              <GlassButton disabled={busy} size="sm" variant="subtle" onClick={() => setBulk(true)}>
-                <ListChecks size={16} />
-                批量设置
-              </GlassButton>
-            )}
-          </div>
-          <p className="mt-1 text-[.8125rem] leading-relaxed text-[var(--ink-muted)]">
-            个人与其他组的权限会叠加。
-          </p>
-        </div>
-        <fieldset className="grid min-w-0 gap-3" disabled={busy}>
-          {grants.map((g) => {
-            const library = libraries.find((l) => l.library_id === g.library_id) ?? {
-              library_id: g.library_id,
-              name: "书库 #" + g.library_id.slice(0, 8),
-              availability: "unknown" as const,
-            };
-            return (
-              <LibraryGrant
-                readerOnly={readerOnly}
-                key={g.library_id}
-                library={library}
-                rights={groupRights(g)}
-                expanded={!compact || opened === g.library_id}
-                toggle={compact ? () => setOpened(opened === g.library_id ? "" : g.library_id) : undefined}
-                change={(value) =>
-                  setGrants(grants.map((row) => (row === g ? groupGrant(g.library_id, value) : row)))
-                }
-                remove={() => setGrants(grants.filter((row) => row !== g))}
-              />
-            );
-          })}
-          {!!remaining.length && (
-            <div className="flex flex-wrap gap-2">
-              <div className="min-w-0 flex-[1_1_9rem]">
-                <GlassSelect
-                  aria-label="选择书库"
-                  value={pending}
-                  onChange={(e) => setSelected(e.target.value)}
-                >
-                  {remaining.map((lib) => (
-                    <option value={lib.library_id} key={lib.library_id}>
-                      {lib.name}
-                    </option>
-                  ))}
-                </GlassSelect>
-              </div>
-              <GlassButton
-                disabled={!pending || grants.length >= GROUP_LIBRARY_LIMIT}
-                onClick={() => {
-                  setGrants([...grants, groupGrant(pending, listen)]);
-                  setSelected("");
-                  setOpened(pending);
-                }}
-              >
-                <Plus size={16} />
-                添加书库
-              </GlassButton>
-            </div>
-          )}
-        </fieldset>
-        {grants.length === 0 ? (
-          <InfoCallout>
-            {needsLibrary
-              ? "该组用于开放注册，请保留至少一座书库，或先修改开放注册的默认角色组。"
-              : "未添加书库，组内成员将不会获得额外权限。"}
-          </InfoCallout>
-        ) : grants.some((g) => g.manage || g.edit || g.publish || g.download) ? (
-          <InfoCallout tone="warning">
-            含下载或运营权限的组仅管理员可添加成员。
-          </InfoCallout>
-        ) : (
-          <InfoCallout tone="success">
-            {readerOnly
-              ? "注册使用的角色组仅支持浏览和收听。"
-              : "新账号继承组内权限。"}
-          </InfoCallout>
-        )}
-        {error && (
-          <p role="alert" className="text-sm text-[var(--danger)]">
-            {error}
-          </p>
-        )}
-      </form>
-      {bulk && (
-        <BulkPermissions
-          readerOnly={readerOnly}
-          libraries={libraries}
-          grants={grants}
-          close={() => setBulk(false)}
-          apply={(next) => {
-            setGrants(next);
-            setBulk(false);
-            setSelected("");
-            setOpened("");
+        <form
+          id="group-editor"
+          noValidate
+          onSubmit={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            void submit();
           }}
+          className="role-form"
+        >
+          <fieldset disabled={busy} className="role-name-fields">
+            <GlassInput
+              label="组名"
+              autoComplete="off"
+              maxLength={64}
+              required
+              placeholder="例如 VIP 听书组"
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+            />
+            <GlassInput
+              label="说明（选填）"
+              autoComplete="off"
+              maxLength={256}
+              placeholder="适用成员或用途"
+              value={description}
+              onChange={(e) => setDescription(e.target.value)}
+            />
+          </fieldset>
+          {error && (
+            <p className="text-sm text-[var(--danger)]" role="alert">
+              {error}
+            </p>
+          )}
+          <GlassTabs
+            items={tabs}
+            value={tab}
+            onChange={(v) => {
+              show(v);
+              if (!conflict) fail("");
+            }}
+            ariaLabel="角色组设置"
+            className="w-full"
+          />
+          {tab === "libraries" ? (
+            <fieldset disabled={busy} className="role-pane">
+              {protectedGroup && (
+                <p className="role-hint">开启书库后，成员可浏览和收听。关闭仅撤回本组授予的权限。</p>
+              )}
+              <GroupLibraries
+                libraries={available}
+                grants={grants}
+                readerOnly={protectedGroup}
+                apply={setGrants}
+              />
+              {needsLibrary ? (
+                <InfoCallout tone="warning">本组用于开放注册，请保留至少一座书库。</InfoCallout>
+              ) : !grants.length ? (
+                <InfoCallout>目前只设置使用限额。新读者加入本组后暂时无法浏览或收听书籍。</InfoCallout>
+              ) : !eligible ? (
+                <InfoCallout tone="warning">
+                  包含编辑、发布或管理权限，请手动添加成员。此组不能通过邀请码加入。
+                </InfoCallout>
+              ) : grants.some((g) => g.download) ? (
+                <InfoCallout>本组可邀请注册，受邀读者也会获得已开启的书库下载权限。</InfoCallout>
+              ) : (
+                !protectedGroup && (
+                  <p className="role-hint">本组可通过邀请码加入。个人和其他组的书库权限会保留。</p>
+                )
+              )}
+              {!!changes.length && !!initial?.pending_invites && (
+                <InfoCallout tone="warning">
+                  保存权限更改后，本组 {initial.pending_invites} 个未用完的邀请码将失效。
+                </InfoCallout>
+              )}
+            </fieldset>
+          ) : limits && base ? (
+            <div className="role-pane limit-panel">
+              <div className="limit-description">
+                <p>
+                  {initial?.is_default ? "未入组账号沿用本组限额。" : ""}
+                  加入多个组时，各项取最高值。下载限额不会授予下载权限。
+                </p>
+                {!!sources.length && (
+                  <GlassButton size="sm" variant="subtle" disabled={busy} onClick={() => setCopy(true)}>
+                    <Copy size={15} />
+                    从其他组复制
+                  </GlassButton>
+                )}
+              </div>
+              <GroupLimitFields original={base} value={limits} disabled={busy} update={update} />
+              {!!modified.length && (
+                <GlassButton variant="ghost" size="sm" disabled={busy} onClick={() => update(base)}>
+                  <RotateCcw size={14} />
+                  还原本次限额修改
+                </GlassButton>
+              )}
+            </div>
+          ) : (
+            <InfoCallout tone="warning">暂时无法获取限额，请重新打开。</InfoCallout>
+          )}
+        </form>
+      </GlassModal>
+      {copy && limits && (
+        <CopyLimits
+          sources={sources}
+          target={name.trim() || "新角色组"}
+          value={limits}
+          close={() => setCopy(false)}
+          apply={update}
         />
       )}
       <GlassModal
         open={!!confirm}
-        onClose={() => setConfirm(undefined)}
         size="sm"
-        title={confirm === "discard" ? "放弃本次修改" : "将新权限应用到全组"}
+        title={confirm === "discard" ? "放弃本次修改？" : "确认角色组变更"}
+        onClose={() => setConfirm(undefined)}
         footer={
           <>
             <GlassButton onClick={() => setConfirm(undefined)}>继续编辑</GlassButton>
             {confirm === "discard" ? (
-              <GlassButton onClick={close} variant="danger">
+              <GlassButton variant="danger" onClick={close}>
                 放弃修改
               </GlassButton>
             ) : (
-              <GlassButton onClick={() => submit(true)} variant="tinted">
+              <GlassButton variant="tinted" onClick={() => submit(true)}>
                 确认应用
               </GlassButton>
             )}
           </>
         }
       >
-        <p className="text-sm leading-relaxed">
-          {confirm === "discard"
-            ? "组名和权限设置还未保存。"
-            : "「" +
-              initial?.name +
-              "」的 " +
-              initial?.member_count +
-              " 名成员会立即使用新的权限。" +
-              (initial?.pending_invites
-                ? "该组还有 " + initial.pending_invites + " 份可领取的邀请，权限变更会使这些邀请失效。"
-                : "")}
-        </p>
+        {confirm === "discard" ? (
+          <p>关闭后未保存的设置将丢失。</p>
+        ) : (
+          initial && (
+            <div className="role-impact">
+              <p>
+                将更新「{initial.name}」的设置，影响 {initial.member_count} 名成员。
+              </p>
+              {!!modified.length && initial.is_default && <p>未入组的账号也会沿用新的默认限额。</p>}
+              {changes.map(({ id, from, to }) => (
+                <div key={id}>
+                  <b>{available.find((l) => l.library_id === id)?.name}</b>
+                  <span>
+                    {from} → {to}
+                  </span>
+                </div>
+              ))}
+              {modified.map(({ field, label, unit }) => (
+                <div key={field}>
+                  <b>{label}</b>
+                  <span>
+                    {base?.[field]} → {limits?.[field]} {unit}
+                  </span>
+                </div>
+              ))}
+              {!!changes.length && !!initial.pending_invites && (
+                <InfoCallout tone="warning">
+                  {initial.pending_invites} 个未用完的邀请码将失效。已注册的账号会保留。
+                </InfoCallout>
+              )}
+            </div>
+          )
+        )}
       </GlassModal>
-    </GlassModal>
+    </>
   );
 }

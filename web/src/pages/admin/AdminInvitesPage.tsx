@@ -1,345 +1,523 @@
-import { TrailPager } from "@/components/Pager";
-import { useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { Link, useSearchParams } from "react-router";
-import { ChevronRight, CircleCheck, CircleSlash, Plus, Ticket, X } from "lucide-react";
-import { useApp } from "@/contexts/AppContext";
-import { useAccountData } from "@/hooks/useAccountData";
-import { formatShortDateTime, UUID_RE } from "@/lib/format";
-import { accessName, serviceDays } from "@/lib/invitations";
-import type { InviteBatch } from "@/lib/types";
 import {
-  GlassBadge,
+  ArrowLeft,
+  CalendarPlus,
+  ChevronRight,
+  Layers3,
+  List,
+  Plus,
+  Search,
+  Ticket,
+  UserPlus,
+} from "lucide-react";
+import { useApp } from "@/contexts/AppContext";
+import { useVisibleRefresh } from "@/hooks/useVisibleRefresh";
+import { formatShortDateTime as date, UUID_RE } from "@/lib/format";
+import { describeError } from "@/lib/api";
+import {
+  actions,
+  endpoint,
+  grantLabel,
+  kindLabels,
+  maskedCode,
+  states,
+  supports,
+  targetLabel,
+  type BatchSummary,
+  type CodeAction,
+  type CodeEntry,
+  type CodeKind,
+  type CodeStatus,
+  type Ledger,
+} from "@/lib/invitations";
+import {
   GlassButton,
   GlassCard,
+  GlassTabs,
   InfoCallout,
   RefreshButton,
   SectionHeader,
 } from "@/components/glass";
 import { AdminSearch } from "@/components/admin/AdminSearch";
-import { CopyInvites } from "@/components/admin/invites/CopyInvites";
+import { Pager } from "@/components/Pager";
+import { CopyCodes } from "@/components/admin/invites/CopyInvites";
 import { GenerateInvites } from "@/components/admin/invites/GenerateInvites";
-import { InviteDetails } from "@/components/admin/invites/InviteDetails";
-import { RemoveRecords } from "@/components/RemoveRecords";
+import {
+  CodeState,
+  ConfirmChange,
+  InviteDetails,
+  type Change,
+} from "@/components/admin/invites/InviteDetails";
 import "@/styles/invites.css";
 
-interface Ledger {
-  items: InviteBatch[];
-  next_after: string | null;
-  total_pages?: number;
-  statistics: { active: number; joined: number; revoked: number; pending: number };
+const modes = [
+  { value: "single" as const, label: "按码", icon: <List size={15} /> },
+  { value: "batch" as const, label: "按批次", icon: <Layers3 size={15} /> },
+];
+
+function SelectionBar({
+  items,
+  clear,
+  change,
+}: {
+  items: CodeEntry[];
+  clear: () => void;
+  change: (v: Change) => void;
+}) {
+  const kind = items[0].kind;
+  const copy = items.filter((v) => v.status === "active" && v.suffix);
+  return (
+    <div className="code-selection">
+      <strong>已选 {items.length} 个</strong>
+      {copy.length < items.length && <span className="code-muted">可复制 {copy.length} 个</span>}
+      {copy.length > 0 && <CopyCodes selection={{ kind, ids: copy.map((v) => v.code_id) }} exportable />}
+      {(Object.keys(actions) as CodeAction[]).map((action) => {
+        const eligible = items.filter((v) => supports(v, action));
+        if (!eligible.length) return null;
+        return (
+          <GlassButton
+            key={action}
+            size="sm"
+            variant="subtle"
+            className={action === "delete" || action === "revoke" ? "code-risk" : ""}
+            onClick={() =>
+              change({
+                action,
+                selection: { kind, ids: eligible.map((v) => v.code_id) },
+                label: "已选 " + items.length + " 个，符合条件 " + eligible.length + " 个",
+              })
+            }
+          >
+            {actions[action]} {eligible.length}
+          </GlassButton>
+        );
+      })}
+      <GlassButton variant="ghost" size="sm" onClick={clear}>
+        取消选择
+      </GlassButton>
+    </div>
+  );
 }
 
-const statusFilters = [
-  { value: "active", key: "active", label: "可用", Icon: Ticket },
-  { value: "used", key: "joined", label: "已注册", Icon: CircleCheck },
-  { value: "revoked", key: "revoked", label: "已撤销", Icon: CircleSlash },
-] as const;
+type Row = CodeEntry | BatchSummary;
 
 export function AdminInvitesPage() {
+  const [params] = useSearchParams();
+  const kind = params.get("kind") === "renewal" ? "renewal" : "invite";
+  // Browser back/forward must discard stale filters, selections and open secrets.
+  return <Management key={kind} kind={kind} />;
+}
+
+function Management({ kind }: { kind: CodeKind }) {
   const { site, accountRequest } = useApp();
   const [params, setParams] = useSearchParams();
-  const [filter, setFilter] = useState("");
-  const [term, setTerm] = useState("");
-  const [trail, setTrail] = useState<string[]>([]);
-  const [detail, setDetail] = useState<InviteBatch>();
-  const [resume, setResume] = useState<InviteBatch>();
+  const name = kindLabels[kind];
+  const invitation = kind === "invite";
   const group = params.get("group");
-  const generating = params.get("issue") === "1";
-  const query = new URLSearchParams();
-  if (trail.length) query.set("after", trail[trail.length - 1]);
-  if (filter) query.set("status", filter);
-  if (term) query.set("q", term);
-  const {
-    data: current,
-    placeholder,
-    loading,
-    error,
-    reload,
-  } = useAccountData<Ledger>("/admin/invites" + (query.size ? "?" + query : ""), {
-    keepQueryPlaceholder: true,
-  });
-  const data = current ?? placeholder;
+  const creating = params.get("issue") === "1";
+  const [status, setStatus] = useState<CodeStatus | "">("");
+  const [query, search] = useState("");
+  const [mode, setMode] = useState<"single" | "batch">("single");
+  const [batch, filterBatch] = useState<string>();
+  const [page, setPage] = useState(1);
+  const [data, setData] = useState<Ledger>();
+  const [error, fail] = useState("");
+  const [busy, loading] = useState(true);
+  const [refresh, tick] = useState(0);
+  const [selected, select] = useState<string[]>([]);
+  const [detail, open] = useState<Row>();
+  const [resume, setResume] = useState<BatchSummary>();
+  const [change, confirm] = useState<Change>();
+  const reload = useCallback(() => tick((n) => n + 1), []);
+  const batches = mode === "batch";
+  const shown = data?.items ?? [];
+  const codes = shown.filter((v): v is CodeEntry => "code_id" in v);
+  const selection = codes.filter((v) => selected.includes(v.code_id));
+  const checked = !!codes.length && selection.length === codes.length;
   const stats = data?.statistics;
-  const opened = detail && (data?.items.find((row) => row.batch_id === detail.batch_id) || detail);
-
-  function toggleFilter(value: string) {
-    setFilter(value === filter ? "" : value);
-    setTrail([]);
+  function reset() {
+    select([]);
+    setPage(1);
+    search("");
+    setStatus("");
+    filterBatch(undefined);
+    open(undefined);
+    setData(undefined);
   }
-
-  function afterRemoval() {
-    setDetail(undefined);
-    // Keep filters and position unless the last row of the page disappeared.
-    if (trail.length && data?.items.length === 1 && !data.next_after) setTrail(trail.slice(0, -1));
-    reload();
+  function gotoBatch(id: string) {
+    reset();
+    setMode("single");
+    filterBatch(id);
+    closeEditor();
   }
-
   function closeEditor() {
     setResume(undefined);
-    if (generating) setParams({}, { replace: true });
+    if (creating) setParams(invitation ? {} : { kind }, { replace: true });
   }
-
+  function dismiss() {
+    select([]);
+    confirm(undefined);
+    open(undefined);
+    reload();
+  }
+  useEffect(() => {
+    const controller = new AbortController();
+    const signal = controller.signal;
+    fail("");
+    loading(true);
+    void accountRequest<Ledger>(
+      endpoint + "/list",
+      "POST",
+      {
+        kind,
+        batch_id: batch,
+        q: query || null,
+        status: status || null,
+        page,
+        batches,
+      },
+      undefined,
+      signal,
+    )
+      .then((next) => {
+        if (signal.aborted) return;
+        setData(next);
+        if (next.page !== page) setPage(next.page);
+        select((ids) => ids.filter((id) => next.items.some((x) => "code_id" in x && x.code_id === id)));
+      })
+      .catch((e) => {
+        if (!signal.aborted) {
+          fail(describeError(e));
+          setData(undefined);
+        }
+      })
+      .finally(() => {
+        if (!signal.aborted) loading(false);
+      });
+    return () => controller.abort();
+  }, [accountRequest, kind, batch, query, status, page, batches, refresh]);
+  useVisibleRefresh(!busy && !creating && !detail && !resume && !change && !selected.length, reload, 30000, {
+    onFocus: true,
+    minInterval: 3000,
+  });
+  const visit = (p: number) => {
+    setPage(p);
+    select([]);
+  };
+  const choose = (type: CodeKind) => {
+    if (type === kind) return;
+    setParams(type === "invite" ? {} : { kind: type });
+  };
+  const filters = ["", ...Object.keys(states)] as (CodeStatus | "")[];
+  const issue = () => setParams({ kind, issue: "1" });
+  const empty = !!query || !!status || !!batch;
   return (
-    <div className="space-y-5 admin-invites">
+    <div className="code-manager space-y-4">
       <SectionHeader
-        title="邀请码"
+        title="邀请码与续期码"
         actions={
           <>
             <RefreshButton
               size="icon"
-              aria-label="刷新邀请码"
-              loading={loading && !placeholder}
-              disabled={!!placeholder}
+              aria-label="刷新记录"
+              loading={busy}
               failed={!!error}
               onClick={reload}
             />
-            <GlassButton variant="tinted" onClick={() => setParams({ issue: "1" })}>
-              <Plus size={18} aria-hidden="true" />
-              生成邀请码
+            <GlassButton variant="tinted" onClick={issue}>
+              <Plus size={17} />
+              生成{name}
             </GlassButton>
           </>
         }
       />
-      {(site?.maintenance || site?.registration === "closed") && (
+      <div role="group" aria-label="选择码类型" className="code-kinds">
+        {(["invite", "renewal"] as const).map((type) => {
+          const Icon = type === "invite" ? UserPlus : CalendarPlus;
+          return (
+            <button
+              type="button"
+              key={type}
+              onClick={() => choose(type)}
+              aria-pressed={kind === type}
+              aria-label={kindLabels[type]}
+            >
+              <span className="code-emblem">
+                <Icon size={21} />
+              </span>
+              <span>
+                <b>{kindLabels[type]}</b>
+                <small>{type === "invite" ? "注册新账号并授予角色组" : "为已有读者延长会员期限"}</small>
+              </span>
+            </button>
+          );
+        })}
+      </div>
+      {invitation && (site?.maintenance || site?.registration === "closed") && (
         <InfoCallout tone="warning">
-          {site.maintenance ? "站点维护中" : "注册已关闭"}，当前无法使用邀请码。
-          <Link className="underline" to="/admin/settings?tab=access">
+          站点当前暂停注册，邀请码暂时无法使用。
+          <Link to="/admin/settings?tab=access" className="underline">
             注册设置
           </Link>
         </InfoCallout>
       )}
-      <div className="invite-tools">
-        <AdminSearch
-          label="搜索邀请批次"
-          placeholder="搜索备注或角色组"
-          value={term}
-          onSearch={(value) => {
-            setTerm(value);
-            setTrail([]);
-          }}
-        />
-      </div>
-      <div className="invite-stats" role="group" aria-label="按邀请状态筛选" aria-busy={loading}>
-        {statusFilters.map(({ value, label, key, Icon }) => (
-          <button type="button" key={key} aria-pressed={filter === value} onClick={() => toggleFilter(value)}>
-            <span>
-              <Icon size={16} aria-hidden="true" />
-              {label}
-            </span>
-            <b>{stats?.[key].toLocaleString("zh-CN") ?? "—"}</b>
-          </button>
-        ))}
-        {(filter === "pending" || !!stats?.pending) && (
-          <button
-            type="button"
-            className="pending-invites"
-            aria-pressed={filter === "pending"}
-            onClick={() => toggleFilter("pending")}
-          >
-            {stats?.pending ?? "—"} 个批次未完成 <ChevronRight size={14} />
-          </button>
-        )}
-      </div>
-      <div className="invite-list-tools">
-        {filter ? (
-          <GlassButton variant="ghost" size="sm" onClick={() => toggleFilter("")}>
-            <X size={15} aria-hidden="true" />
-            清除筛选
-          </GlassButton>
-        ) : (
-          <h2>{term ? "搜索结果" : "全部批次"}</h2>
-        )}
-        <RemoveRecords
-          label={filter === "active" ? "清理可用码" : filter ? "清理邀请记录" : "清理失效码"}
-          text={filter === "active" ? "清理可用码" : filter ? "清理" : "清理失效码"}
-          title={filter === "active" ? "清理可用邀请码" : "清理邀请记录"}
-          disabled={!current?.items.length || loading || !!error || filter === "pending"}
-          cleanup={{
-            path: "/admin/invites/cleanup",
-            scope: {
-              status: filter || "inactive",
-              ...(term && { q: term }),
-            },
-          }}
-          onRemoved={() => {
-            setTrail([]);
-            reload();
-          }}
-        >
-          清理{term ? "搜索「" + term + "」匹配的" : "所有批次中"}
-          {filter === "active"
-            ? "仍可使用"
-            : filter === "used"
-              ? "已使用"
-              : filter === "revoked"
-                ? "已撤销"
-                : "已使用和已撤销"}
-          的记录，包含其他页。
-          {filter === "active" ? "这些邀请码和链接会立即失效。" : "可用码会保留。"}
-          未完成批次和已注册账号不受影响。删除后无法恢复。
-        </RemoveRecords>
-      </div>
-      {error && (
-        <InfoCallout tone="warning">
-          {error}{" "}
-          <button type="button" className="underline" onClick={reload}>
-            重试
-          </button>
-        </InfoCallout>
+      {!invitation && site?.maintenance && (
+        <InfoCallout tone="warning">站点维护中，读者暂时无法兑换续期码。</InfoCallout>
       )}
-      <div className="invite-results" aria-busy={loading}>
-        {loading && (
-          <span role="status" className="sr-only">
-            正在更新邀请记录
-          </span>
-        )}
-        {loading && !data && <div className="invite-first-load" aria-hidden="true" />}
-        <div inert={!!placeholder}>
-          {data &&
-            (data.items.length ? (
-              <GlassCard padding="none" className="invite-ledger">
-                {data.items.map((row) => {
-                  const access = accessName(row);
-                  const title = row.note || access;
-                  const records = row.active + row.used + row.revoked;
-                  return (
-                    <article key={row.batch_id} aria-label={title} className="invite-row">
-                      <button type="button" className="invite-entry" onClick={() => setDetail(row)}>
-                        <span className="invite-emblem">
-                          <Ticket size={21} />
-                        </span>
-                        <span className="min-w-0">
-                          <strong>{title}</strong>
-                          <span className="invite-meta">
-                            {row.note && <span>{access}</span>}
-                            <span className="invite-days">{serviceDays(row.membership_days)}</span>
-                            <span>{formatShortDateTime(row.created_at)}</span>
-                          </span>
-                        </span>
-                        <span className="invite-tally">
-                          {row.pending ? (
-                            <GlassBadge tone="warning">
-                              已生成 {row.generated} / {row.quantity}
-                            </GlassBadge>
-                          ) : row.active ? (
-                            <b>
-                              {row.active} / {records} 可用
-                            </b>
-                          ) : (
-                            <GlassBadge tone={row.used === records ? "accent" : "neutral"}>
-                              {row.used === records
-                                ? "已使用"
-                                : row.revoked === records
-                                  ? "已撤销"
-                                  : "无可用码"}
-                            </GlassBadge>
-                          )}
-                          {row.joined > 0 && <span>已注册 {row.joined} 人</span>}
-                        </span>
-                        <ChevronRight size={17} className="text-[var(--ink-muted)]" />
-                      </button>
-                      <div className="invite-row-actions">
-                        {row.active > 0 && (
-                          <CopyInvites
-                            compact
-                            batch={row.batch_id}
-                            multiple={row.active > 1}
-                            onChange={reload}
-                          />
-                        )}
-                        <RemoveRecords
-                          disabled={loading}
-                          text="删除"
-                          label={"删除邀请记录 " + title + " " + formatShortDateTime(row.created_at)}
-                          title={records === 1 && !row.pending ? "删除邀请记录" : "删除整批邀请记录"}
-                          remove={() =>
-                            accountRequest(
-                              "/admin/invites/batches/" +
-                                row.batch_id +
-                                (row.active || row.pending ? "?revoke=true" : ""),
-                              "DELETE",
-                            )
-                          }
-                          success={row.active ? "已删除本批记录，可用码和链接已失效" : "已删除本批记录"}
-                          onRemoved={afterRemoval}
-                        >
-                          删除「{title}」在 {formatShortDateTime(row.created_at)} 生成的整批记录？
-                          {row.pending && "未完成的生成任务也会停止。"}
-                          {row.active > 0 && (
-                            <strong className="block text-[var(--danger)]">
-                              本批 {row.active} 个可用码和对应链接会立即失效。
-                            </strong>
-                          )}
-                          共 {records} 条记录，已注册账号、服务期限和角色组权限均保留。删除后无法恢复。
-                        </RemoveRecords>
-                      </div>
-                    </article>
-                  );
-                })}
-              </GlassCard>
-            ) : (
-              <GlassCard className="invite-empty">
-                <span className="invite-emblem">
-                  <Ticket size={25} aria-hidden="true" />
-                </span>
-                <h2>{term || filter || trail.length ? "没有符合条件的邀请批次" : "还没有生成邀请码"}</h2>
-                {!term && !filter && !trail.length && <p>生成后可单独或批量复制邀请码和注册链接。</p>}
-                {(term || filter || trail.length > 0) && (
-                  <GlassButton
-                    variant="subtle"
-                    onClick={() => {
-                      setTerm("");
-                      setFilter("");
-                      setTrail([]);
-                    }}
-                  >
-                    查看全部
-                  </GlassButton>
-                )}
-              </GlassCard>
-            ))}
-          <TrailPager
-            label="邀请批次翻页"
-            trail={trail}
-            setTrail={setTrail}
-            busy={loading}
-            next={current?.next_after}
-            total={current?.total_pages}
+      <GlassCard padding="none" className="code-ledger">
+        <div className="code-tools">
+          <AdminSearch
+            label={"搜索" + name}
+            placeholder="输入完整码、备注或用户名"
+            value={query}
+            onSearch={(q) => {
+              search(q);
+              visit(1);
+            }}
+          />
+          <GlassTabs
+            items={modes}
+            value={mode}
+            size="sm"
+            onChange={(v) => {
+              if (v !== mode) {
+                setData(undefined);
+                setMode(v);
+                filterBatch(undefined);
+                visit(1);
+              }
+            }}
+            ariaLabel="列表视图"
           />
         </div>
-      </div>
-      {(generating || resume) && (
+        {batch && (
+          <div className="code-batch-focus">
+            <button
+              type="button"
+              onClick={() => {
+                reset();
+                setMode("batch");
+              }}
+            >
+              <ArrowLeft size={15} />
+              全部批次
+            </button>
+            <span>批次 {batch.slice(0, 8)}</span>
+            <CopyCodes selection={{ kind, batch_id: batch }} exportable disabled={!stats?.active} />
+          </div>
+        )}
+        <div className="code-filters" role="group" aria-label="筛选状态">
+          {filters.map((s) => (
+            <button
+              key={s}
+              aria-pressed={status === s}
+              type="button"
+              onClick={() => {
+                setStatus(s);
+                visit(1);
+              }}
+            >
+              {s ? states[s] : "全部"} <b>{stats?.[s || "total"] ?? "–"}</b>
+            </button>
+          ))}
+        </div>
+        {selection.length > 0 && <SelectionBar items={selection} clear={() => select([])} change={confirm} />}
+        {error && (
+          <InfoCallout tone="warning">
+            {error}{" "}
+            <button type="button" onClick={reload} className="underline">
+              重试
+            </button>
+          </InfoCallout>
+        )}
+        <div className="code-display" aria-busy={busy} inert={busy || !!error}>
+          {shown.length > 0 && (
+            <>
+              <div className="code-columns code-header" data-mode={mode}>
+                {!batches && (
+                  <input
+                    type="checkbox"
+                    aria-label="选择本页"
+                    checked={checked}
+                    ref={(n) => {
+                      if (n) n.indeterminate = !!selection.length && !checked;
+                    }}
+                    onChange={() => select(checked ? [] : codes.map((v) => v.code_id))}
+                  />
+                )}
+                <span>{batches ? "批次与备注" : name + "与备注"}</span>
+                <span>{invitation ? "期限与授权" : "期限与适用账号"}</span>
+                <span>{batches ? "可用 / 总数" : "状态与使用次数"}</span>
+                <span>兑换截止</span>
+                <span>操作</span>
+              </div>
+              {!batches && (
+                <label className="code-mobile-select">
+                  <input
+                    type="checkbox"
+                    checked={checked}
+                    onChange={() => select(checked ? [] : codes.map((v) => v.code_id))}
+                  />
+                  选择本页
+                </label>
+              )}
+            </>
+          )}
+          {shown.map((row) => {
+            const single = "code_id" in row;
+            const key = single ? row.code_id : row.batch_id;
+            const label = single ? maskedCode(row) : row.note || "批次 " + row.batch_id.slice(0, 8);
+            const target = targetLabel(row);
+            return (
+              <article
+                key={key}
+                data-mode={single ? "single" : "batch"}
+                className="code-columns code-row"
+                aria-label={label}
+              >
+                {single && (
+                  <input
+                    type="checkbox"
+                    checked={selected.includes(key)}
+                    onChange={(e) =>
+                      select(e.target.checked ? [...selected, key] : selected.filter((id) => id !== key))
+                    }
+                    aria-label={"选择 " + label}
+                  />
+                )}
+                <button
+                  type="button"
+                  className="code-lead"
+                  onClick={() => open(row)}
+                  title={"查看详情 · " + label}
+                >
+                  {single ? <code>{label}</code> : <b>{label}</b>}
+                  <small>
+                    {single
+                      ? row.note || "批次 " + row.batch_id.slice(0, 8)
+                      : (row.note ? row.batch_id.slice(0, 8) + " · " : "") + date(row.created_at)}
+                    {row.pending ? " · 生成中" : ""}
+                  </small>
+                </button>
+                <div className="code-grant">
+                  <b>{grantLabel(row)}</b>
+                  <small>
+                    {invitation
+                      ? [row.group_name || "历史授权", row.target].filter(Boolean).join(" · ")
+                      : target + (row.max_uses > 1 ? " · 每人 " + row.per_user_limit + " 次" : "")}
+                  </small>
+                </div>
+                <div className="code-state">
+                  {single ? (
+                    <CodeState status={row.status} />
+                  ) : (
+                    <b>
+                      {row.active} / {row.total} 可用
+                    </b>
+                  )}
+                  <small>
+                    {row.pending
+                      ? "已生成 " + row.generated + " / " + row.quantity
+                      : single
+                        ? "已用 " + row.uses + " / " + row.max_uses + " 次"
+                        : "已用 " + row.uses + " 次"}
+                  </small>
+                </div>
+                <div className="code-ends">
+                  <span>{row.expires_at ? date(row.expires_at) : "不限时间"}</span>
+                </div>
+                <div className="code-row-actions">
+                  {(single ? row.status === "active" && row.suffix : row.active > 0) && (
+                    <CopyCodes selection={single ? { kind, ids: [key] } : { kind, batch_id: key }} compact />
+                  )}
+                  <GlassButton
+                    size="sm"
+                    variant="ghost"
+                    onClick={() => open(row)}
+                    aria-label={"管理 " + label}
+                  >
+                    管理
+                    <ChevronRight size={14} />
+                  </GlassButton>
+                </div>
+              </article>
+            );
+          })}
+          {data && !shown.length && (
+            <div className="code-empty">
+              <span className="code-emblem">{empty ? <Search size={24} /> : <Ticket size={24} />}</span>
+              <h2>{empty ? "没有符合条件的记录" : "还没有生成" + name}</h2>
+              <p>
+                {empty
+                  ? "换个关键词，或清除当前筛选。"
+                  : invitation
+                    ? "选择角色组，设置新读者的会员期限，再分享邀请码或注册链接。"
+                    : "设置延长天数，将续期码发给已有读者。网页兑换无需启用 Telegram。"}
+              </p>
+              <GlassButton size="sm" variant="subtle" onClick={empty ? reset : issue}>
+                {empty ? "清除筛选" : "生成第一批"}
+              </GlassButton>
+            </div>
+          )}
+          {busy && !data && (
+            <div role="status" className="code-empty">
+              正在读取{name}…
+            </div>
+          )}
+        </div>
+        {data && (
+          <div className="code-footer">
+            <span>
+              共 {data.total} {batches ? "个批次" : "个码"} · {invitation ? "注册" : "兑换"}{" "}
+              {stats?.redemptions ?? 0} 次
+            </span>
+            <Pager
+              label="管理记录翻页"
+              current={data.page}
+              total={data.total_pages}
+              busy={busy}
+              first={page > 2 ? () => visit(1) : undefined}
+              next={page < data.total_pages ? () => visit(page + 1) : undefined}
+              previous={page > 1 ? () => visit(page - 1) : undefined}
+            />
+          </div>
+        )}
+      </GlassCard>
+      {!invitation && (
+        <p className="code-muted">
+          读者可以在「我的 → 账户概览」兑换，到期后 7 天内也可在登录页续期。
+          <Link to="/admin/telegram?tab=services" className="underline">
+            设置 Telegram 私聊兑换
+          </Link>
+        </p>
+      )}
+      {(creating || resume) && (
         <GenerateInvites
-          groupId={group && UUID_RE.test(group) ? group : undefined}
+          kind={kind}
           resume={resume}
+          groupId={group && UUID_RE.test(group) ? group : undefined}
           onClose={closeEditor}
+          viewBatch={gotoBatch}
           reload={reload}
-          onGenerated={(batch) => {
-            closeEditor();
-            setTerm("");
-            setFilter("");
-            setTrail([]);
-            setDetail(batch);
-            reload();
-          }}
         />
       )}
-      {opened && (
+      {detail && (
         <InviteDetails
-          key={opened.batch_id}
-          batch={opened}
-          onRemoved={afterRemoval}
+          row={detail}
           onClose={() => {
-            setDetail(undefined);
+            open(undefined);
             reload();
           }}
-          onResume={() => {
-            setResume(opened);
-            setDetail(undefined);
+          change={confirm}
+          viewBatch={gotoBatch}
+          resume={(b) => {
+            open(undefined);
+            setResume(b);
           }}
-          reload={reload}
         />
       )}
+      {change && <ConfirmChange value={change} onClose={() => confirm(undefined)} done={dismiss} />}
     </div>
   );
 }

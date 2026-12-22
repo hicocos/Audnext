@@ -13,7 +13,7 @@ import { GlassButton, GlassModal, GlassSlideToConfirm, InfoCallout } from "@/com
 const actions = {
   unbind: {
     title: "解除 Telegram 绑定",
-    description: "请先核实账号归属。开启强制绑定时，该账号会立即退出并冻结，完成新绑定后可恢复登录。",
+    description: "请先核实账号归属。受强制绑定规则约束的账号会立即退出并冻结，完成新绑定后可恢复登录。",
   },
   recovery: {
     title: "签发恢复码",
@@ -114,6 +114,12 @@ export function MemberSecurity({
           <p>
             {member.devices} 台设备 · {member.active_playback} 个播放会话 · {member.active_downloads} 项下载
           </p>
+          {member.telegram_grace_until && member.telegram_missing && !member.disabled_at && (
+            <InfoCallout tone="warning">
+              等待重新加入{missingRooms(member.telegram_missing)}。网站访问宽限至{" "}
+              {formatFullDateTime(member.telegram_grace_until)}，私聊自助已暂停。
+            </InfoCallout>
+          )}
           {member.telegram_frozen && !member.disabled_at && (
             <InfoCallout tone="warning">
               {member.telegram_missing ? (

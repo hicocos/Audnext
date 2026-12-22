@@ -729,7 +729,7 @@ summary,
   .personal-nav > a,
   .site-shell .admin-search input,
   .site-shell .admin-rail :is(a, .rail-pin),
-  .site-shell :is(.group-invite, .create-library) {
+  .site-shell .create-library {
     min-height: var(--tap-dense);
   }
 }

@@ -56,7 +56,7 @@ const sections: { title: string; links: Entry[] }[] = [
     links: [
       { key: "users", label: "账号与权限", Icon: Users },
       { key: "groups", label: "角色组", Icon: UsersRound },
-      { key: "invites", label: "邀请码", Icon: Ticket },
+      { key: "invites", label: "邀请码与续期码", Icon: Ticket },
       { key: "points", label: "积分与会员", Icon: Coins },
       { key: "feedback", label: "读者反馈", Icon: MessageSquare },
     ],
@@ -65,7 +65,7 @@ const sections: { title: string; links: Entry[] }[] = [
     title: "站点管理",
     links: [
       { key: "settings", label: "站点规则与配额", Icon: Settings },
-      { key: "telegram", label: "Telegram 绑定", Icon: Send },
+      { key: "telegram", label: "Telegram 机器人", Icon: Send },
       { key: "geetest", label: "人机验证", Icon: ShieldCheck },
       { key: "mail", label: "邮件与模板", Icon: Mail },
       { key: "plugins", label: "插件中心", Icon: Puzzle },
@@ -168,7 +168,7 @@ export function AdminShell() {
   const links = sections.flatMap((s) => s.links).filter(({ key }) => quick.includes(key));
   const dock: DockItem[] = links.map(({ key, Icon, label }) => ({
     id: key,
-    label: key === "jobs" ? "入库" : label.split("与")[0].replace("站点", "").replace("邀请码", "邀请"),
+    label: key === "jobs" ? "入库" : label.split("与")[0].replace("站点", "").replace("邀请码", "卡密"),
     icon: key === "overview" && update ? <UpdateIcon size={20} /> : <Icon />,
     active: !menuOpen && (pathname === `/admin/${key}` || (key === "users" && pathname === "/admin/groups")),
     to: `/admin/${key}`,

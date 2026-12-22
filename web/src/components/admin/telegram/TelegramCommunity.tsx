@@ -200,10 +200,13 @@ export function TelegramCommunity({ config, draft, busy, setBusy, change, saved,
   const policy = communityPayload(value);
   const invalid = communityProblem(value);
   const checked = !stale && result?.revision === config.revision ? result.policy : undefined;
-  const changed = roomNames.some(
-    (k) =>
-      value[k].enabled !== current[k].enabled || (value[k].enabled && value[k].target !== current[k].target),
-  );
+  const changed =
+    policy.grace_hours !== (config.community?.grace_hours ?? 0) ||
+    roomNames.some(
+      (k) =>
+        value[k].enabled !== current[k].enabled ||
+        (value[k].enabled && value[k].target !== current[k].target),
+    );
   const deletion = policy.delete_after_days;
   const deleteChanged = deletion !== (config.community?.delete_after_days ?? null);
   const caution = active.length > 0 && (changed || (!!deletion && deleteChanged));
@@ -273,15 +276,19 @@ export function TelegramCommunity({ config, draft, busy, setBusy, change, saved,
               ? "未开启"
               : config.enabled
                 ? "已生效 · " + required.map((k) => roomLabel[k]).join("和")
-                : "已保存 · 机器人已关闭"}
+                : "已保存 · 强制绑定未开启"}
           </GlassBadge>
         </div>
         <p className="tg-note">
-          读者须加入所有已选社群。机器人须为社群管理员。
+          {config.enabled && config.new_users_only ? "仅在强制绑定期间注册的读者" : "需要绑定的读者"}
+          须加入所有已选社群。机器人须为社群管理员。
         </p>
         {config.enabled && required.length > 0 && stats && (
           <>
             <div className="tg-counts">
+              <div>
+                宽限中 <strong>{stats.grace}</strong>
+              </div>
               <div>
                 已冻结 <strong>{stats.frozen}</strong>
               </div>
@@ -296,7 +303,7 @@ export function TelegramCommunity({ config, draft, busy, setBusy, change, saved,
               </div>
               <Link className="tg-link" to="/admin/users?status=telegramCommunity">
                 <UsersRound size={16} />
-                查看冻结账号
+                查看未加入账号
                 <ArrowUpRight size={15} />
               </Link>
             </div>
@@ -331,9 +338,7 @@ export function TelegramCommunity({ config, draft, busy, setBusy, change, saved,
               />
             ))}
             <div className="tg-line tg-border">
-              <p className="tg-small flex-1">
-                私密社群使用负数 ID，请确认邀请链接有效。
-              </p>
+              <p className="tg-small flex-1">私密社群使用负数 ID，请确认邀请链接有效。</p>
               <GlassButton
                 size="sm"
                 onClick={() => send(true)}
@@ -350,17 +355,37 @@ export function TelegramCommunity({ config, draft, busy, setBusy, change, saved,
               <GlassCard className="space-y-3">
                 <h3 className="tg-subtitle">退出后处理</h3>
                 <p className="tg-note">
-                  退出任一必选社群会冻结账号并停止播放和下载。重新加入并通过检查后恢复。
+                  退出任一必选社群会立即暂停私聊自助。网站可保留一段宽限时间，之后复查仍未加入才会冻结并停止播放和下载。
                 </p>
+                <GlassInput
+                  label="退群后保留网站访问（小时）"
+                  inputMode="numeric"
+                  maxLength={3}
+                  value={value.graceHours}
+                  onChange={(e) => update({ ...value, graceHours: e.target.value })}
+                  hint="0 表示立即冻结，最多 720 小时。仅限已通过验证后离开的读者。修改会重算正在宽限中的期限。"
+                />
+                <div className="flex flex-wrap gap-2">
+                  {["0", "24", "72", "168"].map((valueHours) => (
+                    <GlassButton
+                      key={valueHours}
+                      size="sm"
+                      variant={value.graceHours === valueHours ? "tinted" : "subtle"}
+                      onClick={() => update({ ...value, graceHours: valueHours })}
+                    >
+                      {valueHours === "0" ? "立即冻结" : valueHours + " 小时"}
+                    </GlassButton>
+                  ))}
+                </div>
                 <GlassSwitch
-                  label="发送冻结提醒"
+                  label="发送退群提醒"
                   checked={value.notify}
                   onChange={(notify) => update({ ...value, notify })}
-                  description="已验证的读者退出后，私聊一次加入入口和恢复期限。"
+                  description="已验证的读者退出后，私聊加入入口和恢复期限。宽限结束冻结时再次提醒。"
                 />
                 <div className="tg-border space-y-3">
                   <GlassSwitch
-                    label="宽限期后自动删除账号"
+                    label="冻结后自动删除账号"
                     checked={value.deletion}
                     onChange={(deletion) => update({ ...value, deletion })}
                     description="默认只冻结。首次核验时未加入的老账号不会进入删除倒计时。"
@@ -368,7 +393,7 @@ export function TelegramCommunity({ config, draft, busy, setBusy, change, saved,
                   {value.deletion && (
                     <>
                       <GlassInput
-                        label="宽限期（天）"
+                        label="冻结后保留天数"
                         inputMode="numeric"
                         maxLength={2}
                         value={value.days}
@@ -456,13 +481,13 @@ export function TelegramCommunity({ config, draft, busy, setBusy, change, saved,
           </p>
           {changed && (
             <p>
-              将重新核验 {config.bound}{" "}
-              个已绑定账号，未加入的读者会被冻结。更换必选社群会取消旧的删除倒计时，并使待用绑定码和注册链接失效。
+              更换必选社群将重新核验适用账号，取消旧的删除倒计时并使待用绑定码和注册链接失效。退出后的访问宽限为{" "}
+              {policy.grace_hours} 小时。
             </p>
           )}
           {deletion && (
             <InfoCallout tone="warning">
-              已通过验证后退出的读者有 {deletion}{" "}
+              已通过验证后退出并冻结的读者有 {deletion}{" "}
               天重新加入。到期复查仍未加入，账号和个人记录将被删除，无法恢复。首次未加入的老账号只冻结。
             </InfoCallout>
           )}

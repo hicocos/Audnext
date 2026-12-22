@@ -12,7 +12,34 @@ import {
 } from "@/lib/telegramMenu";
 import { renewalCost } from "@/lib/membership";
 
-type Screen = TelegramTemplate | Exclude<Feature, "help"> | "link";
+type Section = "books" | "rewards" | "support" | "settings";
+const groups: Record<Section, { label: string; items: Feature[] }> = {
+  books: { label: "🎧 书库与收听", items: ["report", "discover", "quiz"] },
+  rewards: { label: "💎 积分与邀请", items: ["listening", "renew"] },
+  support: { label: "📮 求书与工单", items: ["feedback"] },
+  settings: { label: "🔐 账号与通知", items: ["remind"] },
+};
+const examples = {
+  search: "🔍 搜索有声书\n\n请发送书名、作者或演播者，最多 100 个字。",
+  recent:
+    "🎧 最近收听\n\n1. 《山海经》\n    已听 36.5% · 7 小时 42 分钟\n\n2. 《西游记》\n    已听 12.0% · 38 小时",
+  library: "📚 我的书库\n\n名著有声书 · 87 本\n历史故事 · 32 本",
+  tickets: "📮 我的工单\n\n选择工单查看详情和管理员回复。",
+  points: "💎 我的积分\n\n可用余额   320 分\n累计获得   620 分\n连续签到   7 天",
+  news: "站点通知 · 未订阅\n\n订阅后可接收管理员发送的站点公告，随时可以退订。",
+  reset: "🔑 重置登录密码\n\n重置链接仅供本人使用。密码修改后所有设备都要重新登录。",
+  voucher: "🎟️ 使用续期码\n\n请发送管理员发放的续期码。预览后需要再次确认，邀请码无法续期。",
+  board: "🏆 匿名积分榜\n\n1. 读者 3D87F2   715 分\n2. 读者 5BC26E   540 分",
+};
+type Screen =
+  | TelegramTemplate
+  | Exclude<Feature, "help">
+  | "link"
+  | Section
+  | keyof typeof examples
+  | "referral"
+  | "request"
+  | "auto";
 type Button = { label: string; style?: Color; external?: boolean; open: () => void };
 
 const views = [
@@ -53,15 +80,104 @@ export function TelegramPreview({
       go(id);
     },
   });
+  const s = menu.services;
+  const member = visibleButtons(menu, context, false);
+  const renderActions = (key?: Section): Button[] =>
+    visibleButtons(menu, context, guest)
+      .filter((b) => {
+        if (!("id" in b)) return !key;
+        const id = b.id;
+        return key
+          ? groups[key].items.includes(id)
+          : !Object.values(groups).some((g) => g.items.includes(id));
+      })
+      .map((b) => ({
+        ...open("id" in b ? b.id : "link", b.label, !("id" in b) || ["site", "feedback"].includes(b.id)),
+        style: b.style,
+      }));
+  const sectionButtons = (key: Section) => {
+    const result = renderActions(key);
+    if (site.maintenance) return result;
+    const add = (enabled: boolean, id: Screen, label: string) => {
+      if (enabled) result.push(open(id, label));
+    };
+    switch (key) {
+      case "books":
+        add(s.search, "search", "🔍 搜索有声书");
+        add(s.recent, "recent", "最近收听");
+        add(s.library, "library", "我的书库");
+        break;
+      case "rewards":
+        add(s.points && points.enabled, "points", "我的积分");
+        add(s.referrals && site.registration !== "closed", "referral", "邀请好友");
+        add(s.leaderboard && points.enabled, "board", "匿名积分榜");
+        add(s.auto_renew && member.some((b) => "id" in b && b.id === "renew"), "auto", "到期自动续期");
+        break;
+      case "support":
+        add(s.requests, "request", "求有声书");
+        add(s.requests, "tickets", "我的工单");
+        break;
+      case "settings":
+        add(s.password_reset, "reset", "重置登录密码");
+        add(s.vouchers, "voucher", "使用续期码");
+        add(s.announcements, "news", "站点通知");
+        break;
+    }
+    return result;
+  };
   switch (screen) {
     case "welcome":
     case "greeting":
       text = previewText(menu, context, screen);
       columns = menu.columns;
-      buttons = visibleButtons(menu, context, guest).map((b) => ({
-        ...open("id" in b ? b.id : "link", b.label, !("id" in b) || ["site", "feedback"].includes(b.id)),
-        style: b.style,
-      }));
+      buttons = renderActions();
+      if (!guest) {
+        text += "\n\n🟢   账号正常\n有效期   2027-05-28 20:00" + (points.enabled ? "\n积分   320 分" : "");
+        for (const key of Object.keys(groups) as Section[]) {
+          if (sectionButtons(key).length) buttons.push(open(key, groups[key].label));
+        }
+      }
+      break;
+    case "books":
+    case "rewards":
+    case "settings":
+    case "support":
+      text = groups[screen].label;
+      buttons = sectionButtons(screen);
+      columns = menu.columns;
+      break;
+    case "request":
+      text =
+        "📮 求有声书\n\n" + s.request_hint + "\n\n最多同时保留 3 张待处理工单。请勿发送密码或个人联系方式。";
+      buttons = [open("link", "复制填写模板")];
+      break;
+    case "referral":
+      text =
+        "🎁 好友邀请\n\n邀请码  ••••••••••••\n好友会员期限  " +
+        s.referral_days +
+        " 天\n有效期  " +
+        s.referral_valid_days +
+        " 天";
+      break;
+    case "auto":
+      text =
+        "到期自动续期 · 未开启\n\n每次延长 30 天，最多扣除 " + renewalCost(points, 30) + " 分。可随时关闭。";
+      buttons = [open("link", "同意并开启")];
+      break;
+    case "library":
+    case "points":
+    case "search":
+    case "board":
+    case "recent":
+    case "reset":
+    case "tickets":
+    case "news":
+    case "voucher":
+      text = examples[screen];
+      if (screen === "reset") buttons = [open("link", "生成一次性链接")];
+      if (screen === "board") buttons = [open("link", "自愿加入排行榜")];
+      if (screen === "news") buttons = [open("link", "订阅站点通知")];
+      if (screen === "tickets") buttons = [open("link", "1 · 已受理 · 史记")];
       break;
     case "help":
     case "reminder":
@@ -177,6 +293,10 @@ export function TelegramPreview({
         " 至 " +
         clock(menu.end_hour) +
         " 私聊提醒一次。续期后以新到期时间为准。可随时发送「退订」。";
+      if (s.reminder_days.length)
+        text +=
+          "\n可选多次提醒 · " +
+          s.reminder_days.map((day) => (day ? "提前 " + day + " 天" : "到期后")).join("、");
       buttons = [open("reminder", "查看提醒示例")];
       break;
     case "site":
@@ -187,7 +307,7 @@ export function TelegramPreview({
       text = "预览到此结束。没有打开外部链接或扣除积分。";
       break;
   }
-  if (screen !== "welcome" && screen !== "greeting") buttons.push({ label: "返回菜单", open: home });
+  if (screen !== "welcome" && screen !== "greeting") buttons.push({ label: "‹ 返回首页", open: home });
   return (
     <div className="tg-preview" aria-label="私聊预览" role="region">
       <div className="tg-line tg-preview-top">
@@ -213,7 +333,14 @@ export function TelegramPreview({
           </span>
           <strong>{config.username ? "@" + config.username : site.name}</strong>
         </div>
-        <div className="tg-bubble">{text}</div>
+        <div className="tg-bubble">
+          {s.welcome_image && (screen === "greeting" || screen === "welcome") && text.length <= 1024 && (
+            <div className="mb-2 rounded-lg bg-[var(--glass-bg-subtle)] px-3 py-5 text-center text-xs">
+              欢迎图 · 预览不请求外部网址
+            </div>
+          )}
+          {text}
+        </div>
         <div className="tg-keyboard" data-columns={columns}>
           {buttons.map((b, i) => (
             <button

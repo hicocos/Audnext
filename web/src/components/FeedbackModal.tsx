@@ -36,11 +36,13 @@ export function FeedbackComposer({
   onClose?: () => void;
   onSent: (row: FeedbackRecord) => void;
 }) {
-  const { accountRequest } = useApp();
+  const { accountRequest, site } = useApp();
   const { notify } = useToast();
   const [category, setCategory] = useState(
     !context ? "general" : context.source === "player" ? "playback" : "metadata",
   );
+  const book = !context && category === "request";
+  const limit = book ? 1200 : 2000;
   const [message, setMessage] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -81,28 +83,39 @@ export function FeedbackComposer({
         disabled={busy}
         onChange={(e) => setCategory(e.target.value)}
       >
-        {Object.entries(FEEDBACK_CATEGORIES).map(([value, label]) => (
-          <option key={value} value={value}>
-            {label}
-          </option>
-        ))}
+        {Object.entries(FEEDBACK_CATEGORIES)
+          .filter(([value]) => value !== "request" || (!context && site?.book_requests))
+          .map(([value, label]) => (
+            <option key={value} value={value}>
+              {label}
+            </option>
+          ))}
       </GlassSelect>
       <GlassTextarea
-        label="详细说明"
+        label={book ? "作品信息" : "详细说明"}
         required
         readOnly={busy}
-        maxLength={2000}
-        placeholder="请描述遇到的问题或建议…"
+        maxLength={limit}
+        placeholder={
+          book ? "第一行填写书名，另起一行补充作者、演播者、版本或链接。" : "请描述遇到的问题或建议…"
+        }
         value={message}
         onChange={(e) => setMessage(e.target.value)}
       />
+      {book && (
+        <p className="text-sm text-[var(--ink-secondary)]">
+          可同时提交 3 张待处理工单。授权管理员可以在 Telegram 处理，请勿填写个人联系方式。
+        </p>
+      )}
       {error && (
         <p role="alert" className="text-sm text-[var(--danger)]">
           {error}
         </p>
       )}
       <div className="flex items-center justify-end gap-2">
-        <span className="mr-auto text-xs tabular-nums text-[var(--ink-muted)]">{message.length} / 2000</span>
+        <span className="mr-auto text-xs tabular-nums text-[var(--ink-muted)]">
+          {message.length} / {limit}
+        </span>
         {onClose && (
           <GlassButton variant="ghost" onClick={onClose}>
             取消
@@ -113,9 +126,9 @@ export function FeedbackComposer({
           variant="tinted"
           loading={busy}
           pendingLabel="提交中"
-          disabled={!message.trim()}
+          disabled={!message.trim() || message.length > limit}
         >
-          提交反馈
+          {book ? "提交求书" : "提交反馈"}
         </GlassButton>
       </div>
     </form>

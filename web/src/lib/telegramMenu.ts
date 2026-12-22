@@ -2,7 +2,7 @@ import type { PointsPolicy, RewardRules } from "./types";
 
 export const features = {
   register: ["注册新账号", "私聊收集邀请码和用户名，密码留在网页设置。"],
-  bind: ["绑定已有账号", "用原账号登录即可绑定，无需邀请码。"],
+  bind: ["绑定已有账号", "在网站绑定页输入绑定码和当前密码，无需退出登录或填写邀请码。"],
   account: ["我的账号", "查询会员到期时间、积分和设备额度。"],
   checkin: ["每日签到", "按站点规则签到，跨端每天只领一次。"],
   listening: ["听书任务", "查看今日进度，达标后领取网站积分。"],
@@ -23,7 +23,31 @@ export type TelegramTemplate = "welcome" | "greeting" | "help" | "reminder";
 export type TelegramButton = { label: string; style: Color; enabled: boolean };
 export type TelegramAction = TelegramButton & { id: Feature };
 export type TelegramLink = TelegramButton & { url: string; audience: Audience };
+export interface TelegramServices {
+  library: boolean;
+  recent: boolean;
+  search: boolean;
+  points: boolean;
+  requests: boolean;
+  ticket_admin: boolean;
+  password_reset: boolean;
+  vouchers: boolean;
+  auto_renew: boolean;
+  referrals: boolean;
+  referral_days: number;
+  referral_valid_days: number;
+  referral_limit: number;
+  referral_reward: number;
+  leaderboard: boolean;
+  leaderboard_limit: number;
+  announcements: boolean;
+  welcome_image: string;
+  reminder_days: number[];
+  request_hint: string;
+}
+
 export interface TelegramMenu {
+  services: TelegramServices;
   columns: number;
   buttons: TelegramAction[];
   links: TelegramLink[];
@@ -163,6 +187,24 @@ export function textProblem(text: string, name: TelegramTemplate) {
 }
 
 export function menuProblem(menu: TelegramMenu) {
+  const s = menu.services;
+  if (s.welcome_image && !validMenuLink(s.welcome_image)) return "欢迎图需要有效的 HTTPS 图片网址。";
+  if (!clean(s.request_hint, true) || [...s.request_hint].length > 500)
+    return "请填写 1 至 500 个字的求书提示。";
+  const valid = (n: number, min: number, max: number) => Number.isInteger(n) && n >= min && n <= max;
+  if (
+    s.reminder_days.length > 6 ||
+    s.reminder_days.some((d, i) => !valid(d, 0, 30) || (i > 0 && s.reminder_days[i - 1] <= d))
+  )
+    return "提醒时点需为 0 至 30 天，最多 6 个，按天数从大到小排列。";
+  if (!valid(s.leaderboard_limit, 3, 30)) return "排行榜人数需为 3 至 30 人。";
+  if (
+    !valid(s.referral_limit, 1, 100) ||
+    !valid(s.referral_reward, 0, 1000000) ||
+    !valid(s.referral_days, 1, 3650) ||
+    !valid(s.referral_valid_days, 1, 365)
+  )
+    return "请检查邀请次数、奖励和有效天数。";
   for (const [name, title] of Object.entries(textNames)) {
     const key = name as TelegramTemplate;
     const error = textProblem(menu[key], key);
@@ -214,7 +256,7 @@ export function previewText(menu: TelegramMenu, context: TelegramContext, name: 
     if (site.registration === "closed" || site.maintenance)
       return values["站名"] + "\n暂时关闭注册，已有账号可以绑定。";
     if (!menu.buttons.some((b) => b.id === "register" && b.enabled))
-      return values["站名"] + "\n请先获取绑定码，再到网页注册或登录。";
+      return values["站名"] + "\n请先获取绑定码，再到网站绑定已有账号或注册新账号。";
   }
   if (name === "greeting" && site.maintenance) return base + "\n站点维护中，部分操作已暂停。";
   return name === "reminder" ? base + "\n（北京时间）" : base;

@@ -782,19 +782,6 @@
   font-weight: 400;
   color: var(--ink-secondary);
 }
-.group-grant {
-  padding: 0.45rem 0.875rem 0.75rem;
-  border-radius: 1rem;
-  border: 1px solid var(--glass-border);
-}
-.group-grant .choice-strip {
-  margin-block: 0.325rem;
-  flex-wrap: wrap;
-}
-.group-grant .choice-strip button {
-  min-width: max-content;
-  font-size: 0.82rem;
-}
 .grant-toggles {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 4.75rem), 1fr));
@@ -992,17 +979,6 @@
   }
 }
 
-.group-invite {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.3rem;
-  font-weight: 550;
-  padding: 0.55rem 0.75rem;
-  color: var(--accent-strong);
-  background: var(--accent-soft);
-  border-radius: 0.7rem;
-  min-height: 2.25rem;
-}
 .admin-search {
   display: flex;
   align-items: center;
@@ -1376,30 +1352,6 @@ html[data-dock-keyboard] .rule-submit {
   font-weight: 550;
   cursor: pointer;
   color: var(--accent-strong);
-}
-.group-limits {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  column-gap: 0.6rem;
-  row-gap: 0.24rem;
-  font-size: 0.82rem;
-  min-height: max(44px, 2.75rem);
-  color: var(--ink-secondary);
-  font-variant-numeric: tabular-nums;
-}
-.group-limits span:first-child {
-  display: flex;
-  align-items: center;
-  gap: 0.25rem;
-  font-weight: 580;
-  color: var(--accent);
-}
-@container (width < 26rem) {
-  .group-limits span + span {
-    flex-basis: 100%;
-  }
 }
 .scan-path summary {
   display: flex;

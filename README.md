@@ -39,7 +39,7 @@
 | **🔖&nbsp;跨端续听** | 手机和电脑同步收听进度。把多卷作品加入同一书单，按顺序连续播放。 |
 | **📱&nbsp;客户端接入** | 兼容 Audiobookshelf 客户端，支持书签、播放列表、离线记录同步和按权限下载。 |
 | **👥&nbsp;账号与权限** | 按角色组分配书库、播放和下载权限，设置设备与并发上限。支持邀请注册、邮箱验证、积分和会员续期。 |
-| **🤖&nbsp;Telegram** | 可选的机器人注册与账号绑定。读者能在私聊中签到、查积分、看听书周报、订阅到期提醒。 |
+| **🤖&nbsp;Telegram** | 在私聊注册、绑定、搜书、继续收听、求书和积分续期。管理员可以回复工单并向订阅读者发送公告。 |
 
 **v0.2.2 新增**　可在播放器[收藏单集](web/README.md#专辑和音频收藏)，把整本和选集放进[同一份书单](web/README.md#书单选集)，并按专辑[跳过片头片尾](web/README.md#按专辑跳过片头片尾)。从 `v0.2.1` 升级前请查看[更新日志](CHANGELOG.md#v022)和[数据库升级说明](deploy/README.md#升级到-0069)。
 
@@ -91,7 +91,7 @@ library/
 ## 🔌 扩展能力
 
 - **[人物头像搜索](docs/plugins/avatar-search.md)**　按作者或演播者的名字查找候选图片，对照作品选人，裁剪后保存。也可以上传图片或填写 HTTPS 直链。
-- **[Telegram 机器人](docs/telegram.md)**　设置私聊菜单、签到与听书任务。需要限制社群成员访问时，可要求加入指定频道或群组。
+- **[Telegram 机器人](docs/telegram.md)**　支持自愿绑定、一次性密码重置、工单和通知。可选择强制范围、频道及群组加入规则与退群宽限。
 - **[插件中心](docs/develop/plugins.md)**　上传插件包或从 HTTPS 直链安装。用[书目导出示例](docs/plugins/catalog-export.abplugin.json)创建 JSON 接口，或为网页与客户端分别设置播放和下载策略。
 
 ## 📚 文档导航
@@ -100,7 +100,7 @@ library/
 | :--- | :--- |
 | **[在线文档](https://docs.audnext.com/docs/)** · [听书速查表](https://docs.audnext.com/audnext-reader.pdf) | 找书、播放、下载和跨设备续听 |
 | **[Docker 部署](deploy/docker/README.md)** · [单机部署](deploy/README.md) | 安装、目录挂载、域名与证书、数据库升级 |
-| **[账号与权限](docs/accounts.md)** | 邀请码、角色组、积分、验证与邮件通知 |
+| **[账号与权限](docs/accounts.md)** | 邀请码与续期码、角色组、积分、验证与邮件通知 |
 | **[开发与接入](docs/develop/README.md)** · [接口速查](docs/develop/reference.md) | [原生 API](api/openapi.json)、[Audiobookshelf API](api/audiobookshelf.openapi.json) 和离线文档 |
 | **[Rust 后端](docs/backend.md)** · [Web 前端](web/README.md) | 源码构建、本地开发和排障 |
 | **[发布与运维](deploy/ops/README.md)** | [镜像构建](https://github.com/hicocos/Audnext/actions/workflows/docker.yml)、[版本发布](https://github.com/hicocos/Audnext/actions/workflows/release.yml)、监控和恢复 |

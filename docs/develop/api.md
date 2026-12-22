@@ -38,7 +38,15 @@ python3 app.py https://books.example.org reader
 
 先读 `GET /api/v1/site`。如果 `setup_required` 为 true，先在网页创建管理员，客户端无需代为初始化。登录前关注 `maintenance`、`registration`、`registration_email_required` 和可选的 `geetest`。`web_playback`、可选的 `web_download` 与 `media_notice` 描述网页策略，App 不用它们判断自身权限。
 
-若站点返回 `telegram_bot`，表示已开启强制绑定。未绑定读者登录时收到 `403 TELEGRAM_BINDING_REQUIRED`，可在网页完成首次绑定，或在私聊获取 12 位绑定码，连同原登录请求提交 `"telegram":{"code":"绑定码"}`。绑定后再次登录时省略这个字段。发送注册邮件和创建账号时，使用相同的 `telegram` 对象。密码、绑定码和票据不得写入日志或普通本地存储。
+Telegram 有两种独立的公开信号。返回 `telegram_service` 时，私聊服务正在运行，客户端可以提供机器人入口。返回 `telegram_bot` 时，新注册还需绑定。后者可能仅约束新账号，已有读者应先正常登录。收到 `403 TELEGRAM_BINDING_REQUIRED` 后，用原登录请求补交 `"telegram":{"code":"绑定码"}`。绑定成功后再次登录省略这个字段。网站邮箱验证、注册和手动绑定沿用原有 12 位码或注册票据。不要记录密码、绑定码、票据或完整链接。
+
+- `GET /api/v1/me/telegram/pair` 返回当前账号的 `bound`、`required` 和机器人的 `running`、`username`。站点返回 `telegram_bot`、当前机器人运行且账号未绑定时，若普通读者的 `required=false`，可提示自愿绑定并允许稍后处理。管理员的工单授权另行办理。
+- 已登录读者向 `POST /api/v1/me/telegram/pair` 提交 `{"action":"bind","password":"当前网站密码","code":"本人私聊获取的12位绑定码"}`，使用当前会话并发送同源 `Origin`。成功返回 `{"bound":true}`，不会创建或替换会话。密码错误返回 `422 CURRENT_PASSWORD_INCORRECT`，码无效或过期返回 `422 TELEGRAM_PROOF_INVALID`，已绑定返回 `409 TELEGRAM_ALREADY_BOUND`。受限的未绑定账号仍须使用登录接口。
+- 也可用 `action=issue` 验证密码，十分钟内在私聊使用 `/bind TG-…` 或 `?start=bind_TG-…`。这个码只允许在私聊消费。绑定后通过 `GET /api/v1/me/telegram` 查看提醒。
+- `PUT /api/v1/me/telegram` 保留原有 `revision`、`subscribed`。只有同时提交 `series=true` 才订阅多次提醒，具体日期用 `schedule.days` 展示。旧客户端无需改动。配置已变化时重新获取后确认。
+- `PUT /api/v1/me/telegram` 也接受当前 `revision` 搭配单个字段 `announcements` 或 `leaderboard`，分别管理公告或匿名榜。用 `auto_renew=false` 关闭自动续期。只有私聊报价确认可以开启。`GET /api/v1/me/telegram` 返回授权上限 `auto_renew_limit` 及各服务可用状态。
+- 站点返回 `book_requests=true` 时，允许 `POST /api/v1/me/feedback` 使用 `category=request`、`source=personal`。第一行是作品名称，全文最多 1200 字。重复或达到三张未完成工单上限分别返回 `409 REQUEST_DUPLICATE` 和 `409 REQUEST_LIMIT`。读取工单时 `source` 还可能为 `telegram`。原有状态、通知和版本判断不变。
+- 管理端凭据、策略、菜单、频道、工单授权、广播预览确认见[接口契约](../../api/openapi.json)和[机器人说明](../telegram.md)。
 
 向 `POST /api/v1/auth/login` 发送以下 JSON。所有 JSON 请求使用 `Content-Type: application/json`。首次省略 `device_id`，再次登录时传回服务端登记的设备号。
 
@@ -101,6 +109,26 @@ printf 'Authorization: Bearer %s\n' "$ACCESS_TOKEN" |
   curl --fail --silent --show-error --header @- --request POST "$ORIGIN/api/v1/auth/logout"
 unset ACCESS_TOKEN
 ```
+
+## 邀请码与续期码
+
+邀请码用于注册，续期码只延长已有读者的会员期限。保留续期码的 `R-` 前缀。码、密码、完整邀请链接和预览凭据不得写入日志或查询字符串。
+
+### 读者兑换
+
+1. 登录后向 `POST /api/v1/me/renewal-code/preview` 提交 `{"code":"R-XXXX-XXXX-XXXX"}`。核对返回的原到期时间 `previous_expiry`、天数 `days` 和预计新期限 `membership_expires_at`。后两者为 `null` 代表转为长期会员。此步不扣次数或积分。
+2. 用户明确确认后，在 `valid_until` 之前向 `POST /api/v1/me/renewal-code/confirm` 只提交 `{"preview_id":"预览返回的 UUID"}`。保留同一预览编号重试，成功重放返回原回执。实际到期时间以回执为准。已到期账号从确认时起算。
+3. 到期后 7 天内，可改用 `POST /api/v1/auth/renewal-code/preview` 和 `POST /api/v1/auth/renewal-code/confirm`。两次请求都需发送精确同源的 `Origin`，分别在 JSON 内补充 `username`、`password` 和本次登录场景所需的 `geetest`。完成后重新登录。此入口不签发会话，也不会绕过绑定、社群或停用规则。
+
+每个账号同时只有一份网页预览，最长有效 5 分钟。收到 `409 RENEWAL_PREVIEW_CHANGED` 时重新预览并让用户再次确认。收到 `409 RENEWAL_USER_LIMIT` 或 `409 MEMBERSHIP_PERMANENT` 时结束操作。`422 RENEWAL_CODE_INVALID` 表示此码不可用或不适用于当前账号。网页与私聊共用总次数及每人上限。
+
+### 管理端发放与查询
+
+- 仅站点管理员可用。向 `POST /api/v1/admin/codes` 发送非零 UUID 的 `Idempotency-Key` 与批次参数。例如 `{"kind":"renewal","quantity":1,"membership_days":30,"max_uses":50,"per_user_limit":1}` 表示每人一次、共 50 次的 30 天续期码。指定 `kind=invite` 时可同时传入 `group_id` 和 `group_revision`。指定注册用户名的邀请必须是单个单次码，注册时用户名不匹配返回 `INVITE_DESIGNATED`。
+- 首次响应含批次编号、已生成数量和总量。若未完成，由签发人向 `POST /api/v1/admin/codes/batches/{batch_id}/generate` 提交 `offset=generated`。每次最多生成 200 个。只在返回的进度达到总量时结束。
+- `POST /api/v1/admin/codes/list` 按 `kind` 和从 1 开始的 `page` 查询，每页 20 条。可传 `q`、`batch_id`、`status` 或 `batches=true`。批次视图的数量覆盖整个命中批次。单码列表仅返回可重显码的尾号。用 `GET /api/v1/admin/codes/{code_id}/redemptions` 传 `kind` 和 `page` 查近 180 天的使用记录。
+- `POST /api/v1/admin/codes/reveal` 提交 `kind` 以及 `ids` 或 `batch_id` 之一，按需读取可用码。整批读取时把 `next_after` 作为下一页的 `after`，直到返回 `null`。只保留摘要的历史码仍可兑换，不能重新显示。
+- `POST /api/v1/admin/codes/change` 提交相同的选择范围以及 `action`，支持 `disable`、`enable`、`revoke`、`delete`。先显示预览数量，再按原条件带回 `snapshot` 确认。若记录变化则刷新重选。删除仅适用于没有使用过的码。若 `more=true`，继续分次预览和确认。
 
 ## 用少量请求搭建首页
 

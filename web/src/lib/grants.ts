@@ -77,10 +77,16 @@ export function groupGrant(id: string, { group, ...rights }: Rights): GroupGrant
   return { library_id: id, ...rights, download: group };
 }
 
-export function readerGroup(group: AccessGroup) {
+/** An explicitly invited group can set account limits without granting any library. */
+export function canInviteToGroup(group: Pick<AccessGroup, "grants">) {
+  return group.grants.every((g) => g.read && !g.edit && !g.manage && !g.publish);
+}
+
+export function canBeRegistrationDefault(group: AccessGroup) {
   return (
-    (group.is_default === true || group.grants.length > 0) &&
-    group.grants.every((g) => g.read && !g.download && !g.edit && !g.manage && !g.publish)
+    (group.is_default || group.grants.length > 0) &&
+    canInviteToGroup(group) &&
+    group.grants.every((g) => !g.download)
   );
 }
 
@@ -98,3 +104,18 @@ export function applyGroupRights(grants: GroupGrant[], selected: ReadonlySet<str
 }
 
 export const GROUP_LIBRARY_LIMIT = 256;
+
+/** A reordered library list is not a change to member access. */
+export function groupChanges(previous: GroupGrant[], next: GroupGrant[]) {
+  const before = new Map(previous.map((g) => [g.library_id, g]));
+  const after = new Map(next.map((g) => [g.library_id, g]));
+  const changes = [];
+  for (const id of new Set([...before.keys(), ...after.keys()])) {
+    const oldGrant = before.get(id);
+    const newGrant = after.get(id);
+    const from = oldGrant ? describeRights(groupRights(oldGrant)) : "未授权";
+    const to = newGrant ? describeRights(groupRights(newGrant)) : "未授权";
+    if (from !== to) changes.push({ id, from, to });
+  }
+  return changes;
+}

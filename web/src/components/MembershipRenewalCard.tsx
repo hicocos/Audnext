@@ -18,7 +18,7 @@ const MEMBERSHIP_ERRORS: Record<string, string> = {
   REWARD_DAY_CHANGED: "已跨日，请核对新一天的任务。",
   REWARD_UNAVAILABLE: "管理员已暂停这项奖励。",
   LISTENING_GOAL_NOT_MET: "已同步的听书时长还未达标，请刷新后查看。",
-  POINTS_DISABLED: "积分已关闭。需要续期时，请联系书库管理员手动办理。",
+  POINTS_DISABLED: "积分已关闭。可兑换续期码或联系管理员延期。",
   INSUFFICIENT_POINTS: "积分余额不足。请减少续期天数，或联系书库管理员。",
   POINTS_PRICE_CHANGED: "兑换标准已变更，请核对新标准后重新确认。",
   POINTS_BALANCE_LIMIT: "调整后将超过积分余额上限。",
@@ -477,7 +477,7 @@ export function MembershipRenewalCard({
           {!membership.enabled && (renewable || membership.balance > 0) && (
             <p className="text-xs text-[var(--ink-muted)]">
               {membership.membership_status === "grace"
-                ? "积分已关闭。请在宽限期注销日期前联系书库管理员手动延期。"
+                ? "积分已关闭。请在宽限期内兑换续期码或联系管理员延期。"
                 : renewable
                   ? MEMBERSHIP_ERRORS.POINTS_DISABLED
                   : "积分已关闭。"}

@@ -1,0 +1,218 @@
+.role-form,
+.role-pane,
+.role-libraries,
+.role-impact {
+  display: grid;
+  min-width: 0;
+  gap: 1rem;
+  overflow-wrap: anywhere;
+}
+.role-form fieldset,
+.role-form > *,
+.role-pane > * {
+  min-width: 0;
+}
+.role-name-fields {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 0.85rem;
+}
+.role-line,
+.role-filters,
+.role-quotas,
+.role-quotas span,
+.role-actions,
+.role-invite-actions,
+.role-levels button {
+  display: flex;
+  align-items: center;
+  gap: 0.625rem;
+}
+.role-line,
+.role-quotas,
+.role-empty {
+  justify-content: space-between;
+}
+.role-line h3,
+.role-line strong {
+  font-size: 0.92rem;
+  font-weight: 600;
+}
+.role-library {
+  display: grid;
+  gap: 0.7rem;
+  border: 1px solid var(--glass-border);
+  border-radius: 0.95rem;
+  padding: 0.8rem 0.95rem;
+  background: var(--glass-bg-subtle);
+}
+.role-library[data-access="true"] {
+  border-color: var(--accent-border);
+}
+.role-library-icon {
+  display: grid;
+  place-items: center;
+  background: var(--glass-bg-subtle);
+  border-radius: 0.68rem;
+  width: 2.25rem;
+  height: 2.25rem;
+  color: var(--ink-secondary);
+  flex: none;
+}
+.role-library[data-access="true"] .role-library-icon {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.role-line small,
+.role-hint,
+.role-quotas small,
+.role-impact span {
+  display: block;
+  font-size: 0.8125rem;
+  line-height: 1.55;
+  color: var(--ink-secondary);
+}
+.role-levels {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 0.42rem;
+}
+.role-levels button,
+.role-filters button {
+  min-height: 2.55rem;
+  justify-content: center;
+  border-radius: 0.7rem;
+  border: 1px solid var(--glass-border);
+  color: var(--ink-secondary);
+  font-size: 0.84rem;
+  font-weight: 550;
+  gap: 0.3rem;
+}
+.role-levels button[aria-pressed="true"],
+.role-filters button[aria-pressed="true"] {
+  background: var(--accent-soft);
+  color: var(--accent-strong);
+  border-color: var(--accent-border);
+}
+.role-filters {
+  flex-wrap: wrap;
+  gap: 0.4rem;
+}
+.role-filters button {
+  padding: 0.3rem 0.75rem;
+  border-radius: 2rem;
+}
+.role-filters b {
+  margin-left: 0.42rem;
+  font-size: 0.79rem;
+  font-variant-numeric: tabular-nums;
+}
+.role-quotas {
+  flex-wrap: wrap;
+  text-align: left;
+  gap: 0.3rem;
+  width: 100%;
+  min-height: 2.75rem;
+}
+.role-quotas span,
+.role-invite-actions button {
+  font-size: 0.87rem;
+  color: var(--accent);
+  font-weight: 550;
+}
+.role-quotas span {
+  gap: 0.35rem;
+}
+.role-quotas small {
+  font-variant-numeric: tabular-nums;
+}
+.role-actions {
+  flex-wrap: wrap;
+  gap: 0.48rem;
+}
+.role-actions .glass-button {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding-inline: 0.75rem;
+  font-size: 0.85rem;
+}
+.role-invite-actions {
+  justify-content: flex-end;
+  margin-top: -0.65rem;
+  gap: 1rem;
+  flex-wrap: wrap;
+}
+.role-invite-actions button {
+  min-height: 2.25rem;
+  font-size: 0.82rem;
+}
+.role-invite-actions button:hover,
+.role-quotas:hover span {
+  text-decoration: underline;
+}
+.group-summary .role-empty {
+  align-items: center;
+  gap: 0.4rem;
+}
+.role-empty b {
+  font-size: 0.875rem;
+  font-weight: 550;
+}
+.role-impact {
+  font-size: 0.9rem;
+}
+.role-impact > div:not(:last-child) {
+  border-bottom: 1px solid var(--glass-border-subtle);
+  padding-bottom: 0.75rem;
+}
+.role-impact b {
+  font-weight: 580;
+}
+.role-impact span {
+  margin-top: 0.25rem;
+}
+.role-pane .limit-description {
+  margin-bottom: 0;
+}
+.role-pane .limit-grid {
+  gap: 0.8rem;
+}
+@media (max-width: 560px) {
+  .role-name-fields {
+    grid-template-columns: 1fr;
+  }
+  .role-editor .glass-tabs > button {
+    padding-inline: 0.6rem;
+  }
+  .role-library {
+    padding: 0.75rem;
+  }
+  .role-levels {
+    grid-template-columns: 1fr 1fr;
+  }
+  .role-library .grant-toggles {
+    grid-template-columns: repeat(3, 1fr);
+  }
+  .role-actions .glass-button {
+    padding-inline: 0.65rem;
+  }
+  .role-filters button {
+    font-size: 0.78rem;
+    padding-inline: 0.65rem;
+  }
+}
+@media (max-width: 385px) {
+  .role-editor .glass-tabs > button svg,
+  .role-actions .glass-button svg {
+    display: none;
+  }
+  .role-editor .glass-tabs > button {
+    font-size: 0.85rem;
+  }
+  .role-actions .glass-button {
+    padding-inline: 0.55rem;
+  }
+  .role-library-icon {
+    display: none;
+  }
+}

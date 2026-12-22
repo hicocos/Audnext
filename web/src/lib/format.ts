@@ -135,6 +135,7 @@ export const BOOK_STATUS_LABELS: Record<string, string> = {
 };
 
 export const FEEDBACK_CATEGORIES: Record<string, string> = {
+  request: "求有声书",
   playback: "播放问题",
   metadata: "章节或元数据错误",
   dispute: "内容争议",

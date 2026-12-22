@@ -39,7 +39,7 @@
 | **🔖&nbsp;Continue listening** | Pick up on your phone where you left off on your computer. Put a series in a playlist to listen in order. |
 | **📱&nbsp;Audiobookshelf** | Connect a compatible client to manage bookmarks and playlists, sync offline listening and download books when allowed. |
 | **👥&nbsp;Access** | Set library access, download rights, device limits and concurrent streams by group. Manage invitations, email verification, points and memberships. |
-| **🤖&nbsp;Telegram** | Let readers register or link an account in a private chat, check in, see weekly listening stats and subscribe to renewal reminders. |
+| **🤖&nbsp;Telegram** | Readers can link accounts, search books, resume listening, request titles and renew memberships. Operators can reply to requests and send opt-in announcements. |
 
 **New in v0.2.2** — You can [save individual tracks](web/README.md#专辑和音频收藏), [mix full books and selected episodes in one playlist](web/README.md#书单选集), and [skip intros and outros by album](web/README.md#按专辑跳过片头片尾). Before upgrading from `v0.2.1`, read the [release notes](CHANGELOG.md#v022) and [database upgrade notes](deploy/README.md#升级到-0069) in Chinese.
 
@@ -91,7 +91,7 @@ The installer mounts your library read-only at the same absolute path on the hos
 ## 🔌 Extensions
 
 - **[Avatar search](docs/plugins/avatar-search.md)** lets admins look up authors and narrators, check their works and crop a portrait. Uploads and HTTPS image links are also supported.
-- **[Telegram bot](docs/telegram.md)** supports custom menus, listening goals and optional membership checks for a channel or group.
+- **[Telegram bot](docs/telegram.md)** supports voluntary linking, one-time password reset links, audiobook requests and notifications. Operators can require channel or group membership and set a grace period.
 - **[Plugins](docs/develop/plugins.md)** can be installed from a file or an HTTPS URL. Start with the [catalog export example](docs/plugins/catalog-export.abplugin.json) or configure playback and download policies by client.
 
 ## 📚 Documentation
@@ -102,7 +102,7 @@ The detailed guides are in Simplified Chinese.
 | :--- | :--- |
 | **[Online docs](https://docs.audnext.com/docs/)** · [Reader quick reference](https://docs.audnext.com/audnext-reader.pdf) | Search, playback, downloads and sync |
 | **[Docker](deploy/docker/README.md)** · [Native deployment](deploy/README.md) | Installation, storage, domains, certificates and database upgrades |
-| **[Accounts](docs/accounts.md)** | Invitations, groups, rewards, verification and email |
+| **[Accounts](docs/accounts.md)** | Invitations, renewal codes, groups, rewards, verification and email |
 | **[Integration guides](docs/develop/README.md)** · [API directory](docs/develop/reference.md) | [Native OpenAPI](api/openapi.json), [Audiobookshelf OpenAPI](api/audiobookshelf.openapi.json) and offline docs |
 | **[Rust backend](docs/backend.md)** · [Web frontend](web/README.md) | Building from source, development and troubleshooting |
 | **[Operations](deploy/ops/README.md)** | [Docker builds](https://github.com/hicocos/Audnext/actions/workflows/docker.yml), [releases](https://github.com/hicocos/Audnext/actions/workflows/release.yml), monitoring and recovery |

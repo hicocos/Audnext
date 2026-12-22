@@ -1,4 +1,4 @@
-import { takeTelegramLink } from "@/lib/telegram";
+import { takeTelegramLink, telegramBindingPath } from "@/lib/telegram";
 import { lazy, Suspense, useEffect, useLayoutEffect, useRef } from "react";
 import {
   HashRouter,
@@ -16,6 +16,7 @@ import { UUID_RE, takeCapturedInviteLink } from "@/lib/format";
 import { useToast } from "@/contexts/ToastContext";
 import { PlayerDock } from "@/components/player/PlayerDock";
 import { FeedbackModal } from "@/components/FeedbackModal";
+import { TelegramBindingReminder } from "@/components/TelegramBindingReminder";
 import { AppShell } from "@/components/layout/AppShell";
 import { PageBoundary, PageLoading } from "@/components/layout/PageOutlet";
 import { HomePage } from "@/pages/HomePage";
@@ -28,6 +29,7 @@ const BookDetailPage = lazy(readerPages.book);
 const CollectionsPage = lazy(readerPages.collections);
 const DownloadsPage = lazy(readerPages.downloads);
 const PersonalPage = lazy(readerPages.personal);
+const TelegramBindingPage = lazy(readerPages.telegram);
 const AdminShell = lazy(loadAdminShell);
 const adminRoutes = adminModules.map((route) => ({ ...route, Page: lazy(route.load) }));
 
@@ -188,19 +190,29 @@ function NavigationEffects() {
   return null;
 }
 
-export default function SignedInApp() {
+function SignedInLinks() {
   const { notify } = useToast();
+  const navigate = useNavigate();
   useEffect(() => {
-    const discard = () => {
-      if (takeTelegramLink())
-        notify("当前已登录。请在未登录的浏览器中打开 Telegram 链接。", "info");
+    const consume = () => {
+      const entry = takeTelegramLink();
+      if (entry?.kind === "bind") {
+        navigate(telegramBindingPath, { replace: true });
+      } else if (entry) {
+        const action = entry.kind === "register" ? "注册新账号" : "重设密码";
+        notify("当前已登录。请在未登录的浏览器中打开链接" + action + "。", "info");
+      }
       if (takeCapturedInviteLink() !== undefined)
         notify("当前已登录。请在未登录的浏览器中打开邀请链接注册新账号。", "info");
     };
-    discard();
-    window.addEventListener("audiobook-invite-link", discard);
-    return () => window.removeEventListener("audiobook-invite-link", discard);
-  }, [notify]);
+    consume();
+    window.addEventListener("audiobook-invite-link", consume);
+    return () => window.removeEventListener("audiobook-invite-link", consume);
+  }, [navigate, notify]);
+  return null;
+}
+
+export default function SignedInApp() {
   return (
     <PlayerProvider>
       <HashRouter>
@@ -240,6 +252,7 @@ export default function SignedInApp() {
             <Route path="collections" element={<CollectionsPage />} />
             <Route path="downloads" element={<DownloadsPage />} />
             <Route path="personal" element={<PersonalPage />} />
+            <Route path={telegramBindingPath} element={<TelegramBindingPage />} />
             <Route path="*" element={<Navigate to="/reader" replace />} />
           </Route>
 
@@ -255,6 +268,8 @@ export default function SignedInApp() {
           <Route path="/entities/:kind" element={<LegacyEntityRedirect />} />
           <Route path="*" element={<RoleLandingRedirect />} />
         </Routes>
+        <SignedInLinks />
+        <TelegramBindingReminder />
         <PlayerDock />
         <FeedbackModal />
       </HashRouter>

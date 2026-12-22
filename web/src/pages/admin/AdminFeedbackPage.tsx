@@ -4,7 +4,7 @@ import { AdminSearch } from "@/components/admin/AdminSearch";
 import { Diagnostic } from "@/components/admin/Diagnostic";
 import { RefreshButton } from "@/components/glass";
 import { useEffect, useRef, useState } from "react";
-import { Link } from "react-router";
+import { Link, useSearchParams } from "react-router";
 import { ArrowUpRight, ChevronRight, Send } from "lucide-react";
 import { useApp } from "@/contexts/AppContext";
 import { useToast } from "@/contexts/ToastContext";
@@ -26,7 +26,13 @@ import {
 } from "@/components/glass";
 import { PageLoading } from "@/components/layout/PageOutlet";
 
-const sources: Record<string, string> = { personal: "账户页", detail: "书目页", player: "播放器" };
+const sources: Record<string, string> = {
+  personal: "账户页",
+  detail: "书目页",
+  player: "播放器",
+  telegram: "Telegram",
+  legacy: "历史记录",
+};
 const deliveryStates: Record<string, string> = {
   queued: "待投递",
   sending: "投递中",
@@ -233,11 +239,15 @@ function Review({
             value={status}
             onChange={(event) => setStatus(event.target.value)}
           >
-            {Object.entries(FEEDBACK_STATES).map(([key, title]) => (
-              <option value={key} key={key}>
-                {title}
-              </option>
-            ))}
+            {Object.entries(FEEDBACK_STATES)
+              .filter(
+                ([key]) => row.category !== "request" || row.status !== "resolved" || key === "resolved",
+              )
+              .map(([key, title]) => (
+                <option value={key} key={key}>
+                  {title}
+                </option>
+              ))}
           </GlassSelect>
           {row.item_id && (
             <GlassInput
@@ -330,7 +340,8 @@ function FeedbackDetail({ id, close, refresh }: { id: string; close: () => void;
 export function AdminFeedbackPage() {
   const { accountRequest } = useApp();
   const [state, setState] = useState("unresolved");
-  const [category, setCategory] = useState("");
+  const [filters] = useSearchParams();
+  const [category, setCategory] = useState(() => (filters.get("category") === "request" ? "request" : ""));
   const [term, setTerm] = useState("");
   const [current, setCurrent] = useState("");
   const filtered = !!(term || state || category);

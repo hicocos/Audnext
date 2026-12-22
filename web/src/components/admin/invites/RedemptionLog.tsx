@@ -1,65 +1,63 @@
-import { TrailPager } from "@/components/Pager";
 import { useState } from "react";
-import { Link } from "react-router";
-import { ChevronRight } from "lucide-react";
 import { useAccountData } from "@/hooks/useAccountData";
-import { formatFullDateTime } from "@/lib/format";
-import type { Invite, InviteRedemption } from "@/lib/types";
+import { endpoint, type CodeEntry } from "@/lib/invitations";
 import { InfoCallout } from "@/components/glass";
-import { PageLoading } from "@/components/layout/PageOutlet";
+import { Pager } from "@/components/Pager";
+import { formatFullDateTime as date } from "@/lib/format";
 
-export function RedemptionLog({ invite }: { invite: Invite }) {
-  const [trail, setTrail] = useState<string[]>([]);
-  const path =
-    "/admin/invites/" + invite.invite_id + "/redemptions" + (trail.length ? "?after=" + trail.at(-1) : "");
-  const { data, loading, error, reload } = useAccountData<{
-    items: InviteRedemption[];
-    next_after: string | null;
-    total_pages?: number;
-  }>(path);
+interface Redemption {
+  username: string | null;
+  source: "web" | "telegram" | "registration";
+  redeemed_at: string;
+  previous_expiry: string | null;
+  membership_expires_at: string | null;
+}
+const sources = { web: "网页", telegram: "Telegram", registration: "注册" };
+export function RedemptionLog({ row }: { row: CodeEntry }) {
+  const [page, show] = useState(1);
+  const { data, loading, error, reload } = useAccountData<{ items: Redemption[]; total: number }>(
+    endpoint + "/" + row.code_id + "/redemptions?kind=" + row.kind + "&page=" + page,
+  );
+  const pages = Math.ceil((data?.total ?? 0) / 20);
   return (
-    <div className="space-y-4 text-sm">
-      <p>累计领取 {invite.uses} 次，以下仅列出最近 180 天的记录。</p>
-      {loading && !data && <PageLoading />}
+    <section className="code-log">
+      <div className="code-split">
+        <h3>使用记录</h3>
+        <span className="code-muted">近 180 天</span>
+      </div>
       {error && (
         <InfoCallout tone="warning">
           {error}{" "}
-          <button type="button" className="underline" onClick={reload}>
+          <button type="button" onClick={reload}>
             重试
           </button>
         </InfoCallout>
       )}
-      {data &&
-        (data.items.length ? (
-          <ul className="divide-y divide-[var(--glass-border-subtle)]">
-            {data.items.map((row) => (
-              <li key={row.user_id} className="flex flex-wrap items-center justify-between gap-1 py-3">
-                {row.username ? (
-                  <Link
-                    className="inline-flex min-w-0 items-center gap-1 text-[var(--accent)]"
-                    to={"/admin/users?q=" + encodeURIComponent(row.username)}
-                  >
-                    {row.username}
-                    <ChevronRight size={14} />
-                  </Link>
-                ) : (
-                  "已注销账号"
-                )}
-                <span className="text-xs text-[var(--ink-muted)]">{formatFullDateTime(row.redeemed_at)}</span>
-              </li>
-            ))}
-          </ul>
-        ) : (
-          <p className="text-[var(--ink-muted)]">近 180 天没有领取记录。</p>
-        ))}
-      <TrailPager
-        label="领取记录翻页"
-        trail={trail}
-        setTrail={setTrail}
+      {loading && !data && <p role="status">正在加载…</p>}
+      {data && !data.items.length && <p className="code-muted">暂无可查看的记录</p>}
+      {data?.items.map((r, i) => (
+        <div key={i} className="code-log-row">
+          <div className="code-split">
+            <strong>{r.username ?? "已注销读者"}</strong>
+            <span>{sources[r.source]}</span>
+          </div>
+          {row.kind === "renewal" && (
+            <p>
+              {r.previous_expiry && date(r.previous_expiry) + " → "}
+              {r.membership_expires_at ? date(r.membership_expires_at) : "长期有效"}
+            </p>
+          )}
+          <span className="code-muted">{date(r.redeemed_at)} 使用</span>
+        </div>
+      ))}
+      <Pager
+        label="使用记录翻页"
+        current={page}
+        total={pages}
         busy={loading}
-        next={data?.next_after}
-        total={data?.total_pages}
+        previous={page > 1 ? () => show(page - 1) : undefined}
+        next={pages > page ? () => show(page + 1) : undefined}
       />
-    </div>
+    </section>
   );
 }

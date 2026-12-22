@@ -21,6 +21,7 @@ interface Props {
 export function Registration(props: Props) {
   const { site } = useApp();
   const ticket = props.ticket;
+  const bot = site?.telegram_service ?? site?.telegram_bot;
   const [attempt, retry] = useState(0);
   const [checked, setChecked] = useState<{
     ticket: TelegramTicket;
@@ -47,7 +48,7 @@ export function Registration(props: Props) {
   }, [ticket, attempt]);
   if (!ticket) return <Form {...props} />;
   if (checked?.ticket !== ticket) return <p role="status">正在读取 Telegram 注册信息…</p>;
-  if (!checked.draft || !site?.telegram_bot)
+  if (!checked.draft || !bot)
     return (
       <>
         <h1>无法继续注册</h1>
@@ -67,11 +68,11 @@ export function Registration(props: Props) {
             </GlassButton>
           </>
         ) : (
-          site?.telegram_bot &&
-          site.telegram_registration !== false && (
+          bot &&
+          site?.telegram_registration !== false && (
             <a
               className="auth-link"
-              href={botLink(site.telegram_bot, "register")}
+              href={botLink(bot, "register")}
               target="_blank"
               rel="noopener noreferrer"
             >
@@ -108,7 +109,9 @@ function Form({
   const [communityError, setCommunityError] = useState("");
   const [binding, setBinding] = useState("");
   const code = bindingCode(binding);
-  const needsCode = !!site?.telegram_bot && !ticket;
+  const [optIn, setOptIn] = useState(false);
+  const bot = site?.telegram_service ?? site?.telegram_bot;
+  const needsCode = !!bot && (!!site?.telegram_bot || optIn) && !ticket;
   const telegram = ticket ?? (needsCode ? { code } : undefined);
   function checkBinding() {
     if (!needsCode || code) return true;
@@ -450,9 +453,24 @@ function Form({
             我有邀请码
           </button>
         )}
-        {needsCode && site?.telegram_bot && (
+        {bot && !ticket && !site?.telegram_bot && (
+          <button
+            type="button"
+            aria-expanded={optIn}
+            className="auth-link justify-self-start"
+            disabled={locked}
+            onClick={() => {
+              setOptIn(!optIn);
+              setBinding("");
+              setError("");
+            }}
+          >
+            {optIn ? "取消绑定 Telegram" : "同时绑定 Telegram（可选）"}
+          </button>
+        )}
+        {needsCode && bot && (
           <TelegramCode
-            bot={site.telegram_bot}
+            bot={bot}
             value={binding}
             disabled={locked}
             onChange={(value) => {
@@ -525,13 +543,13 @@ function Form({
         ) : (
           error &&
           registration &&
-          site?.telegram_bot &&
-          site.telegram_registration !== false && (
+          bot &&
+          site?.telegram_registration !== false && (
             <a
               className="auth-link"
               target="_blank"
               rel="noopener noreferrer"
-              href={botLink(site.telegram_bot, "register")}
+              href={botLink(bot, "register")}
             >
               返回 Telegram 重新注册
             </a>
@@ -546,7 +564,7 @@ function Form({
           loading={busy}
           pendingLabel="正在创建"
         >
-          {site?.telegram_bot ? "注册并绑定" : "注册并登录"}
+          {needsCode || ticket ? "注册并绑定" : "注册并登录"}
         </GlassButton>
       </form>
     </>

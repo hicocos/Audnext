@@ -1,7 +1,13 @@
 import { CaptchaError, guardedRequest } from "@/lib/geetest";
 import { TelegramCode, TelegramRecheck } from "@/components/auth/TelegramCode";
 import { SetupForm } from "@/components/auth/SetupForm";
-import { bindingCode, botLink, takeTelegramLink, type TelegramTicket } from "@/lib/telegram";
+import {
+  bindingCode,
+  botLink,
+  takeTelegramLink,
+  telegramBindingPath,
+  type TelegramTicket,
+} from "@/lib/telegram";
 import { Waveform } from "@/components/Waveform";
 import { lazy, Suspense, useEffect, useRef, useState, type FormEvent } from "react";
 import { ArrowLeft, CheckCircle2, KeyRound, LockKeyhole, Moon, Sun, UserRound } from "lucide-react";
@@ -24,6 +30,7 @@ type AuthMode = "login" | "register" | "recover";
 const Registration = lazy(() =>
   import("@/components/auth/Registration").then((m) => ({ default: m.Registration })),
 );
+const RenewalCode = lazy(() => import("@/components/RenewalCode").then((m) => ({ default: m.RenewalCode })));
 const MembershipRenewalCard = lazy(() =>
   import("@/components/MembershipRenewalCard").then((m) => ({ default: m.MembershipRenewalCard })),
 );
@@ -81,8 +88,17 @@ function GraceRenewal() {
   return (
     <div className="space-y-5">
       <h1>账号已到期</h1>
-      <p className="text-sm text-[var(--ink-secondary)]">账号「{username}」仍在宽限期内，可使用积分续期。</p>
+      <p className="text-sm text-[var(--ink-secondary)]">
+        账号「{username}」仍在宽限期内，可使用续期码{membership?.enabled ? "或积分" : ""}恢复访问。
+      </p>
       <ErrorBoundary fallback={<FormFailure />}>
+        <RenewalCode
+          username={username}
+          onRedeemed={(message) => {
+            clearGraceSession();
+            notify(message + "，请重新登录", "success");
+          }}
+        />
         <MembershipRenewalCard
           grace
           membership={membership}
@@ -137,7 +153,7 @@ export function AuthPage() {
   const [inviteLink, setInviteLink] = useState<{ value: string; version: number }>();
   const [ticket, setTicket] = useState<TelegramTicket>();
   const [communityError, setCommunityError] = useState("");
-  const [bind, setBind] = useState(false);
+  const [bind, setBind] = useState(() => window.location.hash === "#" + telegramBindingPath);
   const [codeInput, setCodeInput] = useState("");
   const [recoverCode, setRecoverCode] = useState("");
   const [result, report] = useActionResult();
@@ -148,11 +164,18 @@ export function AuthPage() {
   const canRegister = registrationMode === "open" || registrationMode === "invite";
   const registering = mode === "register";
   const recovering = mode === "recover";
-  const binding = mode === "login" && !!site?.telegram_bot && bind;
+  const bot = site?.telegram_service ?? site?.telegram_bot;
+  const binding = mode === "login" && !!bot && bind;
   const inviteRequired = registrationMode === "invite";
   const siteName = siteTitle(site?.name);
   const setup = !!site?.setup_required;
-  const title = recovering ? "重设密码" : siteName.length <= 9 ? "登录" + siteName : "登录书库";
+  const title = recovering
+    ? "重设密码"
+    : binding
+      ? "绑定 Telegram"
+      : siteName.length <= 9
+        ? "登录" + siteName
+        : "登录书库";
 
   function changeMode(next: AuthMode) {
     if (busy) return;
@@ -174,7 +197,9 @@ export function AuthPage() {
     // The public site rules and refresh cookie are fetched concurrently. Leave the
     // scrubbed invite in memory until the registration policy actually arrives.
     const consume = () => {
-      if (registrationMode === "unavailable") return;
+      // An incoming link during sign-in belongs to the resulting session.
+      // Leave it pending until this attempt succeeds or the form is idle.
+      if (busy || registrationMode === "unavailable") return;
       const entry = takeTelegramLink();
       const code = takeCapturedInviteLink();
       if (code === undefined && !entry) return;
@@ -185,10 +210,18 @@ export function AuthPage() {
       setTicket(undefined);
       setCodeInput("");
       setBind(false);
+      setRecoverCode("");
       if (entry) {
         setInviteLink(undefined);
         setMode("login");
-        if (!site?.telegram_bot) return setError("本站暂未开启 Telegram 绑定，请直接登录。");
+        if (entry.kind === "reset") {
+          if (!entry.code) return setError("重置链接不完整，请回到 Telegram 重新获取。");
+          setMode("recover");
+          setRecoverCode(entry.code);
+          setMessage("已填入 Telegram 一次性重置码。请核对用户名并设置新密码。");
+          return;
+        }
+        if (!bot) return setError("本站暂未开启 Telegram 绑定，请直接登录。");
         if (entry.kind === "bind") {
           setBind(true);
           return;
@@ -210,7 +243,7 @@ export function AuthPage() {
     consume();
     window.addEventListener("audiobook-invite-link", consume);
     return () => window.removeEventListener("audiobook-invite-link", consume);
-  }, [canRegister, registrationMode, site?.telegram_bot]);
+  }, [busy, canRegister, registrationMode, bot]);
 
   useEffect(() => {
     if (registering && !canRegister && registrationMode !== "unavailable") {
@@ -271,7 +304,7 @@ export function AuthPage() {
         if (required) requestAnimationFrame(() => document.getElementById("auth-telegram")?.focus());
         setError(
           reason.code === "TELEGRAM_BINDING_REQUIRED"
-            ? "账号暂时冻结，完成 Telegram 绑定即可登录。"
+            ? "此账号须先绑定 Telegram。获取绑定码后，点击「绑定并登录」即可继续。"
             : describeError(reason),
         );
         return;
@@ -290,7 +323,10 @@ export function AuthPage() {
   }
 
   return (
-    <main className="auth-page" data-mode={setup ? "setup" : graceSession ? "renew" : mode}>
+    <main
+      className="auth-page"
+      data-mode={setup ? "setup" : graceSession ? "renew" : binding ? "bind" : mode}
+    >
       <div className="auth-atmosphere" aria-hidden="true">
         <Waveform />
       </div>
@@ -348,10 +384,12 @@ export function AuthPage() {
                 </h1>
                 <p className="auth-subtitle">
                   {recovering
-                    ? "请输入管理员签发的一次性恢复码。"
-                    : siteName.length > 9
-                      ? siteName
-                      : "同步收听进度、书签和收藏"}
+                    ? "使用管理员或 Telegram 机器人提供的一次性恢复码。"
+                    : binding
+                      ? "使用已有网站账号绑定并登录，无需邀请码"
+                      : siteName.length > 9
+                        ? siteName
+                        : "同步收听进度、书签和收藏"}
                 </p>
                 {message && (
                   <p role="status" className="mb-4 flex items-start gap-2 text-sm text-[var(--positive)]">
@@ -421,9 +459,9 @@ export function AuthPage() {
                       <PasswordToggle fieldId="auth-pass" shown={reveal} onChange={setReveal} />
                     </div>
                   </div>
-                  {binding && site?.telegram_bot && (
+                  {binding && bot && (
                     <TelegramCode
-                      bot={site.telegram_bot}
+                      bot={bot}
                       disabled={busy}
                       value={codeInput}
                       onChange={(value) => {
@@ -434,7 +472,7 @@ export function AuthPage() {
                   )}
                   {binding && (
                     <p className="text-xs leading-relaxed text-[var(--ink-secondary)]">
-                      已有账号只需原密码和绑定码，无需邀请码。
+                      绑定码 10 分钟内有效，仅限本人使用。请勿向机器人发送密码。
                     </p>
                   )}
                   {error && (
@@ -458,8 +496,8 @@ export function AuthPage() {
                     {recovering ? "重设密码" : binding ? "绑定并登录" : "登录"}
                   </GlassButton>
                   {mode === "login" && (
-                    <div className="auth-options" data-telegram={!!site?.telegram_bot || undefined}>
-                      {site?.telegram_bot && (
+                    <div className="auth-options" data-telegram={!!bot || undefined}>
+                      {bot && (
                         <button
                           type="button"
                           disabled={busy}
@@ -491,12 +529,12 @@ export function AuthPage() {
                 </button>
               ) : canRegister ? (
                 <>
-                  {site?.telegram_bot && site.telegram_registration !== false ? (
+                  {bot && site?.telegram_registration !== false ? (
                     <a
                       className="auth-link"
                       target="_blank"
                       rel="noopener noreferrer"
-                      href={botLink(site.telegram_bot, "register")}
+                      href={botLink(bot, "register")}
                     >
                       Telegram 注册
                     </a>
@@ -504,7 +542,7 @@ export function AuthPage() {
                     <span>还没有账号？</span>
                   )}
                   <button disabled={busy} className="auth-link" onClick={() => changeMode("register")}>
-                    {site?.telegram_bot ? "网页注册" : inviteRequired ? "使用邀请码注册" : "创建新账号"}
+                    {bot ? "网页注册" : inviteRequired ? "使用邀请码注册" : "创建新账号"}
                   </button>
                 </>
               ) : registrationMode === "unavailable" ? (

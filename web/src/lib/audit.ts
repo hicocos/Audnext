@@ -25,6 +25,9 @@ export const eventLabels: Record<string, string> = {
   email_removed: "移除邮箱",
   email_challenge: "申请邮箱验证",
   invite_created: "签发邀请",
+  renewal_codes_created: "生成续期码",
+  membership_codes_changed: "管理邀请码与续期码",
+  renewal_code_redeemed: "兑换续期码",
   invite_revoked: "撤销邀请",
   invite_batch_revoked: "批量撤销邀请码",
   invite_history_removed: "删除邀请记录",
@@ -45,6 +48,21 @@ export const eventLabels: Record<string, string> = {
   feedback_reviewed: "处理反馈",
   feedback_history_removed: "移除已解决反馈",
   site_rules_updated: "修改站点规则",
+  telegram_grace_started: "进入 Telegram 退群宽限期",
+  telegram_grace_cancelled: "已重新加入 Telegram 社群",
+  telegram_auto_renew: "修改到期自动续期授权",
+  telegram_auto_renewed: "Telegram 积分自动续期",
+  telegram_announcements: "修改 Telegram 站点通知订阅",
+  telegram_operator_authorized: "授权 Telegram 工单管理",
+  telegram_leaderboard: "修改匿名积分榜参与状态",
+  telegram_pair_requested: "生成 Telegram 一次性绑定链接",
+  telegram_referral_created: "领取好友邀请码",
+  telegram_broadcast_queued: "提交 Telegram 广播",
+  telegram_delivery_retry: "重新投递 Telegram 消息",
+  telegram_voucher_created: "生成续期码",
+  telegram_voucher_redeemed: "使用续期码",
+  telegram_voucher_revoked: "撤销续期码",
+  book_requested: "提交求书工单",
   telegram_community_configured: "修改 Telegram 加入规则",
   telegram_community_frozen: "未满足 Telegram 加入要求，账号冻结",
   telegram_community_restored: "通过 Telegram 加入验证，账号解冻",
@@ -137,6 +155,19 @@ export function auditTitle({ action, details }: Pick<AuditEvent, "action" | "det
   if (action === "invite_created" && typeof details.quantity === "number" && details.quantity > 1) {
     return "批量签发 " + details.quantity + " 份邀请";
   }
+  if (action === "membership_codes_changed") {
+    const op =
+      ({ disable: "停用", enable: "启用", revoke: "撤销", delete: "删除" } as Record<string, string>)[
+        String(details.action)
+      ] ?? "管理";
+    return (
+      op +
+      (details.kind === "renewal" ? "续期码" : "邀请码") +
+      (typeof count === "number" ? " · " + count + " 个" : "")
+    );
+  }
+  if (action === "renewal_code_redeemed")
+    return "兑换续期码 · " + (details.days ? details.days + " 天" : "长期有效");
   if (action === "invite_history_removed" && typeof count === "number")
     return "删除 " + count.toLocaleString("zh-CN") + " 条邀请记录";
   if (action === "routine_events_cleared" && typeof count === "number")

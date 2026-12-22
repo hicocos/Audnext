@@ -1,18 +1,14 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { useSearchParams } from "react-router";
-import { Copy, ListChecks, Save, Smartphone } from "lucide-react";
+import { Copy, Save } from "lucide-react";
 import { useApp } from "@/contexts/AppContext";
 import { useToast } from "@/contexts/ToastContext";
-import { GlassButton, GlassCard, GlassInput, GlassSelect, InfoCallout } from "@/components/glass";
+import { GlassButton, GlassCard, GlassSelect, InfoCallout } from "@/components/glass";
 import { ApiError, describeError } from "@/lib/api";
+import { GroupLimitFields } from "./GroupLimitFields";
 import { CopyLimits } from "./CopyLimits";
 import { quotas } from "@/lib/rules";
 import type { AccessGroup } from "@/lib/types";
-
-const sections = [
-  { title: "设备与收听", Icon: Smartphone, fields: quotas.slice(0, 4) },
-  { title: "任务与同步", Icon: ListChecks, fields: quotas.slice(4) },
-];
 
 type Limits = AccessGroup["limits"];
 interface Draft {
@@ -151,45 +147,12 @@ export function GroupLimits({
                 </GlassButton>
               )}
             </div>
-            {sections.map(({ title, Icon, fields }) => (
-              <fieldset key={title} disabled={saving} className="limit-section">
-                <legend>
-                  <Icon size={16} />
-                  {title}
-                </legend>
-                <div className="limit-grid">
-                  {fields.map(({ field, label, min, max, unit }) => {
-                    const changed = draft && draft.original[field] !== value[field];
-                    const invalid =
-                      !!changed &&
-                      (!Number.isInteger(value[field]) || value[field] < min || value[field] > max);
-                    return (
-                      <GlassInput
-                        key={field}
-                        type="number"
-                        id={"limit-" + field}
-                        inputMode="numeric"
-                        label={label}
-                        min={min}
-                        max={max}
-                        required
-                        data-changed={changed || undefined}
-                        aria-invalid={invalid || undefined}
-                        value={value[field] || ""}
-                        onChange={(event) => update({ ...value, [field]: Number(event.target.value) })}
-                        hint={
-                          invalid
-                            ? "请输入 " + min + "–" + max + " 的整数"
-                            : changed
-                              ? "原值 " + draft.original[field] + " " + unit
-                              : min + "–" + max + " " + unit
-                        }
-                      />
-                    );
-                  })}
-                </div>
-              </fieldset>
-            ))}
+            <GroupLimitFields
+              value={value}
+              original={draft?.original ?? value}
+              disabled={saving}
+              update={update}
+            />
             {copyTo === id && !stale && (
               <CopyLimits
                 sources={groups

@@ -17,9 +17,11 @@ export interface CommunityPolicy {
   prompt: string;
   notify: boolean;
   delete_after_days: number | null;
+  grace_hours: number;
 }
 export interface CommunityStats {
   frozen: number;
+  grace: number;
   deleting: number;
   pending: number;
   failed: number;
@@ -35,6 +37,7 @@ export interface CommunityDraft {
   notify: boolean;
   deletion: boolean;
   days: string;
+  graceHours: string;
 }
 export function requiredRooms(policy?: CommunityPolicy) {
   return roomNames.filter((key) => policy?.[key]?.enabled);
@@ -57,6 +60,7 @@ export function initialCommunity(revision: number, saved?: CommunityPolicy): Com
     notify: !!saved?.notify,
     deletion: !!saved?.delete_after_days,
     days: String(saved?.delete_after_days ?? 7),
+    graceHours: String(saved?.grace_hours ?? 0),
   };
 }
 
@@ -72,6 +76,7 @@ export function communityPayload(d: CommunityDraft) {
     channel: target(d.channel),
     group: target(d.group),
     notify: active && d.notify,
+    grace_hours: active ? Number(d.graceHours) : 0,
     delete_after_days: active && d.deletion ? Number(d.days) : null,
   };
 }
@@ -97,6 +102,11 @@ export function communityProblem(d: CommunityDraft) {
     if (!value.label || [...value.label].length > 18) return room + "按钮文字需要 1 至 18 个字符。";
   }
   if (!body.prompt || [...body.prompt].length > 240) return "加入提示需要 1 至 240 个字符。";
+  if (
+    (body.channel?.enabled || body.group?.enabled) &&
+    (!/^(0|[1-9]\d{0,2})$/.test(d.graceHours) || Number(d.graceHours) > 720)
+  )
+    return "退群宽限可填 0 至 720 小时的整数。";
   if (body.delete_after_days !== null && (!/^[1-9]\d?$/.test(d.days) || Number(d.days) > 90))
     return "宽限期可填 1 至 90 天的整数。";
   return "";

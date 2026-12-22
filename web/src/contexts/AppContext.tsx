@@ -1,5 +1,5 @@
 import { randomUUID, withLock } from "@/lib/browser";
-import type { TelegramProof } from "@/lib/telegram";
+import { telegramReminderKey, type TelegramProof } from "@/lib/telegram";
 import { CaptchaError, guardedAction, guardedRequest } from "@/lib/geetest";
 import { deviceLabel, rememberDevice, savedDevice, withSavedDevice } from "@/lib/device";
 import { readLibraries } from "@/lib/libraries";
@@ -548,6 +548,13 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
   const finishLogin = useCallback(
     async (username: string, next: Identity) => {
+      // A fresh sign-in gets its own reminder. Cookie refreshes and reloads
+      // keep the reader's choice for this tab.
+      try {
+        sessionStorage.removeItem(telegramReminderKey);
+      } catch {
+        // In-memory dismissal still works when session storage is unavailable.
+      }
       await enterSignedIn(next);
       if (identityRef.current && sameIdentity(identityRef.current, next))
         rememberDevice(username, next.device.device_id);
@@ -572,6 +579,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
             }),
           );
           await finishLogin(username, next);
+          if (telegram && identityRef.current && sameIdentity(identityRef.current, next))
+            notify("已绑定 Telegram 并登录", "success");
         } catch (error) {
           if (isUnauthorized(error)) {
             throw new Error("登录失败，请检查账号和密码，或使用恢复码重设密码。");

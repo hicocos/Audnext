@@ -10,6 +10,7 @@ export const readerPages = {
   collections: () => import("@/pages/CollectionsPage").then((m) => ({ default: m.CollectionsPage })),
   downloads: () => import("@/pages/DownloadsPage").then((m) => ({ default: m.DownloadsPage })),
   personal: () => import("@/pages/PersonalPage").then((m) => ({ default: m.PersonalPage })),
+  telegram: () => import("@/pages/TelegramBindingPage").then((m) => ({ default: m.TelegramBindingPage })),
 };
 
 export const loadAdminShell = () =>

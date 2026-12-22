@@ -8,7 +8,7 @@ import { useApp } from "@/contexts/AppContext";
 import { useToast } from "@/contexts/ToastContext";
 import { useAccountData } from "@/hooks/useAccountData";
 import { GroupLimits } from "@/components/admin/GroupLimits";
-import { readerGroup } from "@/lib/grants";
+import { canBeRegistrationDefault } from "@/lib/grants";
 import { ApiError, describeError } from "@/lib/api";
 import { REGISTRATION_MODE_LABELS } from "@/lib/format";
 import { changes, reconcileRules, ruleLabels } from "@/lib/rules";
@@ -60,7 +60,7 @@ export function AdminSettingsPage() {
   const changed = saved && rules ? changes(saved, rules) : [];
   const dirty = changed.length > 0;
   const conflict = saved && rules && latest ? reconcileRules(saved, rules, latest) : undefined;
-  const eligible = scope.data?.filter(readerGroup) ?? [];
+  const eligible = scope.data?.filter(canBeRegistrationDefault) ?? [];
   const labels = new Map(eligible.map((group) => [group.group_id, group.name]));
 
   useEffect(() => {
@@ -78,8 +78,7 @@ export function AdminSettingsPage() {
   }
   function text(key: Key, values: AdminRules) {
     if (key === "registration") return REGISTRATION_MODE_LABELS[values.registration];
-    if (key === "maintenance" || key === "scanner_parse_subtitle")
-      return values[key] ? "已开启" : "已关闭";
+    if (key === "maintenance" || key === "scanner_parse_subtitle") return values[key] ? "已开启" : "已关闭";
     if (key === "default_group_id")
       return values.default_group_id
         ? labels.get(values.default_group_id) || values.default_group_id

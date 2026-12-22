@@ -3,6 +3,7 @@ import { Link, useSearchParams } from "react-router";
 import { TelegramShare } from "@/components/admin/telegram/TelegramShare";
 import { TelegramCommunity } from "@/components/admin/telegram/TelegramCommunity";
 import { requiredRooms, roomLabel, type CommunityDraft } from "@/lib/telegramCommunity";
+import { TelegramOperations } from "@/components/admin/telegram/TelegramOperations";
 import { TelegramStudio } from "@/components/admin/telegram/TelegramStudio";
 import type { TelegramMenu } from "@/lib/telegramMenu";
 import { ArrowUpRight, Link2, PlugZap, Send, Users } from "lucide-react";
@@ -29,13 +30,17 @@ import "@/styles/telegram-studio.css";
 
 const endpoint = "/admin/telegram";
 const tabs = [
-  { value: "connection" as const, label: "连接与绑定", compactLabel: "绑定" },
-  { value: "community" as const, label: "频道与群组" },
-  { value: "menu" as const, label: "菜单与玩法", compactLabel: "菜单" },
-  { value: "messages" as const, label: "消息与提醒", compactLabel: "提醒" },
+  { value: "connection" as const, label: "连接与绑定", compactLabel: "连接" },
+  { value: "services" as const, label: "读者服务", compactLabel: "服务" },
+  { value: "menu" as const, label: "菜单与互动", compactLabel: "菜单" },
+  { value: "messages" as const, label: "消息与提醒", compactLabel: "消息" },
+  { value: "community" as const, label: "频道与群组", compactLabel: "群组" },
+  { value: "operations" as const, label: "工单与运营", compactLabel: "运营" },
 ];
-type Action = "menu" | "enable" | "disable" | "save" | "test" | "clear";
+type Action = "menu" | "start" | "stop" | "enable" | "disable" | "save" | "test" | "clear";
 const messages = {
+  start: "机器人已启动，读者可自愿绑定",
+  stop: "机器人已停止，已保留绑定和菜单",
   enable: "已开启 Telegram 强制绑定",
   disable: "已关闭强制绑定，读者可直接登录",
   save: "已验证并保存机器人",
@@ -54,6 +59,7 @@ export function AdminTelegramPage() {
   const { data: config, loading, reload, error, update } = useAccountData<TelegramSettings>(endpoint);
   const [token, setToken] = useState("");
   const [editing, setEditing] = useState(false);
+  const [newOnly, setNewOnly] = useState(true);
   const [dialog, setDialog] = useState<"enable" | "clear">();
   const [pending, setPending] = useState<Action>();
   const [failure, setFailure] = useState("");
@@ -81,18 +87,20 @@ export function AdminTelegramPage() {
   }, [dirty]);
 
   useEffect(() => {
-    if (!config?.enabled || busy || editing || dialog || dirty) return;
+    if (!config?.running || busy || editing || dialog || dirty) return;
     const id = window.setInterval(() => {
       if (document.visibilityState === "visible") reload();
     }, 15000);
     return () => window.clearInterval(id);
-  }, [config?.enabled, busy, editing, dialog, reload, dirty]);
+  }, [config?.running, busy, editing, dialog, reload, dirty]);
 
   function syncTelegram(next: TelegramSettings) {
     const { site } = next.context;
     syncSite({
       telegram_bot: next.enabled ? (next.username ?? undefined) : undefined,
-      telegram_registration: next.enabled
+      telegram_service: next.running ? (next.username ?? undefined) : undefined,
+      book_requests: next.running && next.menu.services.requests,
+      telegram_registration: next.running
         ? site.registration !== "closed" &&
           !site.maintenance &&
           next.menu.buttons.some((b) => b.id === "register" && b.enabled)
@@ -110,7 +118,7 @@ export function AdminTelegramPage() {
       syncTelegram(next);
       setDraft(undefined);
       setCommunityDraft((d) => (d?.revision === config.revision ? { ...d, revision: next.revision } : d));
-      notify(next.enabled ? "已保存 Telegram 菜单及提醒" : "已保存菜单，机器人仍处于关闭状态", "success");
+      notify(next.running ? "已保存机器人服务、菜单和提醒" : "已保存菜单，机器人仍处于关闭状态", "success");
     } catch (reason) {
       if (reason instanceof ApiError && reason.code === "TELEGRAM_CHANGED") reload();
       setMenuError(describeError(reason));
@@ -141,8 +149,15 @@ export function AdminTelegramPage() {
           : await accountRequest<TelegramSettings>(endpoint, "PUT", {
               revision,
               enabled: action === "save" ? config.enabled : action === "enable",
+              running: action === "save" ? config.running : action !== "stop",
               ...(action === "save" ? { token: value } : {}),
-              ...(action === "enable" ? { confirm_freeze: true, expected_unbound: config.unbound } : {}),
+              ...(action === "enable"
+                ? {
+                    confirm_freeze: true,
+                    new_users_only: newOnly,
+                    expected_unbound: newOnly ? config.unbound_new : config.unbound,
+                  }
+                : {}),
             });
       update(() => next);
       syncTelegram(next);
@@ -154,7 +169,7 @@ export function AdminTelegramPage() {
       );
       setToken("");
       setEditing(false);
-      notify(messages[action], "success");
+      notify(action === "enable" && config.enabled ? "已更新强制绑定范围" : messages[action], "success");
     } catch (reason) {
       if (reason instanceof ApiError && reason.code === "TELEGRAM_CHANGED") reload();
       setFailure(describeError(reason));
@@ -172,7 +187,7 @@ export function AdminTelegramPage() {
   return (
     <div className="space-y-4 tg-settings" data-tab={active}>
       <SectionHeader
-        title="Telegram 绑定"
+        title="Telegram 机器人"
         actions={
           <RefreshButton
             disabled={busy || editing || dirty}
@@ -222,12 +237,14 @@ export function AdminTelegramPage() {
           }}
         />
       )}
-      {config && (active === "menu" || active === "messages") && (
+      {config && active === "operations" && <TelegramOperations config={config} dirty={dirty} />}
+      {config && (active === "menu" || active === "messages" || active === "services") && (
         <TelegramStudio
           key={active}
           config={config}
           menu={draft?.menu ?? config.menu}
           messages={active === "messages"}
+          services={active === "services"}
           dirty={!!draft}
           stale={!!draft && draft.revision !== config.revision}
           busy={busy}
@@ -264,57 +281,6 @@ export function AdminTelegramPage() {
           )}
           <GlassCard className="space-y-4">
             <div className="tg-line">
-              <GlassSwitch
-                label="强制绑定 Telegram"
-                checked={config.enabled}
-                disabled={busy || (!config.enabled && (!ready || editing))}
-                onChange={(enabled) => {
-                  if (enabled) {
-                    setDialog("enable");
-                    reload();
-                  } else void perform("disable");
-                }}
-              />
-              <GlassBadge tone={config.enabled ? "success" : "neutral"}>
-                {config.enabled ? "已开启" : "已关闭"}
-              </GlassBadge>
-            </div>
-            <p className="tg-note">
-              {config.enabled
-                ? targets
-                  ? "须先加入" + targets + "。关闭后解除冻结并取消待删除任务。"
-                  : "注册时须绑定。关闭后解除冻结并保留绑定记录。"
-                : "开启后未绑定的读者将冻结，输入绑定码可恢复。管理员除外。"}
-            </p>
-            {targets && (
-              <Link className="tg-link" to="/admin/telegram?tab=community">
-                {targets} ·{" "}
-                {config.enabled
-                  ? "已冻结 " + (config.community_stats?.frozen ?? 0) + " 个账号"
-                  : "开启后生效"}{" "}
-                <ArrowUpRight size={15} />
-              </Link>
-            )}
-            <div className="tg-counts">
-              <div>
-                <Link2 aria-hidden="true" size={18} />
-                已绑定 <strong>{config.bound}</strong>
-              </div>
-              <div>
-                <Users aria-hidden="true" size={18} />
-                {config.enabled ? "待绑定" : "开启后将冻结"} <strong>{config.unbound}</strong>
-              </div>
-              <Link
-                to={config.enabled ? "/admin/users?status=telegramBlocked" : "/admin/users"}
-                className="tg-link"
-              >
-                {config.enabled ? "查看待绑定账号" : "账号与权限"}
-                <ArrowUpRight size={15} aria-hidden="true" />
-              </Link>
-            </div>
-          </GlassCard>
-          <GlassCard className="space-y-4">
-            <div className="tg-line">
               <div className="flex min-w-0 items-center gap-3">
                 <span aria-hidden="true" className="tg-icon">
                   <Send size={21} />
@@ -326,7 +292,7 @@ export function AdminTelegramPage() {
                   <p className="tg-note">
                     {!config.configured
                       ? "请使用 BotFather 创建的机器人。"
-                      : !config.enabled
+                      : !config.running
                         ? "已配置，当前不接收消息"
                         : config.online
                           ? "正在接收私聊消息"
@@ -366,7 +332,7 @@ export function AdminTelegramPage() {
                 。仍可关闭强制绑定。
               </InfoCallout>
             ) : (
-              config.enabled &&
+              config.running &&
               config.last_error &&
               config.retry_at && (
                 <InfoCallout tone="warning">
@@ -399,9 +365,7 @@ export function AdminTelegramPage() {
                 />
                 <div className="tg-line">
                   <p className="tg-note">
-                    {config.configured
-                      ? "仅可更换同一机器人的令牌。"
-                      : "保存后手动开启绑定。"}
+                    {config.configured ? "仅可更换同一机器人的令牌。" : "保存凭据后可自愿启动机器人。"}
                   </p>
                   <div className="flex flex-wrap gap-2">
                     {editing && (
@@ -429,7 +393,25 @@ export function AdminTelegramPage() {
                 </div>
               </form>
             )}
-            {config.enabled && config.username && (
+            {config.configured && !editing && (
+              <div className="tg-line tg-border">
+                <GlassSwitch
+                  label="启动机器人"
+                  description={
+                    config.enabled
+                      ? "请先关闭强制绑定，再停止机器人。"
+                      : "接收私聊和处理订阅，不影响现有读者登录。"
+                  }
+                  checked={config.running}
+                  disabled={busy || config.enabled || (!ready && !config.running)}
+                  onChange={(running) => void perform(running ? "start" : "stop")}
+                />
+                <GlassBadge tone={config.online ? "success" : "neutral"}>
+                  {config.running ? (config.online ? "在线" : "连接中") : "已停止"}
+                </GlassBadge>
+              </div>
+            )}
+            {config.running && config.username && (
               <>
                 <div className="tg-counts">
                   <div>
@@ -445,7 +427,7 @@ export function AdminTelegramPage() {
                 <TelegramShare username={config.username} registration={!!viaBot} />
               </>
             )}
-            {config.configured && !editing && !config.enabled && (
+            {config.configured && !editing && !config.running && (
               <div className="tg-line tg-border">
                 <p className="tg-note">测试不会向读者发消息。</p>
                 <GlassButton size="sm" variant="ghost" disabled={busy} onClick={() => setDialog("clear")}>
@@ -453,6 +435,91 @@ export function AdminTelegramPage() {
                 </GlassButton>
               </div>
             )}
+          </GlassCard>
+          <GlassCard className="space-y-4">
+            <div className="tg-line">
+              <GlassSwitch
+                label="强制绑定 Telegram"
+                checked={config.enabled}
+                disabled={busy || (!config.enabled && (!config.running || !ready || editing))}
+                onChange={(enabled) => {
+                  if (enabled) {
+                    setNewOnly(true);
+                    setDialog("enable");
+                    reload();
+                  } else void perform("disable");
+                }}
+              />
+              <GlassBadge tone={config.enabled ? "success" : "neutral"}>
+                {config.enabled ? (config.new_users_only ? "仅新注册" : "全部读者") : "已关闭"}
+              </GlassBadge>
+            </div>
+            {config.enabled ? (
+              <>
+                <div className="tg-line">
+                  <p className="tg-note">
+                    {config.new_users_only
+                      ? "强制绑定期间注册的读者必须绑定。其他未绑定读者可正常登录，网页会提醒绑定。"
+                      : "所有普通读者都须绑定 Telegram，未绑定时须先完成绑定才能登录。"}
+                  </p>
+                  <GlassButton
+                    size="sm"
+                    disabled={busy || !ready || editing}
+                    onClick={() => {
+                      setNewOnly(config.new_users_only);
+                      setDialog("enable");
+                      reload();
+                    }}
+                  >
+                    调整绑定范围
+                  </GlassButton>
+                </div>
+                <p className="tg-note">
+                  {targets && "受限制的读者还须加入" + targets + "。"}
+                  关闭后解除冻结并取消待删除任务，保留绑定记录。
+                </p>
+              </>
+            ) : (
+              <p className="tg-note">
+                {config.running
+                  ? "当前可自愿绑定。开启时可选择只要求新账号，或要求全部读者绑定。"
+                  : "先启动机器人。强制绑定会限制未绑定账号登录，可按需单独开启。"}
+              </p>
+            )}
+            {targets && (
+              <Link className="tg-link" to="/admin/telegram?tab=community">
+                {targets} ·{" "}
+                {config.enabled
+                  ? "已冻结 " + (config.community_stats?.frozen ?? 0) + " 个账号"
+                  : "开启后生效"}{" "}
+                <ArrowUpRight size={15} />
+              </Link>
+            )}
+            <div className="tg-counts">
+              <div>
+                <Link2 aria-hidden="true" size={18} />
+                已绑定 <strong>{config.bound}</strong>
+              </div>
+              <div>
+                <Users aria-hidden="true" size={18} />
+                {config.enabled ? "须绑定" : "未绑定"}{" "}
+                <strong>
+                  {config.enabled && config.new_users_only ? config.unbound_new : config.unbound}
+                </strong>
+              </div>
+              {config.enabled && config.new_users_only && (
+                <div>
+                  仅提醒 <strong>{Math.max(0, config.unbound - config.unbound_new)}</strong>
+                </div>
+              )}
+              <Link
+                to={config.enabled ? "/admin/users?status=telegramBlocked" : "/admin/users"}
+                className="tg-link"
+              >
+                {config.enabled ? "查看待绑定账号" : "账号与权限"}
+                <ArrowUpRight size={15} aria-hidden="true" />
+              </Link>
+            </div>
           </GlassCard>
           <div className="tg-line px-1">
             <p className="tg-note">
@@ -475,7 +542,7 @@ export function AdminTelegramPage() {
             open={!!dialog}
             size="sm"
             onClose={() => !busy && setDialog(undefined)}
-            title={dialog === "enable" ? "开启强制绑定？" : "清除机器人配置？"}
+            title={dialog === "enable" ? (config.enabled ? "调整强制绑定范围" : "开启强制绑定？") : "清除机器人配置？"}
             footer={
               <>
                 <GlassButton disabled={busy} onClick={() => setDialog(undefined)}>
@@ -484,30 +551,42 @@ export function AdminTelegramPage() {
                 <GlassButton
                   variant="danger"
                   loading={busy}
-                  disabled={!dialog || busy || loading || !!error}
+                  disabled={!dialog || busy || loading || !!error ||
+                    (dialog === "enable" && config.enabled && newOnly === config.new_users_only)}
                   onClick={() => dialog && perform(dialog)}
                 >
-                  {dialog === "enable" ? "确认开启" : "确认清除"}
+                  {dialog === "enable" ? (config.enabled ? "确认调整" : "确认开启") : "确认清除"}
                 </GlassButton>
               </>
             }
           >
             {dialog === "enable" ? (
               <div className="space-y-3 text-sm leading-relaxed">
+                <GlassSwitch
+                  label="仅要求新注册读者"
+                  checked={newOnly}
+                  onChange={setNewOnly}
+                  description={newOnly
+                    ? "强制绑定期间注册的账号须绑定。其他未绑定读者登录后仅收到网页提醒。"
+                    : "全部普通读者均须绑定，包括之前注册的账号。"}
+                />
                 <p>
-                  <strong>{config.unbound} 个未绑定读者账号</strong>{" "}
-                  将暂时冻结，退出所有设备并停止播放和下载。站点管理员不受影响。
+                  <strong>{newOnly ? config.unbound_new : config.unbound} 个未绑定读者账号</strong>{" "}
+                  将处于冻结状态，退出所有设备并停止播放和下载。站点管理员不受影响。
                 </p>
                 <p>
-                  读者使用 @{config.username} 获取绑定码，在网页登录后即可恢复。每个 Telegram
+                  读者向 @{config.username} 获取绑定码，在网页完成绑定并登录即可恢复。每个 Telegram
                   账号只能绑定一个网站账号。
                 </p>
                 {targets && (
                   <InfoCallout tone="warning">
-                    还将核验 {config.bound} 个已绑定账号。未加入{targets}
+                    {newOnly
+                      ? "还将核验受规则约束的已绑定账号。"
+                      : "还将核验 " + config.bound + " 个已绑定账号。"}
+                    未加入{targets}
                     的读者会被冻结，首次未加入不会自动删除。
                     {config.community?.delete_after_days &&
-                      "已通过验证后退出，超过 " +
+                      "已通过验证后退出，冻结超过 " +
                         config.community.delete_after_days +
                         " 天仍未返回会删除账号及个人记录。"}
                   </InfoCallout>

@@ -9,7 +9,7 @@ const takeInviteLink = (() => {
 
   function capture() {
     const hash = location.hash;
-    const bot = /^#tg-(?:bind|register)(?:[=&?]|$)/i.test(hash);
+    const bot = /^#tg-(?:bind|register|reset)(?:[=&?]|$)/i.test(hash);
     if (!bot && !/^#invite(?:[=&?]|$)/i.test(hash)) return;
     const url = new URL(location.href);
     url.hash = "";
@@ -18,7 +18,10 @@ const takeInviteLink = (() => {
     if (bot) {
       // Telegram attaches its signed Mini App launch data to the fragment.
       // Keep both secrets in memory only until the auth form takes them.
-      if (hash === "#tg-bind") {
+      if (/^#tg-reset(?:[=&?]|$)/i.test(hash)) {
+        const match = /^#tg-reset=([A-Za-z0-9_-]{43})$/.exec(hash);
+        telegram = { kind: "reset", code: match?.[1] };
+      } else if (hash === "#tg-bind") {
         telegram = { kind: "bind" };
       } else {
         telegram = { kind: "register" };

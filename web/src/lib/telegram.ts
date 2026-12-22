@@ -10,6 +10,9 @@ export interface TelegramSettings {
   subscribed: number;
   revision: number;
   enabled: boolean;
+  running: boolean;
+  new_users_only: boolean;
+  unbound_new: number;
   configured: boolean;
   key_available: boolean;
   readable: boolean;
@@ -37,7 +40,38 @@ export interface TelegramDraft {
   invited: boolean;
   expires_at: string;
 }
-export type TelegramEntry = { kind: "bind" } | { kind: "register"; proof?: TelegramTicket };
+export type TelegramEntry =
+  { kind: "reset"; code?: string } | { kind: "bind" } | { kind: "register"; proof?: TelegramTicket };
+
+export const telegramBindingPath = "/reader/personal/telegram";
+export const telegramPairEndpoint = "/me/telegram/pair";
+export const telegramReminderKey = "audnext:telegram-reminder";
+
+export interface TelegramPairStatus {
+  bound: boolean;
+  required: boolean;
+  operator: boolean;
+  running: boolean;
+  registered_at: string | null;
+  username: string | null;
+}
+
+// The site-wide setting also covers installations that only require new
+// registrations. Only the account status can tell us if this reader is exempt.
+export function shouldSuggestBinding(
+  requiredBot: string | undefined,
+  administrator: boolean,
+  status: TelegramPairStatus | undefined,
+) {
+  return !!(
+    requiredBot &&
+    !administrator &&
+    status?.running &&
+    status.username === requiredBot &&
+    !status.required &&
+    !status.bound
+  );
+}
 
 export function takeTelegramLink(): TelegramEntry | undefined {
   return (
