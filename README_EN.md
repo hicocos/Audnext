@@ -7,7 +7,7 @@
 **A self-hosted audiobook server with a web player and listening progress that follows you across devices**
 
 <p>
-  <a href="https://github.com/hicocos/Audnext/releases/latest"><img src="https://img.shields.io/badge/release-v0.2.2-326fe8?style=flat-square" alt="Release v0.2.2" /></a>
+  <a href="https://github.com/hicocos/Audnext/releases/latest"><img src="https://img.shields.io/badge/release-v0.2.3-326fe8?style=flat-square" alt="Release v0.2.3" /></a>
   <a href="https://docs.audnext.com/"><img src="https://img.shields.io/badge/docs-docs.audnext.com-27a979?style=flat-square" alt="Documentation" /></a>
   <a href="https://github.com/hicocos/Audnext/actions/workflows/docker.yml"><img src="https://img.shields.io/badge/docker-amd64%20%7C%20arm64-2496ed?style=flat-square&logo=docker&logoColor=white" alt="Docker amd64 / arm64" /></a>
   <a href="docs/plugins/audiobookshelf.md"><img src="https://img.shields.io/badge/Audiobookshelf-API-6e56cf?style=flat-square" alt="Audiobookshelf API" /></a>
@@ -41,7 +41,7 @@
 | **👥&nbsp;Access** | Set library access, download rights, device limits and concurrent streams by group. Manage invitations, email verification, points and memberships. |
 | **🤖&nbsp;Telegram** | Readers can link accounts, search books, resume listening, request titles and renew memberships. Operators can reply to requests and send opt-in announcements. |
 
-**New in v0.2.2** — You can [save individual tracks](web/README.md#专辑和音频收藏), [mix full books and selected episodes in one playlist](web/README.md#书单选集), and [skip intros and outros by album](web/README.md#按专辑跳过片头片尾). Before upgrading from `v0.2.1`, read the [release notes](CHANGELOG.md#v022) and [database upgrade notes](deploy/README.md#升级到-0069) in Chinese.
+**New in v0.2.3** — Manage [invitation and renewal codes](docs/accounts.md#邀请码与续期码) together, search for books and handle book requests through the [Telegram bot](docs/telegram.md), and check for updates in the admin dashboard. Before upgrading, read the [release notes](CHANGELOG.md#v023) and [database upgrade guide](deploy/README.md#升级到-0071) in Chinese.
 
 ## 🚀 Quick start
 

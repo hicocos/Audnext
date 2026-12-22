@@ -7,7 +7,7 @@
 **自托管有声书服务器，支持本地书库管理、网页播放和跨设备续听**
 
 <p>
-  <a href="https://github.com/hicocos/Audnext/releases/latest"><img src="https://img.shields.io/badge/release-v0.2.2-326fe8?style=flat-square" alt="Release v0.2.2" /></a>
+  <a href="https://github.com/hicocos/Audnext/releases/latest"><img src="https://img.shields.io/badge/release-v0.2.3-326fe8?style=flat-square" alt="Release v0.2.3" /></a>
   <a href="https://docs.audnext.com/"><img src="https://img.shields.io/badge/docs-docs.audnext.com-27a979?style=flat-square" alt="Documentation" /></a>
   <a href="https://github.com/hicocos/Audnext/actions/workflows/docker.yml"><img src="https://img.shields.io/badge/docker-amd64%20%7C%20arm64-2496ed?style=flat-square&logo=docker&logoColor=white" alt="Docker amd64 / arm64" /></a>
   <a href="docs/plugins/audiobookshelf.md"><img src="https://img.shields.io/badge/Audiobookshelf-API-6e56cf?style=flat-square" alt="Audiobookshelf API" /></a>
@@ -41,7 +41,7 @@
 | **👥&nbsp;账号与权限** | 按角色组分配书库、播放和下载权限，设置设备与并发上限。支持邀请注册、邮箱验证、积分和会员续期。 |
 | **🤖&nbsp;Telegram** | 在私聊注册、绑定、搜书、继续收听、求书和积分续期。管理员可以回复工单并向订阅读者发送公告。 |
 
-**v0.2.2 新增**　可在播放器[收藏单集](web/README.md#专辑和音频收藏)，把整本和选集放进[同一份书单](web/README.md#书单选集)，并按专辑[跳过片头片尾](web/README.md#按专辑跳过片头片尾)。从 `v0.2.1` 升级前请查看[更新日志](CHANGELOG.md#v022)和[数据库升级说明](deploy/README.md#升级到-0069)。
+**v0.2.3 新增**　可在后台统一管理[邀请码与续期码](docs/accounts.md#邀请码与续期码)，用 [Telegram 机器人](docs/telegram.md)搜书、处理求书工单和接收到期提醒。站点总览新增版本检查。升级前请查看[更新日志](CHANGELOG.md#v023)和[数据库升级说明](deploy/README.md#升级到-0071)。
 
 ## 🚀 快速部署
 

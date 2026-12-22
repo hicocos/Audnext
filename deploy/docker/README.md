@@ -91,7 +91,7 @@ ARM64 主机将文件名中的 `amd64` 改为 `arm64`。脚本会在导入前校
 ## 启动
 
 ```bash
-git clone --branch v0.2.2 https://github.com/hicocos/Audnext.git
+git clone --branch v0.2.3 https://github.com/hicocos/Audnext.git
 cd Audnext
 mkdir -p library
 bash deploy/docker/pull-image.sh && docker compose up -d
@@ -104,7 +104,7 @@ docker compose ps -a
 
 安装脚本优先使用与当前 Git 提交对应的 GHCR 镜像。使用[正式版标签](https://github.com/hicocos/Audnext/releases)时，若无法从 GHCR 拉取镜像，脚本会从该版本的 GitHub Release 下载镜像并校验 SHA-256。重复执行会复用已校验提交和架构的本地镜像。
 
-如需跟踪开发版，首次克隆时去掉 `--branch v0.2.2`。`main` 分支的每次构建都会向 GHCR 发布镜像，未打正式版标签的提交没有独立的 Release 下载包。[镜像构建记录](https://github.com/hicocos/Audnext/actions/workflows/docker.yml)
+如需跟踪开发版，首次克隆时去掉 `--branch v0.2.3`。`main` 分支的每次构建都会向 GHCR 发布镜像，未打正式版标签的提交没有独立的 Release 下载包。[镜像构建记录](https://github.com/hicocos/Audnext/actions/workflows/docker.yml)
 
 ## 创建首位管理员
 
@@ -216,14 +216,14 @@ AB_APP_PORT=8444
 | 查看服务及初始化任务 | `docker compose ps -a` |
 | 查看启动故障 | `docker compose logs --tail=80` |
 | 停止，再使用原有数据启动 | `docker compose down`，随后 `docker compose up -d` |
-| 升级到 v0.2.2 正式版 | 完成停机备份后，在原项目目录执行 `git fetch --tags origin && git switch --detach v0.2.2 && bash deploy/docker/pull-image.sh && docker compose up -d` |
+| 升级到 v0.2.3 正式版 | 完成停机备份后，在原项目目录执行 `git fetch --tags origin && git switch --detach v0.2.3 && bash deploy/docker/pull-image.sh && docker compose up -d` |
 | 更新 main 分支 | 完成停机备份后，在原项目目录执行 `git pull --ff-only && bash deploy/docker/pull-image.sh && docker compose up -d` |
 
-如果 `.env` 显式固定了 `AUDNEXT_IMAGE`，请同步更新镜像版本，例如 `ghcr.io/hicocos/audnext:v0.2.2`。升级后执行 `docker compose ps -a`，核对迁移任务已成功退出，API、worker 和入口服务均已就绪。
+如果 `.env` 显式固定了 `AUDNEXT_IMAGE`，请同步更新镜像版本，例如 `ghcr.io/hicocos/audnext:v0.2.3`。升级后执行 `docker compose ps -a`，核对迁移任务已成功退出，API、worker 和入口服务均已就绪。
 
-使用包含[0071 迁移](../README.md#升级到-0071)的版本时，保留 `api-secrets` 卷，使用同一镜像更新所有服务。Compose 自动迁移原 Telegram 续期码并更新数据库授权。
+从 `v0.2.2` 升级到 `v0.2.3` 时，Compose 自动执行 [0070](../README.md#升级到-0070) 和 [0071](../README.md#升级到-0071) 迁移并更新授权。请保留 `api-secrets` 卷，使用同一镜像更新所有服务。旧邀请码和 Telegram 续期码继续有效，原有绑定和提醒设置保留。
 
-从 `v0.2.1` 升级到 `v0.2.2` 时，Compose 自动将数据库从 `0064` 升至 `0069` 并更新授权。非空的旧播放队列会复制为「待听」书单。详见[逐版迁移说明](../README.md#升级到-0069)。需要回退时，请一起还原升级前的[备份](backup.md)和对应镜像。
+从 `v0.2.1` 或更早版本升级时，请同时查看[此前的迁移说明](../README.md#升级到-0069)。需要回退时，请一起还原升级前的[备份](backup.md)和对应镜像。
 
 请在同一项目目录、使用同一 Compose 项目名管理实例。原音频保留在书库挂载中。数据库、封面、转码产物、旧版音轨对象和安装密钥保存在 Docker 命名卷中。`docker compose down -v` 会删除该项目的命名卷。做停机备份时，保留该项目的命名卷，尤其是 `pg-data`、`media` 和各密钥卷，同时保存原始书库、`.env` 与自有证书。[源码部署的停机备份与恢复步骤](backup.md)
 
