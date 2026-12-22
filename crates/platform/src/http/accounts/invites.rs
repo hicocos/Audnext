@@ -100,6 +100,11 @@ impl From<JoinError> for Problem {
                 "EMAIL_VERIFICATION_DISABLED",
                 "注册邮箱验证已关闭，请刷新注册页面",
             ),
+            JoinError::Designated => (
+                S::FORBIDDEN,
+                "INVITE_DESIGNATED",
+                "这个邀请码仅限指定用户名注册",
+            ),
             JoinError::NameTaken => (S::CONFLICT, "USERNAME_TAKEN", "账号名已被使用，请换一个"),
         };
         Self::Domain(status, code, message)
@@ -349,6 +354,19 @@ async fn list(
     Ok(Json(result))
 }
 
+// Preserve the original single-use registration contract. A legacy client
+// cannot accidentally issue a renewal code or set an unrecognized policy.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NewInvites {
+    quantity: i64,
+    #[serde(default)]
+    note: String,
+    group_id: Option<Uuid>,
+    group_revision: Option<i64>,
+    membership_days: Option<i32>,
+}
+
 async fn create(
     State(api): State<Api>,
     request: Request,
@@ -359,8 +377,20 @@ async fn create(
         .map(uuid)
         .transpose()?
         .unwrap_or_else(Uuid::new_v4);
-    let mut input = typed_input::<store::Issue>(request).await?;
-    input.note = input.note.trim().to_owned();
+    let legacy = typed_input::<NewInvites>(request).await?;
+    let input = store::Issue {
+        kind: "invite".to_owned(),
+        quantity: legacy.quantity,
+        note: legacy.note.trim().to_owned(),
+        group_id: legacy.group_id,
+        group_revision: legacy.group_revision,
+        membership_days: legacy.membership_days,
+        max_uses: 1,
+        per_user_limit: 1,
+        redeem_until: None,
+        designated_username: None,
+        target_user_id: None,
+    };
     if !input.valid() || key.is_nil() {
         return Err(Problem::InvalidFields);
     }
@@ -378,7 +408,7 @@ struct Resume {
     offset: i64,
 }
 
-async fn generate(
+pub(super) async fn generate(
     State(api): State<Api>,
     path: Result<Path<String>, PathRejection>,
     request: Request,
@@ -561,7 +591,7 @@ async fn revoke_batch(
     lock_admin_write(&api, &mut tx, &headers, &principal).await?;
     let changed: Option<bool> = sqlx::query_scalar(
         "UPDATE invite_batches SET cancelled_at=clock_timestamp()
-         WHERE batch_id=$1 AND cancelled_at IS NULL RETURNING generated<quantity",
+         WHERE batch_id=$1 AND kind='invite' AND cancelled_at IS NULL RETURNING generated<quantity",
     )
     .bind(batch)
     .fetch_optional(&mut *tx)
@@ -740,7 +770,7 @@ async fn revoke_selection(
     if let Some(id) = batch {
         sqlx::query(
             "UPDATE invite_batches SET cancelled_at=coalesce(cancelled_at,clock_timestamp())
-             WHERE batch_id=$1",
+             WHERE batch_id=$1 AND kind='invite'",
         )
         .bind(id)
         .execute(&mut *conn)

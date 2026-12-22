@@ -170,6 +170,7 @@ pub enum Change {
     Adjust { delta: i64, reason: String },
     Renew { days: i32, max_points: i64 },
     Extend { days: i32 },
+    Voucher { days: i32 },
 }
 
 pub struct Operation {
@@ -213,7 +214,7 @@ impl Change {
         match self {
             Self::Adjust { .. } => "adjust",
             Self::Renew { .. } => "renew",
-            Self::Extend { .. } => "extend",
+            Self::Extend { .. } | Self::Voucher { .. } => "extend",
         }
     }
 
@@ -225,7 +226,7 @@ impl Change {
             Self::Renew { days, max_points } => {
                 stored.receipt.days == Some(*days) && stored.max_points == Some(*max_points)
             }
-            Self::Extend { days } => stored.receipt.days == Some(*days),
+            Self::Extend { days } | Self::Voucher { days } => stored.receipt.days == Some(*days),
         }
     }
 }
@@ -242,13 +243,13 @@ pub async fn apply(
         request_id,
         change,
     } = operation;
-    let self_service = matches!(change, Change::Renew { .. });
+    let self_service = matches!(change, Change::Renew { .. } | Change::Voucher { .. });
     lock_user(conn, user).await.map_err(|error| match error {
         Error::Missing if self_service => Error::Credentials,
         other => other,
     })?;
     // The policy read lock makes points writes and the operator's policy update serialize.
-    let uses_points = !matches!(change, Change::Extend { .. });
+    let uses_points = matches!(change, Change::Renew { .. } | Change::Adjust { .. });
     let policy = if uses_points {
         let policy = locked_policy(conn).await?;
         policy.enabled.then_some(policy)
@@ -300,7 +301,7 @@ pub async fn apply(
             }
             (-cost, None, Some(*days), Some(*max_points))
         }
-        Change::Extend { days } => (0, None, Some(*days), None),
+        Change::Extend { days } | Change::Voucher { days } => (0, None, Some(*days), None),
     };
     let balance = reader.points_balance + delta;
     if balance < 0 {
@@ -356,6 +357,9 @@ pub async fn apply(
         Change::Adjust { .. } => "membership_points_adjusted",
         Change::Renew { .. } => "membership_renewed_with_points",
         Change::Extend { .. } => "membership_extended_by_administrator",
+        // The code ledger writes a single, channel-specific audit record
+        // in this transaction after recording the redemption.
+        Change::Voucher { .. } => return Ok(receipt),
     };
     audit(
         conn,

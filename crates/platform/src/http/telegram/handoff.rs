@@ -88,6 +88,14 @@ pub(in crate::http) async fn verify(
     runtime: &Runtime,
     input: Option<Proof>,
 ) -> Result<Option<telegram::Proof>, Problem> {
+    verify_for(runtime, input, None).await
+}
+
+pub(in crate::http) async fn verify_for(
+    runtime: &Runtime,
+    input: Option<Proof>,
+    existing: Option<Uuid>,
+) -> Result<Option<telegram::Proof>, Problem> {
     let Some(input) = input else { return Ok(None) };
     let invalid = || pg::Error::TelegramExpired;
     let mut conn = runtime.pg().acquire().await?;
@@ -105,7 +113,12 @@ pub(in crate::http) async fn verify(
             telegram::Proof::Ticket { hash, peer }
         }
     };
-    if settings.enabled && settings.community().active() {
+    let exempt = if let Some(user) = existing {
+        settings.new_users_only && !telegram::required(&mut conn, user).await?
+    } else {
+        false
+    };
+    if settings.enabled && settings.community().active() && !exempt {
         let bot = settings.bot_id.ok_or_else(invalid)?;
         let service = runtime.telegram();
         let token = settings.token(service).ok_or_else(invalid)?;

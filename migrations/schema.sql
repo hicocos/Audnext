@@ -3593,3 +3593,293 @@ ALTER TABLE user_collections ADD COLUMN track_ids uuid[],
             AND cardinality(array_remove(track_ids,NULL))>0
         )
     );
+-- migration: 0070_telegram_portal
+-- Keep the original login policy (enabled) independent of the poller. No
+-- existing installation starts polling, freezes accounts or grants access
+-- as a consequence of upgrading.
+ALTER TABLE telegram_settings ADD COLUMN running boolean NOT NULL DEFAULT false,
+    ADD COLUMN new_users_only boolean NOT NULL DEFAULT false;
+UPDATE telegram_settings SET running=enabled;
+ALTER TABLE telegram_settings ADD CONSTRAINT telegram_running_credentials
+    CHECK ((NOT enabled OR running) AND (NOT running OR (token_ciphertext IS NOT NULL AND enabled_at IS NOT NULL)));
+
+ALTER TABLE telegram_registrations
+    ADD COLUMN announcements boolean NOT NULL DEFAULT false,
+    ADD COLUMN expiry_series boolean NOT NULL DEFAULT false CHECK (NOT expiry_series OR expiry_opt_in),
+    ADD COLUMN leaderboard boolean NOT NULL DEFAULT false,
+    ADD COLUMN auto_renew_limit bigint CHECK (auto_renew_limit BETWEEN 1 AND 9007199254740991),
+    ADD COLUMN auto_renew_after timestamptz,
+    ADD CONSTRAINT telegram_consent_bound CHECK (user_id IS NOT NULL OR
+        (NOT announcements AND NOT leaderboard AND auto_renew_limit IS NULL AND auto_renew_after IS NULL));
+CREATE INDEX telegram_auto_renew_due ON telegram_registrations(auto_renew_after) WHERE auto_renew_limit IS NOT NULL;
+
+-- Keep the registration requirement after an administrator unbinds a
+-- reader. This table contains only users who registered under enforcement.
+CREATE TABLE telegram_required_users (
+    user_id uuid PRIMARY KEY REFERENCES users ON DELETE CASCADE
+);
+CREATE FUNCTION telegram_binding_required(reader uuid) RETURNS boolean
+LANGUAGE sql STABLE SECURITY INVOKER SET search_path=pg_catalog,public,pg_temp AS $$
+    SELECT coalesce((SELECT t.enabled AND (NOT t.new_users_only OR EXISTS(
+        SELECT FROM telegram_required_users m WHERE m.user_id=reader
+    )) FROM telegram_settings t WHERE t.singleton),true)
+$$;
+REVOKE ALL ON FUNCTION telegram_binding_required(uuid) FROM PUBLIC;
+CREATE OR REPLACE FUNCTION telegram_access_allowed(reader uuid) RETURNS boolean
+LANGUAGE sql STABLE SECURITY INVOKER SET search_path=pg_catalog,public,pg_temp AS $$
+    SELECT NOT telegram_binding_required(reader) OR EXISTS(
+        SELECT FROM telegram_registrations b JOIN telegram_settings t USING(bot_id)
+        WHERE t.singleton AND b.user_id=reader AND b.community_frozen_at IS NULL
+    )
+$$;
+
+-- While grace runs, only bot actions are restricted. The site access check
+-- and irreversible erasure procedure still require an actual suspension.
+ALTER TABLE telegram_registrations DROP CONSTRAINT community_freeze_has_cause,
+    ADD COLUMN community_grace_until timestamptz,
+    ADD CONSTRAINT community_freeze_has_cause CHECK (
+        num_nonnulls(community_frozen_at,community_grace_until)=CASE WHEN community_missing=0 THEN 0 ELSE 1 END
+        AND (community_missing=0 OR user_id IS NOT NULL)
+        AND (community_grace_until IS NULL OR community_verified_at IS NOT NULL)
+        AND (community_delete_at IS NULL OR (community_verified_at IS NOT NULL
+            AND community_frozen_at IS NOT NULL AND community_delete_at>community_frozen_at)));
+
+-- Website-created credentials are a separate namespace from those copied
+-- out of Telegram. They can bind a reader but cannot authenticate a login.
+CREATE TABLE telegram_pair_codes (
+    user_id uuid PRIMARY KEY REFERENCES users ON DELETE CASCADE,
+    bot_id bigint NOT NULL,
+    token_hash bytea NOT NULL UNIQUE CHECK (octet_length(token_hash)=32),
+    expires_at timestamptz NOT NULL DEFAULT statement_timestamp()+interval '10 minutes'
+);
+CREATE INDEX telegram_pair_expiry ON telegram_pair_codes(expires_at);
+-- A Telegram password link has the same single-use semantics as a regular
+-- recovery code, and loses its authority as soon as its binding disappears.
+ALTER TABLE account_tokens ADD COLUMN telegram_flow uuid REFERENCES telegram_registrations(flow_id) ON DELETE CASCADE;
+CREATE INDEX telegram_reset_binding ON account_tokens(telegram_flow) WHERE telegram_flow IS NOT NULL;
+
+-- A grant is tied to this exact binding, not a name or a reusable chat id.
+-- Check the live operator role on every action and before any delivery.
+CREATE TABLE telegram_operators (
+    flow_id uuid PRIMARY KEY REFERENCES telegram_registrations(flow_id) ON DELETE CASCADE,
+    approved_at timestamptz NOT NULL DEFAULT statement_timestamp()
+);
+
+-- Only the pending prompt is persisted. Never store a chat transcript, a
+-- search string, passwords, or an unredeemed code in a conversation.
+CREATE TABLE telegram_vouchers (
+    voucher_id uuid PRIMARY KEY,
+    created_by uuid NOT NULL REFERENCES users,
+    token_hash bytea NOT NULL UNIQUE CHECK (octet_length(token_hash)=32),
+    days integer NOT NULL CHECK (days BETWEEN 1 AND 3650),
+    created_at timestamptz NOT NULL DEFAULT statement_timestamp(),
+    expires_at timestamptz NOT NULL CHECK (expires_at > created_at),
+    redeemed_at timestamptz,
+    revoked_at timestamptz,
+    CHECK (redeemed_at IS NULL OR revoked_at IS NULL)
+);
+CREATE INDEX telegram_vouchers_recent ON telegram_vouchers(created_at DESC);
+CREATE TABLE telegram_inputs (
+    flow_id uuid PRIMARY KEY REFERENCES telegram_registrations(flow_id) ON DELETE CASCADE,
+    prompt_id uuid NOT NULL UNIQUE DEFAULT gen_random_uuid(),
+    kind text NOT NULL CHECK (kind IN ('search','request','reply','voucher','redeem','reset','auto')),
+    feedback_id uuid REFERENCES feedback ON DELETE CASCADE,
+    feedback_revision bigint,
+    voucher_id uuid REFERENCES telegram_vouchers,
+    previous_expiry timestamptz,
+    price bigint,
+    valid_until timestamptz NOT NULL DEFAULT statement_timestamp()+interval '10 minutes',
+    CHECK ((kind='reply')=(feedback_id IS NOT NULL AND feedback_revision IS NOT NULL)),
+    CHECK ((kind='redeem')=(voucher_id IS NOT NULL AND previous_expiry IS NOT NULL)),
+    CHECK ((kind='auto')=(price IS NOT NULL))
+);
+CREATE INDEX telegram_inputs_expiry ON telegram_inputs(valid_until);
+
+CREATE FUNCTION revoke_telegram_credentials() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public,pg_temp AS $$
+BEGIN
+    DELETE FROM telegram_pair_codes WHERE user_id=NEW.user_id;
+    -- Privilege transitions require a fresh pairing. Old buttons, operator
+    -- grants, schedules and password links all cascade with the old flow.
+    IF OLD.is_operator IS DISTINCT FROM NEW.is_operator OR
+       (NEW.is_operator AND NEW.disabled_at IS NOT NULL) THEN
+        DELETE FROM telegram_registrations WHERE user_id=NEW.user_id;
+    ELSIF NEW.disabled_at IS NOT NULL OR OLD.password_hash IS DISTINCT FROM NEW.password_hash THEN
+        DELETE FROM account_tokens WHERE user_id=NEW.user_id AND telegram_flow IS NOT NULL;
+        DELETE FROM telegram_inputs i USING telegram_registrations b
+            WHERE i.flow_id=b.flow_id AND b.user_id=NEW.user_id;
+    END IF;
+    IF NEW.erased_at IS NOT NULL THEN
+        DELETE FROM telegram_required_users WHERE user_id=NEW.user_id;
+    END IF;
+    RETURN NEW;
+END
+$$;
+REVOKE ALL ON FUNCTION revoke_telegram_credentials() FROM PUBLIC;
+CREATE TRIGGER revoke_telegram_credentials AFTER UPDATE OF password_hash,disabled_at,erased_at,is_operator ON users
+    FOR EACH ROW EXECUTE FUNCTION revoke_telegram_credentials();
+
+-- Sharing uses ordinary single-use invitations, with the default reader
+-- group and a fixed reward agreed before the invitation was sent.
+CREATE TABLE telegram_referrals (
+    invite_id uuid PRIMARY KEY REFERENCES invitations,
+    referrer uuid NOT NULL REFERENCES users,
+    reward integer NOT NULL CHECK (reward BETWEEN 0 AND 1000000),
+    created_at timestamptz NOT NULL DEFAULT statement_timestamp()
+);
+CREATE INDEX telegram_referrals_recent ON telegram_referrals(referrer,created_at DESC);
+
+-- Use the same ticket and inbox as the website and native clients.
+ALTER TABLE feedback DROP CONSTRAINT feedback_category_check;
+ALTER TABLE feedback ADD CONSTRAINT feedback_category_check
+    CHECK (category IN ('playback','metadata','dispute','general','request'));
+ALTER TABLE feedback DROP CONSTRAINT feedback_source_check;
+ALTER TABLE feedback ADD CONSTRAINT feedback_source_check
+    CHECK (source IN ('legacy','personal','detail','player','telegram'));
+CREATE INDEX feedback_request_open ON feedback(user_id,created_at DESC)
+    WHERE category='request' AND status<>'resolved';
+
+-- Broadcasts keep a short-lived, operator-specific preview and an auditable
+-- recipient count. Only opted-in bindings are eligible for delivery.
+CREATE TABLE telegram_broadcasts (
+    broadcast_id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    actor uuid NOT NULL REFERENCES users,
+    audience text NOT NULL CHECK (audience IN ('active','expiring','permanent')),
+    body text NOT NULL CHECK (char_length(body) BETWEEN 1 AND 1500),
+    revision bigint NOT NULL,
+    recipients bigint NOT NULL CHECK (recipients>=0),
+    audience_digest bytea NOT NULL CHECK (octet_length(audience_digest)=32),
+    created_at timestamptz NOT NULL DEFAULT statement_timestamp(),
+    confirmed_at timestamptz
+);
+CREATE INDEX telegram_broadcasts_recent ON telegram_broadcasts(created_at DESC);
+
+-- Queue references, not copies of reader messages. Removing a ticket, a
+-- broadcast or a binding also removes its queued deliveries.
+CREATE TABLE telegram_outbox (
+    delivery_id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    flow_id uuid NOT NULL REFERENCES telegram_registrations(flow_id) ON DELETE CASCADE,
+    kind text NOT NULL CHECK (kind IN ('operator','reader','broadcast','renewed','expiry','referral')),
+    feedback_id uuid REFERENCES feedback ON DELETE CASCADE,
+    feedback_revision bigint,
+    broadcast_id uuid REFERENCES telegram_broadcasts ON DELETE CASCADE,
+    renewed_until timestamptz,
+    referral_id uuid REFERENCES telegram_referrals(invite_id),
+    reminder_for timestamptz,
+    reminder_day integer CHECK (reminder_day BETWEEN -1 AND 30),
+    created_at timestamptz NOT NULL DEFAULT statement_timestamp(),
+    due_at timestamptz NOT NULL DEFAULT statement_timestamp(),
+    attempts smallint NOT NULL DEFAULT 0 CHECK (attempts BETWEEN 0 AND 6),
+    state text NOT NULL DEFAULT 'queued' CHECK (state IN ('queued','sending','sent','failed','skipped')),
+    error_code text CHECK (error_code ~ '^[a-z_]{1,40}$'),
+    CHECK ((kind IN ('operator','reader'))=(feedback_id IS NOT NULL AND feedback_revision IS NOT NULL)),
+    CHECK ((kind='broadcast')=(broadcast_id IS NOT NULL)),
+    CHECK ((kind='renewed')=(renewed_until IS NOT NULL)),
+    CHECK ((kind='referral')=(referral_id IS NOT NULL)),
+    CHECK ((kind='expiry')=(reminder_for IS NOT NULL AND reminder_day IS NOT NULL)),
+    UNIQUE (flow_id,referral_id),
+    UNIQUE (flow_id,reminder_for,reminder_day),
+    UNIQUE (flow_id,feedback_id,feedback_revision),
+    UNIQUE (flow_id,broadcast_id),
+    UNIQUE (flow_id,renewed_until)
+);
+CREATE INDEX telegram_delivery_due ON telegram_outbox(due_at,delivery_id) WHERE state IN ('queued','sending');
+CREATE INDEX telegram_outbox_feedback ON telegram_outbox(feedback_id);
+CREATE INDEX telegram_outbox_broadcast ON telegram_outbox(broadcast_id);
+CREATE INDEX telegram_outbox_retention ON telegram_outbox(created_at);
+-- migration: 0071_membership_codes
+-- A batch carries the issuance policy for both kinds. Registration and
+-- renewal have separate token indexes, payloads and redemption paths.
+ALTER TABLE invite_batches
+    ADD COLUMN kind text NOT NULL DEFAULT 'invite' CHECK (kind IN ('invite','renewal')),
+    ADD COLUMN redeem_until timestamptz,
+    ADD COLUMN max_uses integer NOT NULL DEFAULT 1 CHECK (max_uses BETWEEN 1 AND 10000),
+    ADD COLUMN per_user_limit integer NOT NULL DEFAULT 1 CHECK (per_user_limit BETWEEN 1 AND max_uses),
+    ADD COLUMN designated_username text CHECK (length(designated_username) BETWEEN 1 AND 128),
+    ADD COLUMN target_user_id uuid REFERENCES users,
+    ADD CONSTRAINT batch_purpose CHECK (CASE WHEN kind='invite'
+        THEN target_user_id IS NULL AND per_user_limit=1
+        ELSE group_id IS NULL AND library_id IS NULL AND designated_username IS NULL END);
+
+ALTER TABLE invitations DROP CONSTRAINT invitations_max_uses_check,
+    ADD CONSTRAINT invitations_max_uses_check CHECK (max_uses BETWEEN 1 AND 10000),
+    ADD COLUMN disabled_at timestamptz,
+    ADD COLUMN removed_at timestamptz,
+    ADD COLUMN revision bigint NOT NULL DEFAULT 1,
+    ADD CONSTRAINT only_remove_unused CHECK (removed_at IS NULL OR (uses=0 AND revoked_at IS NOT NULL));
+
+-- Preserve the original view's column order and the three legacy statuses.
+CREATE OR REPLACE VIEW invite_state WITH (security_invoker=true) AS
+SELECT i.invite_id,i.token_hash,i.created_by,i.created_at,i.legacy_until,i.library_id,
+    i.can_download,i.max_uses,i.uses,i.revoked_at,i.membership_days,i.group_id,i.batch_id,i.position,
+    CASE WHEN uses>=max_uses THEN 'used'
+         WHEN revoked_at IS NOT NULL OR disabled_at IS NOT NULL OR legacy_until<=statement_timestamp() THEN 'revoked'
+         ELSE 'active' END AS status
+FROM invitations i WHERE removed_at IS NULL;
+
+-- Existing R- codes retain their hashes, their deadlines and their original
+-- single-use restriction. The old random secrets cannot be reconstructed.
+ALTER TABLE telegram_vouchers RENAME TO renewal_codes;
+ALTER INDEX telegram_vouchers_recent RENAME TO renewal_codes_recent;
+ALTER TABLE renewal_codes ALTER COLUMN days DROP NOT NULL, ALTER COLUMN expires_at DROP NOT NULL,
+    ADD COLUMN batch_id uuid REFERENCES invite_batches,
+    ADD COLUMN position bigint NOT NULL DEFAULT 1 CHECK(position>0),
+    ADD COLUMN uses integer NOT NULL DEFAULT 0,
+    ADD COLUMN max_uses integer NOT NULL DEFAULT 1 CHECK (max_uses BETWEEN 1 AND 10000),
+    ADD COLUMN disabled_at timestamptz,
+    ADD COLUMN removed_at timestamptz,
+    ADD COLUMN revision bigint NOT NULL DEFAULT 1,
+    ADD CONSTRAINT renewal_code_limit CHECK (uses BETWEEN 0 AND max_uses),
+    ADD CONSTRAINT only_remove_unused CHECK (removed_at IS NULL OR (uses=0 AND revoked_at IS NOT NULL)),
+    ADD UNIQUE(batch_id,position);
+INSERT INTO invite_batches(batch_id,created_by,created_at,note,quantity,generated,membership_days,kind,redeem_until)
+    SELECT voucher_id,created_by,created_at,'Telegram 历史续期码',1,1,days,'renewal',expires_at FROM renewal_codes;
+UPDATE renewal_codes SET batch_id=voucher_id, uses=CASE WHEN redeemed_at IS NULL THEN 0 ELSE 1 END;
+ALTER TABLE renewal_codes ALTER COLUMN batch_id SET NOT NULL;
+
+CREATE TABLE renewal_redemptions (
+    redemption_id uuid PRIMARY KEY,
+    voucher_id uuid NOT NULL REFERENCES renewal_codes,
+    user_id uuid NOT NULL REFERENCES users,
+    source text NOT NULL CHECK (source IN ('web','telegram')),
+    previous_expiry timestamptz,
+    membership_expires_at timestamptz,
+    redeemed_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+CREATE INDEX renewals_by_code ON renewal_redemptions(voucher_id,user_id,redeemed_at DESC);
+CREATE INDEX renewals_by_reader ON renewal_redemptions(user_id,redeemed_at DESC);
+INSERT INTO renewal_redemptions(redemption_id,voucher_id,user_id,source,membership_expires_at,redeemed_at)
+    SELECT v.voucher_id,v.voucher_id,e.user_id,'telegram',e.membership_expires_at,v.redeemed_at
+    FROM renewal_codes v JOIN membership_point_events e ON e.idempotency_key=v.voucher_id AND e.kind='extend'
+    WHERE v.redeemed_at IS NOT NULL AND e.actor=v.created_by
+    ON CONFLICT DO NOTHING;
+
+-- There can only be one pending web preview per account. Store a reference
+-- rather than a raw code. Telegram previews stay in the bound chat prompt.
+CREATE TABLE renewal_previews (
+    user_id uuid PRIMARY KEY REFERENCES users ON DELETE CASCADE,
+    preview_id uuid NOT NULL UNIQUE DEFAULT gen_random_uuid(),
+    voucher_id uuid NOT NULL REFERENCES renewal_codes,
+    revision bigint NOT NULL,
+    previous_expiry timestamptz NOT NULL,
+    valid_until timestamptz NOT NULL DEFAULT clock_timestamp()+interval '5 minutes'
+);
+ALTER TABLE telegram_inputs ADD COLUMN voucher_revision bigint NOT NULL DEFAULT 1;
+
+CREATE VIEW membership_codes WITH (security_invoker=true) AS
+SELECT c.*,b.kind,b.note,b.group_id,b.library_id,b.per_user_limit,b.designated_username,b.target_user_id,
+       b.quantity,b.generated,b.created_at AS batch_created_at,b.cancelled_at,
+       CASE WHEN c.uses>=c.max_uses THEN 'used'
+            WHEN c.revoked_at IS NOT NULL THEN 'revoked'
+            WHEN c.expires_at<=statement_timestamp() THEN 'expired'
+            WHEN c.disabled_at IS NOT NULL THEN 'disabled'
+            ELSE 'active' END AS status
+FROM (
+    SELECT i.invite_id AS code_id,i.batch_id,i.position,i.created_by,i.created_at,i.token_hash,
+           i.membership_days,i.legacy_until AS expires_at,i.uses,i.max_uses,i.revoked_at,i.disabled_at,i.revision
+    FROM invitations i WHERE i.removed_at IS NULL
+    UNION ALL
+    SELECT v.voucher_id,v.batch_id,v.position,v.created_by,v.created_at,v.token_hash,
+           v.days,v.expires_at,v.uses,v.max_uses,v.revoked_at,v.disabled_at,v.revision
+    FROM renewal_codes v WHERE v.removed_at IS NULL
+) c JOIN invite_batches b ON b.batch_id=c.batch_id;

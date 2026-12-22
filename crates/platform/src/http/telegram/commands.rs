@@ -1,5 +1,5 @@
 //! Private chat state only. A draft never creates an account or spends an
-//! invitation. Final acceptance is part of the website's normal join or login.
+//! invitation. The website accepts it at registration, login or authenticated binding.
 use super::{
     cards::{self, Buttons},
     *,
@@ -21,18 +21,53 @@ pub(super) enum Input<'a> {
     Bind,
     Cancel,
     Text(&'a str),
+    Pair(&'a str),
+    Invitation(&'a str),
+    Command(&'static str, &'a str),
     Callback(&'a str),
 }
 
 pub(super) fn parse<'a>(raw: &'a str, username: &str) -> Option<Input<'a>> {
     let raw = raw.trim();
-    if raw.is_empty() || raw.len() > 2048 || raw.contains('\0') {
+    if raw.is_empty() || raw.chars().count() > 2048 || raw.contains('\0') {
         return None;
     }
     let Some(command) = raw.strip_prefix('/') else {
         return Some(match raw {
-            "注册" | "注册新账号" => Input::Register,
+            "注册"
+            | "注册新账号"
+            | "👑 创建账户"
+            | "创建账户"
+            | "🎟️ 使用注册码"
+            | "🎟 使用注册码"
+            | "使用注册码" => Input::Register,
+            "🏠 用户首页" | "用户首页" | "用户面板" | "👤 用户面板" | "首页" | "返回首页" => {
+                Input::Start
+            }
+            "❓ 使用帮助" | "使用帮助" | "帮助" => Input::Command("help", ""),
+            "🎯 签到" | "🎯 每日签到" | "每日签到" | "签到" => {
+                Input::Command("checkin", "")
+            }
+            "💎 我的积分" | "我的积分" => Input::Command("points", ""),
+            "🎧 最近收听" | "最近收听" => Input::Command("recent", ""),
+            "📚 媒体库" | "媒体库" | "我的书库" => Input::Command("library", ""),
+            "搜索有声书" | "🔍 搜索有声书" | "搜书" => Input::Command("search", ""),
+            "📮 有声书工单" | "有声书工单" | "📮 求书工单" | "求书工单" | "我的工单" => {
+                Input::Command("tickets", "")
+            }
+            "求有声书" | "求书" => Input::Command("request", ""),
+            "🎁 邀请好友" | "邀请好友" => Input::Command("referral", ""),
+            "🌐 网页控制台" | "网页控制台" => Input::Command("web", ""),
+            "⭕ 换绑TG" | "换绑TG" => Input::Command("rebind", ""),
+            "🔍 绑定TG" | "🔍 绑定 TG" | "🔗 绑定已有账号" | "绑定TG" => {
+                Input::Bind
+            }
+            code if code.starts_with("TG-") => Input::Pair(code),
             "绑定" | "绑定已有账号" => Input::Bind,
+            "退订" | "退订提醒" => Input::Command("unsubscribe", ""),
+            "退订通知" => Input::Command("news_off", ""),
+            "退出排行榜" | "退出积分榜" => Input::Command("board_off", ""),
+            "关闭自动续期" => Input::Command("auto_off", ""),
             "取消" => Input::Cancel,
             _ => Input::Text(raw),
         });
@@ -50,9 +85,36 @@ pub(super) fn parse<'a>(raw: &'a str, username: &str) -> Option<Input<'a>> {
     };
     Some(match (name.to_ascii_lowercase().as_str(), arg.trim()) {
         ("start", "register") | ("register", _) => Input::Register,
-        ("start", "bind") | ("bind", _) => Input::Bind,
+        ("start", value)
+            if value.starts_with("invite_")
+                && value.len() == 19
+                && identity::short_invitation_digest(&value[7..]).is_some() =>
+        {
+            Input::Invitation(&value[7..])
+        }
+        ("start", "bind") | ("bind", "") => Input::Bind,
+        ("start", value) if value.starts_with("bind_") => Input::Pair(&value[5..]),
+        ("bind", code) => Input::Pair(code),
         ("cancel", _) => Input::Cancel,
-        _ => Input::Start,
+        ("start", _) => Input::Start,
+        ("me", _) => Input::Command("account", ""),
+        ("checkin", _) => Input::Command("checkin", ""),
+        ("help", _) => Input::Command("help", ""),
+        ("reset_password", _) => Input::Command("reset", ""),
+        ("library", _) => Input::Command("library", ""),
+        ("recent", _) => Input::Command("recent", ""),
+        ("search", term) => Input::Command("search", term),
+        ("points", _) => Input::Command("points", ""),
+        ("renew", code) => Input::Command("voucher", code),
+        ("redeem_points", _) => Input::Command("renew", ""),
+        ("referral", _) => Input::Command("referral", ""),
+        ("leaderboard", _) => Input::Command("board", ""),
+        ("requests", _) => Input::Command("tickets", ""),
+        ("request", text) => Input::Command("request", text),
+        ("admin", _) => Input::Command("admin", ""),
+        ("admin_requests", _) => Input::Command("queue", ""),
+        ("unsubscribe", _) => Input::Command("unsubscribe", ""),
+        _ => Input::Command("unknown", ""),
     })
 }
 
@@ -69,8 +131,10 @@ fn invite_value(raw: &str, origin: &str) -> Option<String> {
     (key == "invite" && fields.next().is_none()).then(|| value.into_owned())
 }
 
-const NAME: &str = "请输入网站用户名（6 至 128 个字符，不能含中文）。请勿发送密码。";
-const INVITE: &str = "请发送本站邀请码或邀请链接。还没有邀请码？请先向管理员索取。";
+const NAME: &str =
+    "创建账户 · 输入用户名\n\n请输入网站用户名（6 至 128 个字符，不能含中文）。请勿发送密码。";
+const INVITE: &str =
+    "创建账户 · 验证邀请\n\n请发送本站邀请码或邀请链接。还没有邀请码？请先向管理员索取。";
 
 #[derive(sqlx::FromRow)]
 struct Flow {
@@ -160,7 +224,42 @@ impl Buttons<'_> {
             other => other,
         };
         let text = match action {
-            Input::Start => return Ok(menu.guest(self, &site, None)),
+            Input::Start => {
+                // Visiting home leaves the current text input. Keep an already
+                // issued login code or browser ticket until expiry or cancellation.
+                if flow
+                    .as_ref()
+                    .is_some_and(|f| matches!(f.stage.as_str(), "invite" | "username"))
+                {
+                    self.reset(conn).await?;
+                }
+                return Ok(menu.guest(self, &site, None));
+            }
+            Input::Pair(code) => {
+                return self.pair_reader(conn, origin, code, menu, &site).await;
+            }
+            Input::Command("help", _) => {
+                let help = if menu.on(menu::Feature::Help) {
+                    menu.help(&site)
+                } else {
+                    site.name.clone()
+                };
+                return Ok(home(&format!(
+                    "{help}\n\n已有账号请获取绑定码，在网站绑定页完成绑定，无需退出登录。新账号按站点规则注册。发送 /cancel 退出当前步骤。"
+                )));
+            }
+            Input::Command("web" | "rebind", _) => {
+                return Ok(cards::card(
+                    "已有网站账号可直接打开绑定页，使用网站密码和本人获取的绑定码完成绑定。",
+                    vec![
+                        vec![cards::link("前往绑定页", format!("{origin}/app/#tg-bind"))],
+                        vec![self.action("返回首页", "home")],
+                    ],
+                ));
+            }
+            Input::Command(_, _) => {
+                return Ok(home("请先绑定已有账号或创建账户。发送 /help 查看帮助。"));
+            }
             Input::Cancel => {
                 self.reset(conn).await?;
                 return Ok(home("已取消，原链接和绑定码已失效。"));
@@ -171,7 +270,7 @@ impl Buttons<'_> {
                 let id = self.start(conn, "bind", Some(&hash)).await?;
                 return Ok(self.binding_code(origin, id, &code));
             }
-            Input::Text(text) => Some(text),
+            Input::Text(text) | Input::Invitation(text) => Some(text),
             Input::Register => None,
             Input::Callback(_) => unreachable!(),
         };
@@ -179,7 +278,9 @@ impl Buttons<'_> {
             return Ok(home("本站暂时关闭注册。"));
         }
         if !menu.on(menu::Feature::Register) {
-            return Ok(home("私聊注册已关闭，请获取绑定码后到网页注册或登录。"));
+            return Ok(home(
+                "私聊注册已关闭，请获取绑定码后到网站绑定已有账号或注册新账号。",
+            ));
         }
         // Never let a chat replace a configured website challenge.
         let challenge:bool=sqlx::query_scalar(
@@ -191,6 +292,17 @@ impl Buttons<'_> {
             let id = self.start(conn, stage, None).await?;
             return Ok(self.prompt(if need_invite { INVITE } else { NAME }, id));
         };
+        // Deep links enter the ordinary invite-validation stage. If an
+        // invite challenge is enabled, defer validation to the web form.
+        let flow = if matches!(action, Input::Invitation(_)) {
+            Some(Flow {
+                flow_id: self.start(conn, "invite", None).await?,
+                stage: "invite".into(),
+                user_id: None,
+            })
+        } else {
+            flow
+        };
         let Some(row) = flow else {
             return Ok(home("请选择注册或绑定。请勿在聊天中发送密码。"));
         };
@@ -201,7 +313,12 @@ impl Buttons<'_> {
                     .bind(id)
                     .execute(conn)
                     .await?;
-                Ok(self.prompt(&format!("请在最后一步通过网页验证邀请码。\n{NAME}"), id))
+                let note = if matches!(action, Input::Invitation(_)) {
+                    format!("请保存邀请码 {raw}，在网页最后一步填写并通过验证。")
+                } else {
+                    "请在最后一步通过网页验证邀请码。".into()
+                };
+                Ok(self.prompt(&format!("{note}\n{NAME}"), id))
             }
             "invite" => {
                 let Some(code) = invite_value(raw, origin) else {
@@ -217,16 +334,21 @@ impl Buttons<'_> {
                     }
                     Err(other) => return Err(other),
                 }
-                match invites::validate(conn, &hash).await {
-                    Ok(()) => (),
+                let duration = match invites::preview(conn, &hash).await {
+                    Ok(days) => days
+                        .map(|d| format!("{d} 天"))
+                        .unwrap_or_else(|| "长期有效".into()),
                     Err(JoinError::Store(other)) => return Err(other),
                     Err(_) => {
                         return Ok(self.prompt("邀请码无效、已失效或已用完。请核对后重试。", id));
                     }
-                }
+                };
                 sqlx::query("UPDATE telegram_registrations SET invite_hash=$1,stage='username',expires_at=now()+interval '15 minutes' WHERE flow_id=$2")
                     .bind(hash.as_slice()).bind(id).execute(conn).await?;
-                Ok(self.prompt(&format!("邀请码已验证。\n{NAME}"), id))
+                Ok(self.prompt(
+                    &format!("邀请码可用，会员期限为 {duration}。完成注册后才消耗。\n\n{NAME}"),
+                    id,
+                ))
             }
             "username" => {
                 if !(6..=128).contains(&raw.chars().count())
@@ -265,7 +387,9 @@ impl Buttons<'_> {
             "password" => {
                 Ok(self.prompt("请点上一条消息里的链接设置密码。不要把密码发进聊天。", id))
             }
-            _ => Ok(home("请在本站登录或注册时输入绑定码。不要把密码发进聊天。")),
+            _ => Ok(home(
+                "请在网站绑定页或注册页输入绑定码。不要把密码发进聊天。",
+            )),
         }
     }
 }

@@ -117,11 +117,11 @@ printf '%s\n' "$admin_password" | docker compose run --rm -T admin bootstrap-use
 unset admin_password
 ```
 
-使用创建时设置的账号和密码登录。管理员可在运营工作台按角色组生成邀请码、设定使用限额，并在「邮件与模板」中开启注册邮箱验证。`api-secrets` 卷会保留未用邀请码的复制密钥，也用于派生[极验人机验证](../../docs/accounts.md#极验人机验证)的加密密钥，请与数据库配套备份。忘记管理员密码时，运行 `docker compose run --rm -T admin account-reset admin` 签发一次性密码恢复码，再在登录页选择「使用恢复码重设密码」，输入至少 9 个字符的新密码。[账号与邀请说明](../../docs/accounts.md)
+使用创建时设置的账号和密码登录。管理员可在「成员管理 → [邀请码与续期码](../../docs/accounts.md#邀请码与续期码)」按角色组生成邀请码、为已有读者发放续期码、设定每码次数和兑换截止时间，并在「邮件与模板」中开启注册邮箱验证。`api-secrets` 卷会保留邀请码和续期码的复制密钥，也用于派生[极验人机验证](../../docs/accounts.md#极验人机验证)的加密密钥，请与数据库配套备份。忘记管理员密码时，运行 `docker compose run --rm -T admin account-reset admin` 签发一次性密码恢复码，再在登录页选择「使用恢复码重设密码」，输入至少 9 个字符的新密码。[账号与邀请说明](../../docs/accounts.md)
 
 ## Telegram 注册与绑定
 
-在「管理后台 → 站点管理 → Telegram 绑定」验证专用机器人令牌。默认关闭，确认开启后才会冻结未绑定读者。Compose 使用持久的 API 密钥卷派生独立加密密钥，长轮询无需映射新端口。详见[注册、绑定和恢复](../../docs/telegram.md)。
+在「管理后台 → 站点管理 → Telegram 机器人」验证专用机器人令牌。默认关闭，可先启动自愿绑定。确认强制范围后才会限制相应未绑定读者。Compose 使用持久的 API 密钥卷派生独立加密密钥，长轮询无需映射新端口。详见[注册、绑定和恢复](../../docs/telegram.md)。
 
 ## 放入第一本书
 
@@ -220,6 +220,8 @@ AB_APP_PORT=8444
 | 更新 main 分支 | 完成停机备份后，在原项目目录执行 `git pull --ff-only && bash deploy/docker/pull-image.sh && docker compose up -d` |
 
 如果 `.env` 显式固定了 `AUDNEXT_IMAGE`，请同步更新镜像版本，例如 `ghcr.io/hicocos/audnext:v0.2.2`。升级后执行 `docker compose ps -a`，核对迁移任务已成功退出，API、worker 和入口服务均已就绪。
+
+使用包含[0071 迁移](../README.md#升级到-0071)的版本时，保留 `api-secrets` 卷，使用同一镜像更新所有服务。Compose 自动迁移原 Telegram 续期码并更新数据库授权。
 
 从 `v0.2.1` 升级到 `v0.2.2` 时，Compose 自动将数据库从 `0064` 升至 `0069` 并更新授权。非空的旧播放队列会复制为「待听」书单。详见[逐版迁移说明](../README.md#升级到-0069)。需要回退时，请一起还原升级前的[备份](backup.md)和对应镜像。
 

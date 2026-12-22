@@ -12,6 +12,9 @@ pub(super) struct Event {
 
 impl Event {
     pub(super) fn parse(update: &Value, settings: &Settings) -> Option<Self> {
+        if !settings.enabled {
+            return None;
+        }
         let changed = update.get("chat_member")?;
         let date = changed["date"].as_i64()?;
         if date < settings.enabled_at?.timestamp() || date > Utc::now().timestamp() + 60 {
@@ -52,6 +55,7 @@ pub(super) fn retry<'a>(buttons: &Buttons<'_>, input: Input<'a>) -> Input<'a> {
         return input;
     };
     match buttons.decode(raw) {
+        Some(data) if data.starts_with("join:invite:") => Input::Invitation(&data[12..]),
         Some("join:home") => Input::Start,
         Some("join:register" | "register") => Input::Register,
         Some("join:bind" | "bind") => Input::Bind,
@@ -62,7 +66,7 @@ pub(super) fn retry<'a>(buttons: &Buttons<'_>, input: Input<'a>) -> Input<'a> {
 impl Poll<'_> {
     pub(super) async fn check_member(&self, state: &mut State, chat: i64) -> Check {
         let policy = self.settings.community();
-        if !policy.active() {
+        if !self.settings.enabled || !policy.active() {
             return Check::default();
         }
         if let Some(at) = state.probe_after
@@ -93,26 +97,41 @@ impl Poll<'_> {
         checked: Check,
         effect: &Effect,
     ) -> Result<Value, pg::Error> {
-        // Opting out of reminders is safe even when access is suspended.
+        // Withdrawing consent remains possible during a community hold.
+        // Never replay another action or accept an unsigned callback here.
         if let (Some(user), Some(flow)) = (effect.user, effect.flow) {
+            use pg::telegram::Preference;
             let scoped = Buttons {
                 scope: Some(flow),
                 ..*buttons
             };
-            if matches!(input, Input::Text("退订" | "退订提醒"))
-                || matches!(input,Input::Callback(raw) if scoped.decode(raw)==Some("unsubscribe"))
-            {
-                pg::telegram::subscription(conn, user, flow, false).await?;
-                return Ok(cards::card("已退订到期提醒。", vec![]));
+            let action = match input {
+                Input::Command(action, _) => Some(action),
+                Input::Callback(raw) => scoped.decode(raw),
+                _ => None,
+            };
+            let choice = match action {
+                Some("unsubscribe") => Some((
+                    Preference::Expiry {
+                        enabled: false,
+                        series: false,
+                    },
+                    "已退订到期提醒。",
+                )),
+                Some("news_off") => Some((Preference::Announcements(false), "已退订站点通知。")),
+                Some("board_off") => Some((Preference::Leaderboard(false), "已退出匿名积分榜。")),
+                Some("auto_off") => Some((Preference::AutoRenew(None), "已关闭到期自动续期。")),
+                _ => None,
+            };
+            if let Some((choice, confirmation)) = choice {
+                choice.apply(conn, user, flow).await?;
+                return Ok(cards::card(confirmation, vec![]));
             }
         }
-        Ok(self.settings.community().card(
-            buttons,
-            checked,
-            input,
-            effect.missing != 0,
-            effect.deadline,
-        ))
+        Ok(self
+            .settings
+            .community()
+            .card(buttons, checked, input, effect))
     }
 
     pub(super) async fn event(
@@ -132,7 +151,7 @@ impl Poll<'_> {
                 "UPDATE telegram_registrations SET community_next_at=now(),
                  community_delete_at=CASE WHEN community_missing<>$3 THEN community_delete_at END,
                  community_missing=CASE WHEN community_missing=3 THEN (3-$3)::smallint ELSE community_missing END
-                 WHERE bot_id=$1 AND chat_id=$2 AND user_id IS NOT NULL
+                 WHERE bot_id=$1 AND chat_id=$2 AND user_id IS NOT NULL AND telegram_binding_required(user_id)
                    AND date_trunc('second',coalesce(community_checked_at,registered_at))<=to_timestamp($4)",
             )
             .bind(self.binding.bot)
@@ -179,10 +198,14 @@ impl Poll<'_> {
         {
             let mut buttons = self.bound_buttons(flow, chat)?;
             buttons.scope = None;
-            let card = policy.card(&buttons, check, Input::Start, true, effect.deadline);
+            let card = policy.card(&buttons, check, Input::Start, effect);
             state.pace(chat).await;
-            self.send(state, chat, None, card, Some(flow), Kind::Suspension)
-                .await?;
+            let kind = if effect.grace_until.is_some() {
+                Kind::Grace
+            } else {
+                Kind::Suspension
+            };
+            self.send(state, chat, None, card, Some(flow), kind).await?;
         }
         Ok(())
     }
@@ -193,8 +216,16 @@ impl Poll<'_> {
         chat: i64,
         flow: Uuid,
     ) -> Result<bool, Error> {
-        if !self.settings.community().active() {
+        if !self.settings.enabled || !self.settings.community().active() {
             return Ok(true);
+        }
+        if self.settings.new_users_only {
+            let mut conn = self.runtime.pg().acquire().await?;
+            let exempt:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM telegram_registrations WHERE flow_id=$1 AND chat_id=$2 AND user_id IS NOT NULL AND NOT telegram_binding_required(user_id))")
+                .bind(flow).bind(chat).fetch_one(&mut *conn).await.map_err(pg::Error::from)?;
+            if exempt {
+                return Ok(true);
+            }
         }
         self.probe(state, chat, flow, false).await
     }
@@ -237,7 +268,7 @@ impl Poll<'_> {
             "SELECT b.flow_id,b.chat_id,coalesce(b.community_delete_at<=statement_timestamp(),false)
              FROM telegram_registrations b JOIN users u USING(user_id)
              WHERE b.bot_id=$1 AND b.community_next_at<=statement_timestamp() AND u.disabled_at IS NULL
-               AND u.erased_at IS NULL AND NOT u.is_operator
+               AND u.erased_at IS NULL AND NOT u.is_operator AND telegram_binding_required(u.user_id)
              ORDER BY b.community_next_at,b.flow_id LIMIT 5")
              .bind(self.binding.bot).fetch_all(&mut *conn).await.map_err(pg::Error::from)?;
         drop(conn);

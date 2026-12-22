@@ -34,6 +34,8 @@ pub(super) struct Policy {
     pub channel: Option<Room>,
     pub group: Option<Room>,
     pub delete_after_days: Option<i32>,
+    #[serde(default)]
+    pub grace_hours: i32,
     pub notify: bool,
 }
 
@@ -44,6 +46,7 @@ impl Default for Policy {
             channel: None,
             group: None,
             delete_after_days: None,
+            grace_hours: 0,
             notify: false,
         }
     }
@@ -177,13 +180,14 @@ impl Policy {
         buttons: &Buttons<'_>,
         check: Check,
         input: Input<'_>,
-        frozen: bool,
-        deadline: Option<DateTime<Utc>>,
+        effect: &Effect,
     ) -> Value {
         let mut text = self.prompt.clone();
-        if frozen {
+        if let Some(until) = effect.grace_until {
+            text.push_str(&format!("\n\n机器人自助已暂停，网站暂可使用。请在 {}（北京时间）前重新加入，逾期复查仍未加入将冻结网站账号。",menu::local_time(until)));
+        } else if effect.missing != 0 {
             text.push_str("\n\n网站账号已冻结。重新加入并通过检查后，用原账号重新登录即可恢复。");
-            if let Some(when) = deadline {
+            if let Some(when) = effect.deadline {
                 text.push_str(&format!(
                     "\n请在 {}（北京时间）前恢复，逾期仍未加入将删除账号和个人数据。",
                     menu::local_time(when)
@@ -216,7 +220,12 @@ impl Policy {
         } else {
             "\n\n如需审核，请等管理员批准后再检查。"
         });
+        let invite;
         let retry = match input {
+            Input::Invitation(code) => {
+                invite = format!("join:invite:{code}");
+                &invite
+            }
             Input::Register | Input::Callback("register") => "join:register",
             Input::Bind | Input::Callback("bind") => "join:bind",
             _ => "join:home",

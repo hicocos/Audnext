@@ -14,6 +14,7 @@ struct BindingState {
     community_verified_at: Option<DateTime<Utc>>,
     community_frozen_at: Option<DateTime<Utc>>,
     community_delete_at: Option<DateTime<Utc>>,
+    community_grace_until: Option<DateTime<Utc>>,
     now: DateTime<Utc>,
 }
 
@@ -37,6 +38,7 @@ pub(in crate::http::telegram) struct Effect {
     pub user: Option<Uuid>,
     pub missing: i16,
     pub deadline: Option<DateTime<Utc>>,
+    pub grace_until: Option<DateTime<Utc>>,
     pub suspended: bool,
     pub restored: bool,
     pub verified: bool,
@@ -49,10 +51,12 @@ pub(in crate::http::telegram) async fn reset(
     // A change in required identities cancels every old deletion timer.
     // Keep a prior hold until the first new check, unless enforcement is off.
     sqlx::query("UPDATE telegram_registrations SET community_verified_at=NULL,community_checked_at=NULL,
-        community_next_at=CASE WHEN $1 THEN now() END,community_failed_at=NULL,
-        community_missing=CASE WHEN $1 THEN community_missing ELSE 0 END,
-        community_frozen_at=CASE WHEN $1 THEN community_frozen_at END,community_delete_at=NULL
-        WHERE user_id IS NOT NULL AND ($1 OR community_next_at IS NOT NULL OR community_frozen_at IS NOT NULL)")
+        community_next_at=CASE WHEN $1 AND telegram_binding_required(user_id) THEN now() END,community_failed_at=NULL,
+        community_missing=CASE WHEN $1 AND telegram_binding_required(user_id) AND community_frozen_at IS NOT NULL THEN community_missing ELSE 0 END,
+        community_frozen_at=CASE WHEN $1 AND telegram_binding_required(user_id) THEN community_frozen_at END,
+        community_grace_until=NULL,community_delete_at=NULL
+        WHERE user_id IS NOT NULL AND NOT EXISTS(SELECT FROM telegram_operators o WHERE o.flow_id=telegram_registrations.flow_id)
+          AND ($1 OR community_next_at IS NOT NULL OR community_frozen_at IS NOT NULL)")
         .bind(active).execute(conn).await?;
     Ok(())
 }
@@ -69,9 +73,9 @@ pub(in crate::http::telegram) async fn apply(
     }
     let current: Option<BindingState> = sqlx::query_as(
         "SELECT b.user_id,b.flow_id,b.registered_at,b.community_checked_at,b.community_verified_at,
-            b.community_frozen_at,b.community_delete_at,b.community_missing,clock_timestamp() AS now
+            b.community_grace_until,b.community_frozen_at,b.community_delete_at,b.community_missing,clock_timestamp() AS now
          FROM telegram_registrations b JOIN users u USING(user_id)
-         WHERE b.bot_id=$1 AND b.chat_id=$2 AND NOT u.is_operator
+         WHERE b.bot_id=$1 AND b.chat_id=$2 AND NOT u.is_operator AND telegram_binding_required(u.user_id)
            AND u.erased_at IS NULL AND u.disabled_at IS NULL FOR NO KEY UPDATE OF u",
     )
     .bind(settings.bot_id)
@@ -87,6 +91,7 @@ pub(in crate::http::telegram) async fn apply(
         verified: row.community_verified_at.is_some(),
         missing: row.community_missing,
         deadline: row.community_delete_at,
+        grace_until: row.community_grace_until,
         ..Effect::default()
     };
     let result = match observation {
@@ -134,8 +139,19 @@ pub(in crate::http::telegram) async fn apply(
     if result.passed() {
         sqlx::query("UPDATE telegram_registrations SET community_verified_at=$2,community_checked_at=$2,
             community_next_at=$2::timestamptz+interval '10 minutes',community_failed_at=NULL,community_missing=0,
-            community_frozen_at=NULL,community_delete_at=NULL WHERE flow_id=$1")
+            community_frozen_at=NULL,community_delete_at=NULL,community_grace_until=NULL WHERE flow_id=$1")
           .bind(row.flow_id).bind(row.now).execute(&mut *conn).await?;
+        if row.community_grace_until.is_some() {
+            effect.grace_until = None;
+            accounts::audit(
+                conn,
+                Some(row.user_id),
+                None,
+                "telegram_grace_cancelled",
+                json!({}),
+            )
+            .await?;
+        }
         if was_frozen {
             effect.restored = true;
             effect.deadline = None;
@@ -150,6 +166,48 @@ pub(in crate::http::telegram) async fn apply(
         }
         return Ok(effect);
     }
+
+    // A verified reader may keep website access for a limited period.
+    // Repeated interactions cannot postpone the original deadline. Freeze
+    // only after a fresh complete check, never due to a timeout or old event.
+    let event = matches!(observation, Observation::Departed { .. });
+    if !was_frozen
+        && row.community_verified_at.is_some()
+        && (policy.grace_hours > 0 || row.community_grace_until.is_some())
+    {
+        let until = row
+            .community_grace_until
+            .unwrap_or_else(|| row.now + chrono::Duration::hours(i64::from(policy.grace_hours)));
+        if until > row.now || failed || event {
+            effect.grace_until = Some(until);
+            let next = if event {
+                row.now
+            } else if failed {
+                row.now
+                    + chrono::Duration::seconds(i64::from(result.retry_after.unwrap_or(60).max(30)))
+            } else {
+                until.min(row.now + chrono::Duration::minutes(3))
+            };
+            sqlx::query("UPDATE telegram_registrations SET community_checked_at=$2,community_next_at=$3,
+                community_failed_at=CASE WHEN $6 THEN clock_timestamp() END,community_missing=$4,community_grace_until=$5
+                WHERE flow_id=$1")
+                .bind(row.flow_id).bind(row.now).bind(next).bind(result.missing).bind(until).bind(failed)
+                .execute(&mut *conn).await?;
+            if row.community_grace_until.is_none() {
+                effect.suspended = true;
+                accounts::audit(
+                    conn,
+                    Some(row.user_id),
+                    None,
+                    "telegram_grace_started",
+                    json!({"grace_until":until}),
+                )
+                .await?;
+            }
+            return Ok(effect);
+        }
+    }
+    effect.grace_until = None;
 
     // Never start a deletion countdown merely because an existing user had
     // not yet joined when the operator first switched this requirement on.
@@ -174,7 +232,6 @@ pub(in crate::http::telegram) async fn apply(
     };
     effect.deadline = deadline;
     let review = matches!(observation, Observation::Review { due: true, .. });
-    let event = matches!(observation, Observation::Departed { .. });
     let next = if failed {
         row.now + chrono::Duration::seconds(result.retry_after.unwrap_or(60).max(30).into())
     } else if event {
@@ -184,13 +241,21 @@ pub(in crate::http::telegram) async fn apply(
         deadline.map_or(normal, |date| date.min(normal))
     };
     sqlx::query("UPDATE telegram_registrations SET community_checked_at=$2,community_next_at=$3,
-                community_failed_at=CASE WHEN $7 THEN clock_timestamp() END,community_missing=$4,community_frozen_at=$5,community_delete_at=$6
+                community_failed_at=CASE WHEN $7 THEN clock_timestamp() END,community_missing=$4,community_frozen_at=$5,community_delete_at=$6,community_grace_until=NULL
                 WHERE flow_id=$1")
         .bind(row.flow_id).bind(row.now).bind(next).bind(result.missing).bind(start).bind(deadline).bind(failed)
         .execute(&mut *conn).await?;
     if !was_frozen {
         effect.suspended = true;
         accounts::invalidate(conn, row.user_id, None).await?;
+        sqlx::query("DELETE FROM telegram_inputs WHERE flow_id=$1")
+            .bind(row.flow_id)
+            .execute(&mut *conn)
+            .await?;
+        sqlx::query("DELETE FROM account_tokens WHERE telegram_flow=$1")
+            .bind(row.flow_id)
+            .execute(&mut *conn)
+            .await?;
         sqlx::query("DELETE FROM telegram_renewals WHERE flow_id=$1")
             .bind(row.flow_id)
             .execute(&mut *conn)

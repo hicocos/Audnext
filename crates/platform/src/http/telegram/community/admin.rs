@@ -40,6 +40,8 @@ struct Input {
     notify: bool,
     delete_after_days: Option<i32>,
     #[serde(default)]
+    grace_hours: i32,
+    #[serde(default)]
     confirm_freeze: bool,
     #[serde(default)]
     confirm_delete: bool,
@@ -230,6 +232,7 @@ async fn normalized(
 ) -> Result<Policy, Problem> {
     old.expect(input.revision)?;
     if !menu::clean(&input.prompt, 240, true)
+        || !(0..=720).contains(&input.grace_hours)
         || input
             .delete_after_days
             .is_some_and(|n| !(1..=90).contains(&n))
@@ -250,6 +253,7 @@ async fn normalized(
         group,
         prompt: input.prompt.clone(),
         delete_after_days: input.delete_after_days,
+        grace_hours: input.grace_hours,
         notify: input.notify,
     };
     if !policy.active() && (policy.delete_after_days.is_some() || policy.notify) {
@@ -321,7 +325,8 @@ async fn change(api: Api, request: Request, check_all: bool) -> Result<Json<Valu
         return Ok(Json(json!({"community":policy})));
     }
     let changed = old.community().ids() != policy.ids();
-    if changed && policy.active() && !input.confirm_freeze {
+    let grace_changed = old.community().grace_hours != policy.grace_hours;
+    if (changed || grace_changed) && policy.active() && !input.confirm_freeze {
         return Err(Problem::Domain(
             StatusCode::CONFLICT,
             "TELEGRAM_COMMUNITY_CONFIRM",
@@ -340,6 +345,7 @@ async fn change(api: Api, request: Request, check_all: bool) -> Result<Json<Valu
     }
     let mut conn = api.runtime.pg().acquire().await?;
     let mut tx = conn.begin().await.map_err(pg::Error::from)?;
+    settings::lock_revision(&mut tx, input.revision).await?;
     lock_admin_write(&api, &mut tx, &headers, &actor).await?;
     let write = sqlx::query(
         "UPDATE telegram_settings SET community=$1,revision=revision+1,
@@ -374,6 +380,17 @@ async fn change(api: Api, request: Request, check_all: bool) -> Result<Json<Valu
         .await
         .map_err(pg::Error::from)?;
     }
+    if !changed && grace_changed {
+        // Recheck at the new deadline. Never convert a timer into a freeze
+        // without another definitive Telegram response.
+        sqlx::query("UPDATE telegram_registrations SET community_grace_until=clock_timestamp()+make_interval(hours=>$1),
+            community_next_at=now() WHERE community_grace_until IS NOT NULL")
+            .bind(policy.grace_hours).execute(&mut *tx).await.map_err(pg::Error::from)?;
+    }
+    sqlx::query("DELETE FROM telegram_inputs")
+        .execute(&mut *tx)
+        .await
+        .map_err(pg::Error::from)?;
     sqlx::query("DELETE FROM telegram_renewals")
         .execute(&mut *tx)
         .await
@@ -388,7 +405,7 @@ async fn change(api: Api, request: Request, check_all: bool) -> Result<Json<Valu
         Some(actor.user_id),
         "telegram_community_configured",
         json!({"channel":policy.ids()[0].is_some(),"group":policy.ids()[1].is_some(),
-        "delete_after_days":policy.delete_after_days,"notify":policy.notify}),
+        "delete_after_days":policy.delete_after_days,"grace_hours":policy.grace_hours,"notify":policy.notify}),
     )
     .await?;
     tx.commit().await.map_err(pg::Error::from)?;

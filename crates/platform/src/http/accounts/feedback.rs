@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     http::{RequestId, books::present},
-    pg::{notifications, reader_email},
+    pg::{notifications, requests},
 };
 use axum::extract::Extension;
 use sqlx::PgConnection;
@@ -150,6 +150,7 @@ impl Source {
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 enum Category {
+    Request,
     Playback,
     Metadata,
     Dispute,
@@ -160,6 +161,7 @@ enum Category {
 impl Category {
     fn name(&self) -> &'static str {
         match self {
+            Self::Request => "request",
             Self::Playback => "playback",
             Self::Metadata => "metadata",
             Self::Dispute => "dispute",
@@ -212,6 +214,34 @@ async fn create(
     let (mut conn, principal, _) = api.authenticate(&headers, true, false).await?;
     let mut tx = conn.begin().await.map_err(pg::Error::from)?;
     api.lock_write(&mut tx, &headers, &principal).await?;
+    if matches!(input.category, Category::Request) {
+        if input.item_id.is_some() || input.source != Source::Personal {
+            return Err(Problem::InvalidFields);
+        }
+        let id = requests::create(&mut tx, principal.user_id, &input.message, "personal")
+            .await
+            .map_err(|err| match err {
+                pg::Error::Reused => Problem::Domain(
+                    StatusCode::CONFLICT,
+                    "REQUEST_DUPLICATE",
+                    "这本书已有待处理工单，请查看原工单",
+                ),
+                pg::Error::Capacity => Problem::Domain(
+                    StatusCode::CONFLICT,
+                    "REQUEST_LIMIT",
+                    "每人最多同时保留 3 张待处理的求书工单",
+                ),
+                pg::Error::Conflict => Problem::Domain(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "REQUEST_INVALID",
+                    "首行书名不超过 200 字，整张工单不超过 1200 字",
+                ),
+                other => other.into(),
+            })?;
+        let result = own(&mut tx, principal.user_id, id).await?;
+        tx.commit().await.map_err(pg::Error::from)?;
+        return Ok((StatusCode::CREATED, Json(result)));
+    }
     let count: i64 = sqlx::query_scalar("SELECT count(*) FROM feedback WHERE user_id=$1 AND created_at>statement_timestamp()-interval '1 day'")
         .bind(principal.user_id).fetch_one(&mut *tx).await.map_err(pg::Error::from)?;
     if count >= 10 {
@@ -379,18 +409,11 @@ async fn review(
     let (mut conn, principal) = admin(&api, &headers, true).await?;
     let mut tx = conn.begin().await.map_err(pg::Error::from)?;
     super::lock_admin_write(&api, &mut tx, &headers, &principal).await?;
-    let (user, previous, old_status, old_job, old_reply): (Uuid, i64, String, Option<Uuid>, Option<String>) = sqlx::query_as(
-        "SELECT user_id,revision,status,job_id,reply FROM feedback WHERE feedback_id=$1 FOR NO KEY UPDATE",
-    )
-    .bind(feedback)
-    .fetch_optional(&mut *tx)
-    .await
-    .map_err(pg::Error::from)?
-    .ok_or(Problem::Missing)?;
-    if previous != review.revision {
-        return Err(Problem::Revision(previous));
+    let previous = requests::lock(&mut tx, feedback).await?;
+    if previous.revision != review.revision {
+        return Err(Problem::Revision(previous.revision));
     }
-    let job_id = review.job_id.unwrap_or(old_job);
+    let job_id = review.job_id.unwrap_or(previous.job_id);
     if let Some(job) = job_id {
         let usable: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT FROM feedback f JOIN catalog_items i USING(item_id)
@@ -408,45 +431,18 @@ async fn review(
             return Err(Problem::Missing);
         }
     }
-    let state = review.status.name();
-    let revision: i64 = sqlx::query_scalar(
-        "UPDATE feedback SET revision=revision+1,status=$2,reply=coalesce($3,reply),
-            job_id=$4,updated_at=clock_timestamp()
-         WHERE feedback_id=$1 RETURNING revision",
-    )
-    .bind(feedback)
-    .bind(state)
-    .bind(reply)
-    .bind(job_id)
-    .fetch_one(&mut *tx)
-    .await
-    .map_err(pg::Error::from)?;
-    if reply.is_some() || state != old_status {
-        let notice = sqlx::query_scalar(
-            "INSERT INTO feedback_notifications(feedback_id,user_id,feedback_revision,status)
-             VALUES($1,$2,$3,$4) RETURNING notification_id",
-        )
-        .bind(feedback)
-        .bind(user)
-        .bind(revision)
-        .bind(state)
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(pg::Error::from)?;
-        if api.runtime.notification_relay().is_some() {
-            notifications::enqueue(&mut tx, notice).await?;
-        }
-        if reply.is_some() && reply != old_reply.as_deref() {
-            reader_email::enqueue_feedback(&mut tx, user, notice).await?;
-        }
-    }
-    store::audit(
+    requests::review(
         &mut tx,
-        None,
-        Some(principal.user_id),
-        "feedback_reviewed",
-        json!({"feedback_id":feedback,"previous_status":old_status,"status":state,
-            "revision":revision,"previous_job_id":old_job,"job_id":job_id,"request_id":request_id}),
+        previous,
+        requests::Review {
+            id: feedback,
+            actor: principal.user_id,
+            status: review.status.name(),
+            reply,
+            job: job_id,
+            request_id,
+            relay: api.runtime.notification_relay().is_some(),
+        },
     )
     .await?;
     let result = admin_row(&mut tx, feedback, principal.user_id).await?;

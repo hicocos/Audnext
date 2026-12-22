@@ -312,6 +312,29 @@ SELECT to_regclass('public.telegram_renewals') IS NOT NULL AS have_tg_menu \gset
 GRANT UPDATE (menu) ON telegram_settings TO :"api_role";
 GRANT UPDATE (expiry_opt_in,reminded_for) ON telegram_registrations TO :"api_role";
 GRANT SELECT,INSERT,DELETE ON telegram_renewals,telegram_quizzes TO :"api_role";
+SELECT to_regclass('public.telegram_inputs') IS NOT NULL AS have_telegram_portal \gset
+\if :have_telegram_portal
+GRANT UPDATE (running,new_users_only) ON telegram_settings TO :"api_role";
+GRANT UPDATE (community_grace_until) ON telegram_registrations TO :"api_role";
+GRANT SELECT,INSERT,DELETE ON telegram_required_users TO :"api_role";
+GRANT EXECUTE ON FUNCTION telegram_binding_required(uuid) TO :"api_role";
+GRANT UPDATE (leaderboard,announcements,auto_renew_limit,auto_renew_after,expiry_series) ON telegram_registrations TO :"api_role";
+GRANT SELECT,INSERT,DELETE ON telegram_inputs,telegram_pair_codes,telegram_operators TO :"api_role";
+GRANT SELECT,INSERT ON telegram_referrals TO :"api_role";
+SELECT to_regclass('public.renewal_codes') IS NOT NULL AS have_membership_codes \gset
+\if :have_membership_codes
+GRANT UPDATE (disabled_at,removed_at,revision) ON invitations TO :"api_role";
+GRANT SELECT,INSERT,UPDATE (uses,redeemed_at,revoked_at,disabled_at,removed_at,revision) ON renewal_codes TO :"api_role";
+GRANT SELECT,INSERT ON renewal_redemptions TO :"api_role";
+GRANT SELECT,INSERT,DELETE ON renewal_previews TO :"api_role";
+GRANT SELECT ON membership_codes TO :"api_role";
+\else
+GRANT SELECT,INSERT,UPDATE (redeemed_at,revoked_at) ON telegram_vouchers TO :"api_role";
+\endif
+GRANT SELECT,INSERT,DELETE,UPDATE (confirmed_at) ON telegram_broadcasts TO :"api_role";
+GRANT SELECT,INSERT,DELETE,UPDATE (attempts,due_at,state,error_code) ON telegram_outbox TO :"api_role";
+REVOKE ALL ON FUNCTION revoke_telegram_credentials() FROM PUBLIC, :"api_role", :"worker_role";
+\endif
 SELECT to_regprocedure('public.erase_departed_telegram_reader(uuid,bigint,timestamptz)') IS NOT NULL AS have_community \gset
 \if :have_community
 GRANT UPDATE (community) ON telegram_settings TO :"api_role";

@@ -1,6 +1,7 @@
 use super::*;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 pub(super) struct Buttons<'a> {
+    pub relay: bool,
     pub key: &'a Key,
     pub revision: i64,
     pub binding: Binding,
@@ -73,12 +74,12 @@ impl Buttons<'_> {
         let display = format!("{}-{}-{}", &code[..4], &code[4..8], &code[8..]);
         card(
             format!(
-                "绑定码  {display}\n\n已有账号用原密码和绑定码登录，无需邀请码。新账号按网站规则注册。\n\n绑定码 10 分钟内有效。请勿转发或在聊天中发送密码。"
+                "绑定码  {display}\n\n复制绑定码，打开绑定页，核对网站账号后输入网站密码和绑定码。已登录可直接绑定，无需退出或填写邀请码。\n\n10 分钟内有效。请勿转发绑定码，密码只在网站填写。"
             ),
             vec![
                 vec![
                     json!({"text":"复制绑定码","copy_text":{"text":code}}),
-                    link("前往网站", format!("{origin}/app/#tg-bind")),
+                    link("前往绑定页", format!("{origin}/app/#tg-bind")),
                 ],
                 vec![self.cancel(id)],
             ],

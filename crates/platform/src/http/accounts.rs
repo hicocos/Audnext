@@ -26,6 +26,7 @@ use crate::pg::{
 
 mod audit;
 mod avatar;
+mod codes;
 pub(super) use avatar::jpeg_response;
 mod directories;
 mod email;
@@ -37,6 +38,7 @@ mod mail_templates;
 mod membership;
 mod operations;
 mod plugins;
+mod renewal;
 mod smtp;
 
 const MIN_NEW_PASSWORD_CHARS: usize = 12;
@@ -47,6 +49,7 @@ pub(super) fn routes() -> Router<Api> {
         .route("/api/v1/site", get(site))
         .route("/api/v1/auth/setup", post(setup))
         .merge(invites::routes())
+        .merge(codes::routes())
         .merge(avatar::routes())
         .merge(entity_avatars::routes())
         .route("/api/v1/auth/recover", post(recover))
@@ -65,6 +68,7 @@ pub(super) fn routes() -> Router<Api> {
         .merge(feedback::routes())
         .merge(mail_templates::routes())
         .merge(membership::routes())
+        .merge(renewal::routes())
         .merge(operations::routes())
         .merge(plugins::routes())
         .merge(smtp::routes())
@@ -154,7 +158,9 @@ async fn site(State(api): State<Api>) -> Result<Json<Value>, Problem> {
         registration_email_required: bool,
         initialized: bool,
         telegram_bot: Option<String>,
+        telegram_service: Option<String>,
         telegram_registration: bool,
+        book_requests: bool,
         #[sqlx(flatten)]
         geetest: super::geetest::Settings,
     }
@@ -166,7 +172,9 @@ async fn site(State(api): State<Api>) -> Result<Json<Value>, Problem> {
         "SELECT r.version,r.name,r.announcement,r.help,r.contact,r.registration,r.maintenance,
                 EXISTS (SELECT FROM administrator_initialization) AS initialized,
                 r.scanner_parse_subtitle,r.default_group_id,s.registration_email_required,
+                t.running AND coalesce((t.menu#>>'{services,requests}')::boolean,true) AS book_requests,
                 CASE WHEN t.enabled THEN t.username END AS telegram_bot,
+                CASE WHEN t.running THEN t.username END AS telegram_service,
                 r.registration<>'closed' AND NOT r.maintenance AND NOT EXISTS (
                     SELECT FROM jsonb_array_elements(t.menu->'buttons') b
                     WHERE b->>'id'='register' AND b->>'enabled'='false'
@@ -181,9 +189,15 @@ async fn site(State(api): State<Api>) -> Result<Json<Value>, Problem> {
     site["setup_required"] = json!(api.web_setup && !settings.initialized);
     site["track_favorites"] = json!(true);
     site["collection_tracks"] = json!(true);
+    if settings.book_requests {
+        site["book_requests"] = json!(true);
+    }
+    if let Some(bot) = settings.telegram_service {
+        site["telegram_service"] = json!(bot);
+        site["telegram_registration"] = json!(settings.telegram_registration);
+    }
     if let Some(bot) = settings.telegram_bot {
         site["telegram_bot"] = json!(bot);
-        site["telegram_registration"] = json!(settings.telegram_registration);
     }
     super::media_access::site(&mut conn, &mut site).await?;
     site["registration_email_required"] = json!(settings.registration_email_required);
@@ -645,10 +659,11 @@ async fn users(
             'telegram_frozen',NOT telegram_access_allowed(u.user_id)
          ) || COALESCE((SELECT jsonb_build_object(
               'telegram_missing',b.community_missing,
+              'telegram_grace_until',b.community_grace_until,
               'telegram_frozen_at',b.community_frozen_at,
               'telegram_delete_at',b.community_delete_at,
               'telegram_check_failed',b.community_failed_at IS NOT NULL)
-            FROM telegram_registrations b WHERE b.user_id=u.user_id AND b.community_frozen_at IS NOT NULL),
+            FROM telegram_registrations b WHERE b.user_id=u.user_id AND b.community_missing<>0),
             '{}'::jsonb)
          ELSE '{}'::jsonb END ||
          CASE WHEN $4 THEN jsonb_build_object(
@@ -685,7 +700,7 @@ async fn users(
              WHEN 'telegramBlocked' THEN NOT u.is_operator AND u.disabled_at IS NULL AND NOT telegram_access_allowed(u.user_id)
                AND NOT EXISTS (SELECT FROM telegram_registrations b WHERE b.user_id=u.user_id)
              WHEN 'telegramCommunity' THEN NOT u.is_operator AND u.disabled_at IS NULL
-               AND EXISTS (SELECT FROM telegram_registrations b WHERE b.user_id=u.user_id AND b.community_frozen_at IS NOT NULL)
+               AND EXISTS (SELECT FROM telegram_registrations b WHERE b.user_id=u.user_id AND b.community_missing<>0)
              WHEN 'noRead' THEN NOT EXISTS (SELECT FROM library_grants g WHERE g.user_id=u.user_id AND g.can_read)
              ELSE true END
          ORDER BY user_id LIMIT 50",
@@ -723,7 +738,8 @@ async fn user_state(
         // check again before making this binding eligible for a new timer.
         sqlx::query(
             "UPDATE telegram_registrations SET community_next_at=clock_timestamp(),
-             community_verified_at=NULL,community_delete_at=NULL,community_failed_at=NULL
+             community_verified_at=NULL,community_delete_at=NULL,community_failed_at=NULL,community_grace_until=NULL,
+             community_missing=CASE WHEN community_frozen_at IS NULL THEN 0 ELSE community_missing END
              WHERE user_id=$1 AND community_next_at IS NOT NULL",
         )
         .bind(user)

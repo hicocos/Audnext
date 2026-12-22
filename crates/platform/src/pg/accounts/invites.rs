@@ -1,5 +1,6 @@
 pub(crate) mod verification;
 
+use chrono::{DateTime, Utc};
 use ring::hmac;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -8,6 +9,7 @@ use uuid::Uuid;
 
 use super::{Error, Rules, audit, groups, identity};
 use crate::pg::reader_email;
+use groups::Enrollment;
 
 // Keep every transaction and response small regardless of the total requested.
 pub(crate) const PAGE: i64 = 200;
@@ -21,11 +23,37 @@ pub(crate) struct Issue {
     pub group_id: Option<Uuid>,
     pub group_revision: Option<i64>,
     pub membership_days: Option<i32>,
+    pub kind: String,
+    #[serde(default = "one")]
+    pub max_uses: i32,
+    #[serde(default = "one")]
+    pub per_user_limit: i32,
+    pub designated_username: Option<String>,
+    #[serde(skip)]
+    pub target_user_id: Option<Uuid>,
+    pub redeem_until: Option<DateTime<Utc>>,
+}
+fn one() -> i32 {
+    1
 }
 
 impl Issue {
     pub fn valid(&self) -> bool {
-        self.quantity > 0
+        (1..=9_007_199_254_740_991).contains(&self.quantity)
+            && (1..=10_000).contains(&self.max_uses)
+            && (1..=self.max_uses).contains(&self.per_user_limit)
+            && match self.kind.as_str() {
+                "renewal" => self.group_id.is_none(),
+                "invite" => {
+                    self.per_user_limit == 1
+                        && (self.designated_username.is_none()
+                            || (self.quantity == 1 && self.max_uses == 1))
+                }
+                _ => false,
+            }
+            && self.designated_username.as_ref().is_none_or(|s| {
+                (1..=128).contains(&s.chars().count()) && !s.chars().any(char::is_control)
+            })
             && self.note.chars().count() <= 64
             && !self.note.chars().any(char::is_control)
             && self.group_id.is_some() == self.group_revision.is_some()
@@ -83,11 +111,17 @@ pub(crate) async fn issue(
     mut input: Issue,
     key: &hmac::Key,
 ) -> Result<Progress, Error> {
-    let group = match input.group_id {
-        Some(id) => id,
-        None => groups::default_group(conn).await?,
-    };
-    input.group_id = Some(group);
+    if input.kind == "invite" {
+        if input.group_id.is_none() {
+            input.group_id = Some(groups::default_group(conn).await?);
+        }
+    } else if let Some(name) = input.designated_username.take() {
+        let account = identity::account(conn, &name)
+            .await?
+            .filter(|a| a.active && !a.is_operator)
+            .ok_or(Error::Missing)?;
+        input.target_user_id = Some(account.user_id);
+    }
     if let Some(previous) = batch(conn, id).await? {
         return if previous.created_by == actor && previous.issue == input && !previous.cancelled {
             Ok(previous.progress())
@@ -95,12 +129,40 @@ pub(crate) async fn issue(
             Err(Error::Reused)
         };
     }
-    groups::require_reader_group(conn, group, input.group_revision).await?;
+    if let Some(group) = input.group_id {
+        groups::require_reader_group(
+            conn,
+            group,
+            Enrollment::Invitation {
+                revision: input.group_revision,
+            },
+        )
+        .await?;
+    }
+    if let Some(target) = input.target_user_id {
+        let renewable: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT FROM users WHERE user_id=$1 AND NOT is_operator
+                AND disabled_at IS NULL AND erased_at IS NULL
+                AND membership_expires_at+interval '168 hours'>clock_timestamp())",
+        )
+        .bind(target)
+        .fetch_one(&mut *conn)
+        .await?;
+        if !renewable {
+            return Err(Error::Missing);
+        }
+    }
+    if input.redeem_until.is_some_and(|t| t <= Utc::now()) {
+        return Err(Error::Conflict);
+    }
     let inserted = sqlx::query(
-        "INSERT INTO invite_batches(batch_id,created_by,note,quantity,group_id,group_revision,membership_days)
-         VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT DO NOTHING"
+        "INSERT INTO invite_batches(batch_id,created_by,note,quantity,group_id,group_revision,membership_days,
+          kind,max_uses,per_user_limit,designated_username,target_user_id,redeem_until)
+         VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) ON CONFLICT DO NOTHING"
     ).bind(id).bind(actor).bind(&input.note).bind(input.quantity)
         .bind(input.group_id).bind(input.group_revision).bind(input.membership_days)
+        .bind(&input.kind).bind(input.max_uses).bind(input.per_user_limit)
+        .bind(&input.designated_username).bind(input.target_user_id).bind(input.redeem_until)
         .execute(&mut *conn).await?;
     if inserted.rows_affected() != 1 {
         return Err(Error::Reused);
@@ -140,7 +202,8 @@ pub(crate) async fn resume(
     // Same lock order as group edits. A change to rights also cancels
     // incomplete batches, even when every previously issued code was used.
     if let Some(group) = current.issue.group_id {
-        groups::require_reader_group(conn, group, None).await?;
+        groups::require_reader_group(conn, group, Enrollment::Invitation { revision: None })
+            .await?;
     }
     append(conn, current, key).await
 }
@@ -151,6 +214,9 @@ async fn append(
     key: &hmac::Key,
 ) -> Result<Progress, Error> {
     let input = &batch.issue;
+    if input.redeem_until.is_some_and(|t| t <= Utc::now()) {
+        return Err(Error::Conflict);
+    }
     let count = PAGE.min(input.quantity - batch.generated);
     let first = batch.generated + 1;
     batch.generated = sqlx::query_scalar(
@@ -164,19 +230,39 @@ async fn append(
     .await?
     .ok_or(Error::Conflict)?;
     let ids: Vec<_> = (0..count).map(|_| Uuid::new_v4()).collect();
+    let renewal = input.kind == "renewal";
     let digests: Vec<Vec<u8>> = ids
         .iter()
-        .map(|&id| identity::digest(&identity::invitation_code(key, id)).to_vec())
-        .collect();
-    sqlx::query(
-        "INSERT INTO invitations (invite_id,token_hash,created_by,batch_id,position,library_id,group_id,membership_days,can_download,max_uses)
-         SELECT id,digest,$3,$4,$5::bigint+(ordinal-1),$6,$7,$8,false,1
-         FROM unnest($1::uuid[],$2::bytea[]) WITH ORDINALITY AS code(id,digest,ordinal)"
-    ).bind(&ids).bind(&digests).bind(batch.created_by).bind(batch.batch_id).bind(first)
-        .bind(batch.library_id).bind(input.group_id).bind(input.membership_days).execute(&mut *conn).await?;
-    audit(conn, None, Some(batch.created_by), "invite_created", json!({
-        "batch_id":batch.batch_id,"quantity":count,"first":first,"invite_ids":ids,
-        "library_id":batch.library_id,"group_id":input.group_id,"membership_days":input.membership_days
+        .map(|&id| {
+            if renewal {
+                identity::renewal_digest(&identity::renewal_code(key, id))
+                    .map(|d| d.to_vec())
+                    .ok_or(Error::Schema)
+            } else {
+                Ok(identity::digest(&identity::invitation_code(key, id)).to_vec())
+            }
+        })
+        .collect::<Result<_, _>>()?;
+    if renewal {
+        sqlx::query(
+            "INSERT INTO renewal_codes(voucher_id,token_hash,created_by,batch_id,position,days,max_uses,expires_at)
+             SELECT id,digest,$3,$4,$5::bigint+(ordinal-1),$6,$7,$8
+             FROM unnest($1::uuid[],$2::bytea[]) WITH ORDINALITY AS code(id,digest,ordinal)"
+        ).bind(&ids).bind(&digests).bind(batch.created_by).bind(batch.batch_id).bind(first)
+            .bind(input.membership_days).bind(input.max_uses).bind(input.redeem_until).execute(&mut *conn).await?;
+    } else {
+        sqlx::query(
+            "INSERT INTO invitations (invite_id,token_hash,created_by,batch_id,position,library_id,group_id,membership_days,can_download,max_uses,legacy_until)
+             SELECT id,digest,$3,$4,$5::bigint+(ordinal-1),$6,$7,$8,false,$9,$10
+             FROM unnest($1::uuid[],$2::bytea[]) WITH ORDINALITY AS code(id,digest,ordinal)"
+        ).bind(&ids).bind(&digests).bind(batch.created_by).bind(batch.batch_id).bind(first)
+            .bind(batch.library_id).bind(input.group_id).bind(input.membership_days).bind(input.max_uses)
+            .bind(input.redeem_until).execute(&mut *conn).await?;
+    }
+    audit(conn,None,Some(batch.created_by),if renewal{"renewal_codes_created"}else{"invite_created"},json!({
+        "batch_id":batch.batch_id,"quantity":count,"first":first,"code_ids":ids,
+        "library_id":batch.library_id,"group_id":input.group_id,"membership_days":input.membership_days,
+        "max_uses":input.max_uses,"per_user_limit":input.per_user_limit,"redeem_until":input.redeem_until
     })).await?;
     if let Some(group) = input.group_id {
         groups::touch(conn, group).await?;
@@ -191,6 +277,7 @@ pub(crate) enum JoinError {
     Invalid,
     Revoked,
     Used,
+    Designated,
     NameTaken,
     EmailRequired,
     EmailInvalid,
@@ -247,16 +334,37 @@ async fn grant(conn: &mut PgConnection, digest: &[u8]) -> Result<Grant, JoinErro
 }
 
 pub(crate) async fn validate(conn: &mut PgConnection, digest: &[u8]) -> Result<(), JoinError> {
-    let site = super::rules(conn).await?;
-    registration(&site, true)?;
-    grant(conn, digest).await?;
-    Ok(())
+    preview(conn, digest).await.map(|_| ())
 }
 
-async fn redeem(conn: &mut PgConnection, digest: &[u8]) -> Result<Grant, JoinError> {
+pub(crate) async fn preview(
+    conn: &mut PgConnection,
+    digest: &[u8],
+) -> Result<Option<i32>, JoinError> {
+    let site = super::rules(conn).await?;
+    registration(&site, true)?;
+    Ok(grant(conn, digest).await?.membership_days)
+}
+
+async fn redeem(
+    conn: &mut PgConnection,
+    digest: &[u8],
+    username: &str,
+) -> Result<Grant, JoinError> {
     let entry = grant(conn, digest).await?;
+    let allowed: bool = sqlx::query_scalar(
+        "SELECT designated_username IS NULL OR designated_username COLLATE library_name_order=$2
+           FROM invite_batches WHERE batch_id=$1 AND kind='invite'",
+    )
+    .bind(entry.batch_id)
+    .bind(username)
+    .fetch_one(&mut *conn)
+    .await?;
+    if !allowed {
+        return Err(JoinError::Designated);
+    }
     if let Some(group) = entry.group_id {
-        groups::require_reader_group(conn, group, None)
+        groups::require_reader_group(conn, group, Enrollment::Invitation { revision: None })
             .await
             .map_err(|err| match err {
                 Error::Forbidden | Error::Missing => JoinError::Revoked,
@@ -264,8 +372,8 @@ async fn redeem(conn: &mut PgConnection, digest: &[u8]) -> Result<Grant, JoinErr
             })?;
     }
     let result = sqlx::query(
-        "UPDATE invitations SET uses=uses+1 WHERE invite_id=$1 AND uses<max_uses
-           AND revoked_at IS NULL AND (legacy_until IS NULL OR legacy_until>clock_timestamp())",
+        "UPDATE invitations SET uses=uses+1, revision=revision+1 WHERE invite_id=$1 AND uses<max_uses
+           AND disabled_at IS NULL AND revoked_at IS NULL AND (legacy_until IS NULL OR legacy_until>clock_timestamp())",
     )
     .bind(entry.invite_id)
     .execute(&mut *conn)
@@ -310,7 +418,7 @@ pub(crate) async fn join(
         return Err(JoinError::EmailDisabled);
     }
     let (invite_id, batch_id, library, group, membership_days) = if let Some(code) = invite {
-        let grant = redeem(&mut tx, code).await?;
+        let grant = redeem(&mut tx, code, username).await?;
         (
             Some(grant.invite_id),
             Some(grant.batch_id),
@@ -319,7 +427,12 @@ pub(crate) async fn join(
             grant.membership_days,
         )
     } else {
-        groups::require_reader_group(&mut tx, site.default_group_id, None).await?;
+        groups::require_reader_group(
+            &mut tx,
+            site.default_group_id,
+            Enrollment::RegistrationDefault,
+        )
+        .await?;
         (None, None, None, Some(site.default_group_id), None)
     };
     let user = identity::create_user(&mut tx, username, hash, false)
@@ -371,8 +484,56 @@ pub(crate) async fn join(
     if let Some(draft) = pending {
         crate::pg::telegram::finish(&mut tx, &draft, user, true).await?;
     }
+    if let Some(invite) = invite_id {
+        reward_referral(&mut tx, invite, user).await?;
+    }
     tx.commit().await?;
     Ok(user)
+}
+
+// Only the successful, single-use registration transaction can settle its
+// referral. Never turn a missing/ineligible inviter into a failed registration.
+async fn reward_referral(conn: &mut PgConnection, invite: Uuid, reader: Uuid) -> Result<(), Error> {
+    use super::membership::{self, ApplyError, Change, Operation};
+    let row: Option<(Uuid, i32)> = sqlx::query_as(
+        "SELECT r.referrer,r.reward FROM telegram_referrals r JOIN users u ON u.user_id=r.referrer
+         WHERE r.invite_id=$1 AND r.referrer<>$2 AND r.reward>0 AND NOT u.is_operator
+          AND u.disabled_at IS NULL AND u.erased_at IS NULL AND telegram_access_allowed(u.user_id)
+          AND (u.membership_expires_at IS NULL OR u.membership_expires_at>clock_timestamp())
+          AND EXISTS (SELECT FROM telegram_registrations b WHERE b.user_id=$2)",
+    )
+    .bind(invite)
+    .bind(reader)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some((user, reward)) = row else {
+        return Ok(());
+    };
+    let op = Operation {
+        user,
+        actor: user,
+        key: invite,
+        request_id: None,
+        change: Change::Adjust {
+            delta: i64::from(reward),
+            reason: "好友邀请注册奖励".into(),
+        },
+    };
+    match membership::apply(conn, op, None).await {
+        Ok(_) => {
+            sqlx::query(
+                "INSERT INTO telegram_outbox(flow_id,kind,referral_id)
+                 SELECT b.flow_id,'referral',$2 FROM telegram_registrations b JOIN telegram_settings t USING(bot_id)
+                 WHERE t.running AND b.user_id=$1 ON CONFLICT DO NOTHING"
+            ).bind(user).bind(invite).execute(conn).await?;
+            Ok(())
+        }
+        Err(
+            ApplyError::Disabled | ApplyError::BalanceLimit | ApplyError::Store(Error::Conflict),
+        ) => Ok(()),
+        Err(ApplyError::Store(err)) => Err(err),
+        Err(_) => Err(Error::Schema),
+    }
 }
 
 #[cfg(test)]

@@ -264,7 +264,7 @@ http {
             proxy_pass http://@API_UPSTREAM@;
         }
 
-        location ~ ^/api/v1/auth/(login|setup|invite|join|telegram|recover|membership-points|renew-membership)$ {
+        location ~ ^/api/v1/auth/(login|setup|invite|join|telegram|recover|membership-points|renew-membership|renewal-code/(preview|confirm))$ {
             proxy_read_timeout 11s;
             limit_req zone=ab_login burst=@LOGIN_BURST@ nodelay;
             limit_conn ab_edge @HTTP_CONNECTIONS@;
@@ -334,17 +334,11 @@ http {
             proxy_pass http://@API_UPSTREAM@;
         }
 
-        location = /api/v1/admin/telegram/menu {
-            limit_conn ab_edge @HTTP_CONNECTIONS@;
-            client_body_buffer_size 24k;
-            client_max_body_size 24k;
-            proxy_request_buffering off;
-            proxy_pass http://@API_UPSTREAM@;
-        }
-
+        # Inherit the server's request budget. UTF-8 menus and broadcast
+        # previews can exceed 4 KiB. Keep credentials out of temporary files.
         location ~ ^/api/v1/admin/telegram(?:/|$) {
             limit_conn ab_edge @HTTP_CONNECTIONS@;
-            client_max_body_size 4096;
+            client_body_buffer_size 32k;
             proxy_request_buffering off;
             proxy_read_timeout 18s;
             proxy_pass http://@API_UPSTREAM@;

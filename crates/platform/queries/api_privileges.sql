@@ -1,5 +1,23 @@
 -- Check the application grants without taking write locks or changing data.
 SELECT has_table_privilege('public.users', 'SELECT')
+   AND (SELECT bool_and(has_table_privilege('public.'||t,'SELECT') AND has_table_privilege('public.'||t,'INSERT'))
+        FROM unnest(ARRAY['telegram_inputs','telegram_pair_codes','telegram_operators','telegram_referrals','telegram_required_users',
+                          'renewal_codes','telegram_broadcasts','telegram_outbox']) t)
+   AND has_column_privilege('public.telegram_settings','running','UPDATE')
+   AND has_column_privilege('public.telegram_registrations','auto_renew_limit','UPDATE')
+   AND has_column_privilege('public.telegram_outbox','state','UPDATE')
+   AND has_column_privilege('public.renewal_codes','redeemed_at','UPDATE')
+   AND has_column_privilege('public.renewal_codes','uses','UPDATE')
+   AND has_column_privilege('public.invitations','disabled_at','UPDATE')
+   AND has_column_privilege('public.invitations','revision','UPDATE')
+   AND has_table_privilege('public.membership_codes','SELECT')
+   AND has_table_privilege('public.renewal_previews','SELECT') AND has_table_privilege('public.renewal_previews','DELETE')
+   AND has_table_privilege('public.renewal_previews','INSERT')
+   AND has_table_privilege('public.renewal_redemptions','INSERT') AND has_table_privilege('public.renewal_redemptions','SELECT')
+   AND NOT has_table_privilege('public.renewal_redemptions','UPDATE,DELETE')
+   AND has_column_privilege('public.telegram_broadcasts','confirmed_at','UPDATE')
+   AND has_function_privilege('public.telegram_binding_required(uuid)','EXECUTE')
+   AND NOT has_function_privilege('public.revoke_telegram_credentials()','EXECUTE')
    AND has_table_privilege('public.administrator_initialization','SELECT')
    AND NOT has_table_privilege('public.administrator_initialization','DELETE')
    AND NOT has_table_privilege('public.administrator_initialization','TRUNCATE')
@@ -19,7 +37,7 @@ SELECT has_table_privilege('public.users', 'SELECT')
                           'expires_at','user_id','registered_at','created_here','notify_after','notify_attempts',
                           'expiry_opt_in','reminded_for','community_verified_at','community_checked_at',
                           'community_next_at','community_failed_at','community_missing','community_frozen_at',
-                          'community_delete_at']) c)
+                          'community_delete_at','community_grace_until','leaderboard','announcements','auto_renew_after','expiry_series']) c)
    AND has_column_privilege('public.telegram_settings','community','UPDATE')
    AND has_function_privilege('public.erase_departed_telegram_reader(uuid,bigint,timestamptz)','EXECUTE')
    AND has_table_privilege('public.telegram_renewals','SELECT')
@@ -32,7 +50,7 @@ SELECT has_table_privilege('public.users', 'SELECT')
    AND NOT has_any_column_privilege('public.telegram_quizzes','UPDATE')
    AND has_table_privilege('public.telegram_settings', 'SELECT')
    AND (SELECT bool_and(has_column_privilege('public.telegram_settings', c, 'UPDATE'))
-        FROM unnest(ARRAY['enabled','revision','menu','owner_id','chat_id','bot_id','username','token_ciphertext',
+        FROM unnest(ARRAY['enabled','new_users_only','revision','menu','owner_id','chat_id','bot_id','username','token_ciphertext',
             'enabled_at','test_after','poller','lease_until','next_update','last_poll_at','last_update_at',
             'last_command_at','last_sent_at','last_failure_at','last_error','retry_at','commands','sent']) c)
    AND has_function_privilege('public.telegram_access_allowed(uuid)','EXECUTE')

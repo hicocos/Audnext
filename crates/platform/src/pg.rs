@@ -7,6 +7,7 @@ pub(crate) mod operations;
 pub mod playback;
 pub(crate) mod plugins;
 pub(crate) mod reader_email;
+pub(crate) mod requests;
 pub(crate) mod telegram;
 pub(crate) mod transfers;
 

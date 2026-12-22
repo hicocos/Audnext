@@ -251,6 +251,25 @@ impl Client {
         menu: &menu::Menu,
     ) -> Result<(), Failure> {
         body["chat_id"] = json!(chat);
+        let photo = body.as_object_mut().and_then(|obj| obj.remove("photo"));
+        if let Some(photo) = photo.filter(|_| {
+            edit.is_none()
+                && body["text"]
+                    .as_str()
+                    .is_some_and(|s| s.encode_utf16().count() <= 1024)
+        }) {
+            let mut picture = json!({"photo":photo,"caption":body["text"],"chat_id":chat,
+                "reply_markup":body["reply_markup"],"protect_content":true});
+            loop {
+                match self.request(token, "sendPhoto", picture.clone()).await {
+                    Ok(_) => return Ok(()),
+                    Err(err) if err.code == "button" && plain_buttons(&mut picture, menu) => (),
+                    // A definitive image rejection is safe to retry as text.
+                    Err(err) if matches!(err.code, "rejected" | "button") => break,
+                    Err(err) => return Err(err),
+                }
+            }
+        }
         body["link_preview_options"] = json!({"is_disabled":true});
         if let Some(message) = edit {
             body["message_id"] = json!(message);
@@ -277,11 +296,73 @@ impl Client {
         }
     }
 
-    pub async fn menu(&self, token: &str, chat: i64) -> Result<(), Failure> {
-        self.request(token,"setMyCommands",json!({
-            "scope":{"type":"chat","chat_id":chat},
-            "commands":[{"command":"start","description":"打开主菜单"},{"command":"bind","description":"获取绑定码"}]
-        })).await.map(|_|())
+    pub async fn menu(
+        &self,
+        token: &str,
+        chat: i64,
+        menu: &menu::Menu,
+        audience: ChatMenu,
+    ) -> Result<(), Failure> {
+        let commands = audience.commands(menu);
+        self.request(
+            token,
+            "setMyCommands",
+            json!({
+                "scope":{"type":"chat","chat_id":chat},"commands":commands
+            }),
+        )
+        .await
+        .map(|_| ())
+    }
+}
+
+/// Commands are scoped to a private chat, never published as global defaults.
+/// Authorization is checked again when a command is actually received.
+#[derive(Clone, Copy)]
+pub(super) enum ChatMenu {
+    Guest,
+    Member,
+    Operator,
+}
+
+impl ChatMenu {
+    pub(super) fn commands(self, menu: &menu::Menu) -> Vec<Value> {
+        let s = &menu.services;
+        let mut commands = vec![json!({"command":"start","description":"返回首页"})];
+        let mut add = |enabled: bool, command: &str, description: &str| {
+            if enabled {
+                commands.push(json!({"command":command,"description":description}));
+            }
+        };
+        match self {
+            Self::Member => {
+                use menu::Feature;
+                add(menu.on(Feature::Account), "me", "我的账号");
+                add(menu.on(Feature::Checkin), "checkin", "每日签到");
+                add(s.search, "search", "搜索有声书");
+                add(s.recent, "recent", "最近收听");
+                add(s.library, "library", "我的书库");
+                add(s.requests, "request", "求有声书");
+                add(s.requests, "requests", "我的工单");
+                add(s.points, "points", "我的积分");
+                add(menu.on(Feature::Renew), "redeem_points", "积分续期");
+                add(s.vouchers, "renew", "使用续期码");
+                add(s.referrals, "referral", "好友邀请");
+                add(s.leaderboard, "leaderboard", "匿名积分榜");
+                add(s.password_reset, "reset_password", "重置登录密码");
+            }
+            Self::Guest => {
+                add(true, "bind", "绑定已有账号");
+                add(menu.on(menu::Feature::Register), "register", "创建账户");
+            }
+            Self::Operator => {
+                add(s.ticket_admin && s.requests, "admin", "工单管理");
+                add(s.ticket_admin && s.requests, "admin_requests", "待处理工单");
+            }
+        }
+        add(true, "help", "使用帮助");
+        add(true, "cancel", "取消当前操作");
+        commands
     }
 }
 

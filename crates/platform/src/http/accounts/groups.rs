@@ -61,6 +61,7 @@ struct Edit {
     #[serde(default)]
     description: String,
     grants: Vec<Rights>,
+    limits: Option<Limits>,
 }
 
 async fn create(
@@ -91,6 +92,10 @@ async fn save(api: Api, target: Option<Uuid>, request: Request) -> Result<Json<V
         || name.chars().any(char::is_control)
         || description.chars().count() > 256
         || description.contains('\0')
+        || edit
+            .limits
+            .as_ref()
+            .is_some_and(|v| !v.valid() || (target.is_none() && v.revision != 1))
         || edit.grants.len() > 256
         || edit
             .grants
@@ -109,6 +114,7 @@ async fn save(api: Api, target: Option<Uuid>, request: Request) -> Result<Json<V
         name,
         description,
         &edit.grants,
+        edit.limits,
     )
     .await
     .map_err(|e| match e {

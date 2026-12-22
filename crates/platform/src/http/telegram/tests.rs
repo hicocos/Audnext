@@ -40,6 +40,7 @@ fn token_and_buttons_are_bound_to_the_site_account_and_recipient() {
     assert_ne!(cipher, key.seal(who, token).unwrap());
     assert_eq!(key.open(who, &cipher).as_deref(), Some(token));
     let buttons = Buttons {
+        relay: false,
         key: &key,
         revision: 7,
         binding: who,
@@ -139,6 +140,7 @@ fn menus_require_safe_defaults_and_single_binding_across_customizations() {
 fn keyboards_and_rendered_templates_are_scoped_to_the_reader() {
     let key = Key::new(&[1; 32]).unwrap();
     let buttons = Buttons {
+        relay: false,
         key: &key,
         revision: 9,
         binding: binding(),
@@ -200,3 +202,83 @@ fn keyboards_and_rendered_templates_are_scoped_to_the_reader() {
         "未开放"
     );
 }
+
+#[test]
+fn legacy_menus_commands_and_modern_service_controls() {
+    use commands::{Input, parse};
+    let mut before = json!(menu::Menu::default());
+    before.as_object_mut().unwrap().remove("services");
+    let upgraded: menu::Menu = serde_json::from_value(before).unwrap();
+    assert!(upgraded.valid());
+    assert!(
+        !upgraded.services.password_reset
+            && !upgraded.services.ticket_admin
+            && !upgraded.services.referrals
+            && !upgraded.services.auto_renew
+    );
+    for (raw, want) in [
+        ("/start bind_TG-abc", Input::Pair("TG-abc")),
+        ("/bind TG-abc", Input::Pair("TG-abc")),
+        ("/search@readerbot 三体", Input::Command("search", "三体")),
+        ("/start invite_bad", Input::Start),
+        ("退订通知", Input::Command("news_off", "")),
+        ("退订", Input::Command("unsubscribe", "")),
+        ("退出排行榜", Input::Command("board_off", "")),
+        ("关闭自动续期", Input::Command("auto_off", "")),
+        ("🎯 签到", Input::Command("checkin", "")),
+        ("👑 创建账户", Input::Register),
+        ("🏠 用户首页", Input::Start),
+        ("/admin_requests", Input::Command("queue", "")),
+        (
+            "/request 书名\n演播者",
+            Input::Command("request", "书名\n演播者"),
+        ),
+        ("/pay attacker", Input::Command("unknown", "")),
+    ] {
+        assert_eq!(parse(raw, "readerBot"), Some(want))
+    }
+    for image in [
+        "file:///etc/hosts",
+        "https://a:abc@example.org/",
+        "http://example.org/image.jpg",
+    ] {
+        let mut menu = menu::Menu::default();
+        menu.services.welcome_image = image.into();
+        assert!(!menu.valid());
+    }
+}
+
+#[test]
+fn private_command_menu_tracks_role_and_service_switches() {
+    use transport::ChatMenu;
+    let mut menu = menu::Menu::default();
+    menu.services.ticket_admin = true;
+    menu.services.search = false;
+    let names = |kind: ChatMenu, menu: &menu::Menu| {
+        kind.commands(menu)
+            .iter()
+            .map(|c| c["command"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    let guest = names(ChatMenu::Guest, &menu);
+    let member = names(ChatMenu::Member, &menu);
+    let operator = names(ChatMenu::Operator, &menu);
+    assert!(guest.iter().any(|c| c == "bind"));
+    assert!(!guest.iter().any(|c| c == "requests" || c == "admin"));
+    assert!(member.iter().any(|c| c == "request"));
+    assert!(
+        !member
+            .iter()
+            .any(|c| c == "search" || c == "admin_requests")
+    );
+    assert!(operator.iter().any(|c| c == "admin_requests"));
+    assert!(!operator.iter().any(|c| c == "checkin" || c == "bind"));
+    menu.services.requests = false;
+    assert!(
+        !names(ChatMenu::Operator, &menu)
+            .iter()
+            .any(|c| c.starts_with("admin"))
+    );
+}
+
+mod portal;

@@ -1,7 +1,10 @@
 //! Lease a single long poller across API replicas. Process each update in a
 //! short transaction, with no database connection held while contacting Telegram.
 mod checks;
-mod reminders;
+mod limits;
+mod outbox;
+pub(super) mod reminders;
+pub(super) mod renewals;
 use std::time::Instant;
 
 use super::*;
@@ -61,18 +64,21 @@ pub(crate) async fn run(
 struct State {
     revision: i64,
     chats: HashMap<i64, Instant>,
+    traffic: limits::Traffic,
     last_send: Option<Instant>,
     errors: u32,
     cleanup: Option<Instant>,
     reminders: Option<Instant>,
+    renewals: Option<Instant>,
+    deliveries_pending: bool,
     review_backlog: bool,
     probe_after: Option<Instant>,
 }
 
 enum Kind {
     Regular,
-    Reminder(chrono::DateTime<Utc>),
     Suspension,
+    Grace,
 }
 
 struct Poll<'a> {
@@ -93,7 +99,7 @@ async fn poll(
     let mut conn = runtime.pg().acquire().await?;
     let current: Option<Settings> = sqlx::query_as(
         "UPDATE telegram_settings s SET poller=$1,lease_until=now()+interval '45 seconds'
-         WHERE s.singleton AND s.enabled
+         WHERE s.singleton AND s.running
            AND (s.retry_at IS NULL OR s.retry_at<=now())
            AND (s.poller IS NULL OR s.poller=$1 OR s.lease_until<=now())
          RETURNING s.*",
@@ -110,7 +116,7 @@ async fn poll(
     if state.revision != settings.revision {
         *state = State {
             revision: settings.revision,
-            review_backlog: settings.community().active(),
+            review_backlog: settings.enabled && settings.community().active(),
             ..State::default()
         };
     }
@@ -161,7 +167,7 @@ impl From<Failure> for Error {
 struct Incoming<'a> {
     chat: i64,
     input: Input<'a>,
-    callback: Option<(&'a str, i64)>,
+    callback: Option<(&'a str, Option<i64>)>,
 }
 impl<'a> Incoming<'a> {
     fn parse(update: &'a Value, bot: i64, username: &str, enabled_at: i64) -> Option<Self> {
@@ -203,7 +209,7 @@ impl<'a> Incoming<'a> {
             Some(Self {
                 chat,
                 input: Input::Callback(data),
-                callback: Some((query, message)),
+                callback: Some((query, msg.get("photo").is_none().then_some(message))),
             })
         } else {
             if msg["date"].as_i64()? < enabled_at {
@@ -258,6 +264,18 @@ impl Poll<'_> {
                 .execute(&mut *conn)
                 .await
                 .map_err(pg::Error::from)?;
+            for statement in [
+                "DELETE FROM telegram_inputs WHERE valid_until<=now()",
+                "UPDATE telegram_outbox SET state='failed',error_code='unconfirmed' WHERE state='sending' AND due_at<=now()",
+                "DELETE FROM telegram_pair_codes WHERE expires_at<=now()",
+                "DELETE FROM telegram_outbox WHERE created_at<now()-interval '30 days'",
+                "DELETE FROM telegram_broadcasts WHERE created_at<now()-interval '30 days' OR (confirmed_at IS NULL AND created_at<now()-interval '10 minutes')",
+            ] {
+                sqlx::query(statement)
+                    .execute(&mut *conn)
+                    .await
+                    .map_err(pg::Error::from)?;
+            }
             state.cleanup = Some(Instant::now());
         }
         // Send confirmations only after the regular web transaction commits.
@@ -266,16 +284,44 @@ impl Poll<'_> {
                 break;
             }
         }
-        if self.settings.menu().on(menu::Feature::Remind)
+        let menu = self.settings.menu();
+        if menu.services.auto_renew
+            && menu.on(menu::Feature::Renew)
+            && state
+                .renewals
+                .is_none_or(|last| last.elapsed() >= Duration::from_secs(60))
+        {
+            for _ in 0..4 {
+                if !self.renew_due(state).await? {
+                    state.renewals = Some(Instant::now());
+                    break;
+                }
+            }
+        }
+        if menu.on(menu::Feature::Remind)
             && state
                 .reminders
                 .is_none_or(|last| last.elapsed() >= Duration::from_secs(60))
         {
-            for _ in 0..4 {
-                if !self.remind(state).await? {
-                    state.reminders = Some(Instant::now());
-                    break;
-                }
+            let mut conn = self.runtime.pg().acquire().await?;
+            if reminders::enqueue(
+                &mut conn,
+                self.binding.bot,
+                self.id,
+                self.settings.revision,
+                menu,
+            )
+            .await?
+                < 64
+            {
+                state.reminders = Some(Instant::now());
+            }
+        }
+        // Bound each batch so readers can still interact during a broadcast.
+        for _ in 0..4 {
+            state.deliveries_pending = self.dispatch(state).await?;
+            if !state.deliveries_pending {
+                break;
             }
         }
         // Telegram can reset update IDs after a week of inactivity.
@@ -284,10 +330,15 @@ impl Poll<'_> {
                 .last_update_at
                 .is_some_and(|at| Utc::now() - at < chrono::Duration::days(6))
         });
-        let policy = self.settings.community();
+        let enforce = self.settings.enabled && self.settings.community().active();
         let updates = self
             .client()
-            .updates(&self.token, offset, policy.active(), state.review_backlog)
+            .updates(
+                &self.token,
+                offset,
+                enforce,
+                state.review_backlog || state.deliveries_pending,
+            )
             .await?;
         self.heartbeat().await?;
         let mut ignored = None;
@@ -316,11 +367,40 @@ impl Poll<'_> {
                 continue;
             };
             let chat = incoming.chat;
+            let registration = matches!(incoming.input, Input::Register | Input::Invitation(_))
+                || matches!(incoming.input,Input::Callback(data)
+                    if data.split_once('.').is_some_and(|(_,action)|action=="register"||action.starts_with("again:")));
+            let decision = state.traffic.admit(chat, registration, Instant::now());
+            let limited = decision != limits::Decision::Allow;
+            let warning = if registration {
+                "注册操作过于频繁，请稍后重试。"
+            } else {
+                "操作过于频繁，请稍后重试。"
+            };
             if let Some((query, _)) = incoming.callback
-                && let Err(err) = self.client().answer(&self.token, query, None).await
+                && let Err(err) = self
+                    .client()
+                    .answer(&self.token, query, limited.then_some(warning))
+                    .await
                 && err.retry_after.is_some()
             {
                 return Err(err.into());
+            }
+            if limited {
+                ignored = offset;
+                if decision == limits::Decision::Warn && incoming.callback.is_none() {
+                    state.pace(chat).await;
+                    self.send(
+                        state,
+                        chat,
+                        None,
+                        cards::card(warning, vec![]),
+                        None,
+                        Kind::Regular,
+                    )
+                    .await?;
+                }
+                continue;
             }
             state.pace(chat).await;
             let (card, scope) = self.process(state, chat, incoming.input, id + 1).await?;
@@ -328,24 +408,21 @@ impl Poll<'_> {
             self.send(
                 state,
                 chat,
-                incoming.callback.map(|(_, msg)| msg),
+                incoming.callback.and_then(|(_, msg)| msg),
                 card,
                 scope,
                 Kind::Regular,
             )
             .await?;
-            if incoming.input == Input::Start
-                && let Err(err) = self.client().menu(&self.token, chat).await
-                && err.retry_after.is_some()
-            {
-                return Err(err.into());
+            if incoming.input == Input::Start {
+                self.commands(chat, scope).await?;
             }
         }
         if let Some(next) = ignored {
             let mut conn = self.runtime.pg().acquire().await?;
             self.advance(&mut conn, next, false).await?;
         }
-        if policy.active() {
+        if enforce {
             state.review_backlog = self.review(state).await?;
         }
         Ok(())
@@ -400,6 +477,60 @@ impl Poll<'_> {
         Ok(())
     }
 
+    async fn commands(&self, chat: i64, scope: Option<Uuid>) -> Result<(), Error> {
+        use transport::ChatMenu;
+        let audience = if let Some(flow) = scope {
+            let mut conn = self.runtime.pg().acquire().await?;
+            let status:Option<(bool,bool)>=sqlx::query_as(
+                "SELECT u.is_operator,o.flow_id IS NOT NULL FROM telegram_registrations b
+                 JOIN users u USING(user_id) LEFT JOIN telegram_operators o USING(flow_id)
+                 WHERE b.flow_id=$1 AND b.bot_id=$2 AND b.chat_id=$3 AND u.disabled_at IS NULL AND u.erased_at IS NULL"
+            ).bind(flow).bind(self.binding.bot).bind(chat).fetch_optional(&mut *conn).await.map_err(pg::Error::from)?;
+            match status {
+                Some((true, true)) => ChatMenu::Operator,
+                Some((false, _)) => ChatMenu::Member,
+                _ => ChatMenu::Guest,
+            }
+        } else {
+            ChatMenu::Guest
+        };
+        if let Err(err) = self
+            .client()
+            .menu(&self.token, chat, self.settings.menu(), audience)
+            .await
+            && err.retry_after.is_some()
+        {
+            return Err(err.into());
+        }
+        Ok(())
+    }
+
+    async fn exempt(
+        &self,
+        conn: &mut PgConnection,
+        chat: i64,
+        input: Input<'_>,
+    ) -> Result<bool, pg::Error> {
+        // A browser proof is checked again against the authenticated account
+        // (or new registration) before it can grant access. Never bypass a
+        // reader's actual membership check for a normal private-chat action.
+        if matches!(input, Input::Bind)
+            || (self.settings.new_users_only && matches!(input, Input::Pair(_)))
+        {
+            // The user may be an operator enrolling their own chat. Only a
+            // draft is allowed. Bound readers still need a live check.
+            return Ok(sqlx::query_scalar(
+                "SELECT NOT EXISTS(SELECT FROM telegram_registrations b
+                 WHERE b.bot_id=$1 AND b.chat_id=$2 AND b.user_id IS NOT NULL AND telegram_binding_required(b.user_id))"
+            ).bind(self.binding.bot).bind(chat).fetch_one(conn).await?);
+        }
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS(SELECT FROM telegram_registrations b JOIN users u USING(user_id)
+               WHERE b.bot_id=$1 AND b.chat_id=$2 AND (NOT telegram_binding_required(b.user_id)
+                 OR (u.is_operator AND EXISTS(SELECT FROM telegram_operators o WHERE o.flow_id=b.flow_id))))"
+        ).bind(self.binding.bot).bind(chat).fetch_one(conn).await?)
+    }
+
     async fn process(
         &self,
         state: &mut State,
@@ -409,6 +540,7 @@ impl Poll<'_> {
     ) -> Result<(Value, Option<Uuid>), Error> {
         let checked = self.check_member(state, chat).await;
         let mut buttons = Buttons {
+            relay: self.runtime.notification_relay().is_some(),
             scope: None,
             key: self
                 .runtime
@@ -434,7 +566,7 @@ impl Poll<'_> {
         )
         .await?;
         let input = checks::retry(&buttons, input);
-        if !checked.passed() {
+        if !checked.passed() && !self.exempt(&mut tx, chat, input).await? {
             let card = self
                 .blocked(&mut tx, &buttons, input, checked, &effect)
                 .await?;
@@ -479,7 +611,7 @@ impl Poll<'_> {
                 JOIN users u USING(user_id)
                 WHERE t.bot_id=$1 AND t.community_frozen_at IS NULL AND t.notify_after<=now() AND t.expires_at>now()
                   AND u.erased_at IS NULL AND u.disabled_at IS NULL
-                  AND EXISTS (SELECT FROM telegram_settings WHERE enabled AND poller=$2 AND revision=$3 AND lease_until>now())
+                  AND EXISTS (SELECT FROM telegram_settings WHERE running AND poller=$2 AND revision=$3 AND lease_until>now())
                 ORDER BY t.notify_after LIMIT 1 FOR UPDATE OF t SKIP LOCKED
              )
              UPDATE telegram_registrations t SET notify_attempts=t.notify_attempts+1,
@@ -518,6 +650,7 @@ impl Poll<'_> {
     }
     fn bound_buttons(&self, flow: Uuid, chat: i64) -> Result<Buttons<'_>, Error> {
         Ok(Buttons {
+            relay: self.runtime.notification_relay().is_some(),
             key: self
                 .runtime
                 .telegram()
@@ -542,26 +675,20 @@ impl Poll<'_> {
         scope: Option<Uuid>,
         kind: Kind,
     ) -> Result<(), Error> {
-        let reminder = match kind {
-            Kind::Reminder(at) => Some(at),
-            _ => None,
-        };
         let mut retry = true;
         loop {
             let mut conn = self.runtime.pg().acquire().await?;
             let active:bool=sqlx::query_scalar(
-                "SELECT EXISTS(SELECT FROM telegram_settings WHERE singleton AND enabled AND poller=$1
+                "SELECT EXISTS(SELECT FROM telegram_settings WHERE singleton AND running AND poller=$1
                   AND revision=$2 AND lease_until>now() AND ($3::uuid IS NULL OR EXISTS(
                     SELECT FROM telegram_registrations r JOIN users u USING(user_id)
                     WHERE r.flow_id=$3 AND r.chat_id=$4 AND r.bot_id=telegram_settings.bot_id
-                        AND u.disabled_at IS NULL AND u.erased_at IS NULL AND NOT u.is_operator
-                        AND (r.community_frozen_at IS NOT NULL)=$8
-                        AND ($5::timestamptz IS NULL OR
-                           (r.expiry_opt_in AND u.membership_expires_at=$5 AND $5>now()
-                            AND NOT (SELECT maintenance FROM site_rules)
-                            AND extract(hour FROM now() AT TIME ZONE 'Asia/Shanghai')::int BETWEEN $6 AND $7)))))"
-            ).bind(self.id).bind(self.settings.revision).bind(scope).bind(chat).bind(reminder)
-                .bind(self.settings.menu().hour).bind(self.settings.menu().end_hour-1).bind(matches!(kind,Kind::Suspension))
+                        AND u.disabled_at IS NULL AND u.erased_at IS NULL
+                        AND (NOT u.is_operator OR ($5 AND EXISTS (SELECT FROM telegram_operators o WHERE o.flow_id=r.flow_id)))
+                        AND (r.community_frozen_at IS NOT NULL)=$6 AND (r.community_grace_until IS NOT NULL)=$7)))"
+            ).bind(self.id).bind(self.settings.revision).bind(scope).bind(chat)
+                .bind(self.settings.menu().services.ticket_admin && matches!(kind,Kind::Regular))
+                .bind(matches!(kind,Kind::Suspension)).bind(matches!(kind,Kind::Grace))
                 .fetch_one(&mut *conn).await.map_err(pg::Error::from)?;
             drop(conn);
             if !active {
@@ -587,6 +714,10 @@ impl Poll<'_> {
                 Err(err) => return Err(err.into()),
             }
         }
+        self.record_sent(state, chat).await
+    }
+
+    async fn record_sent(&self, state: &mut State, chat: i64) -> Result<(), Error> {
         state.last_send = Some(Instant::now());
         state.chats.insert(chat, Instant::now());
         let mut conn = self.runtime.pg().acquire().await?;
@@ -594,5 +725,64 @@ impl Poll<'_> {
              WHERE singleton AND poller=$1 AND revision=$2")
             .bind(self.id).bind(self.settings.revision).execute(&mut *conn).await.map_err(pg::Error::from)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn commands_require_fresh_unforwarded_private_messages_from_the_chat_owner() {
+        let original = json!({"message":{
+            "from":{"id":17,"is_bot":false},"chat":{"id":17,"type":"private"},
+            "date":200,"message_id":1,"text":"/start"
+        }});
+        let parse = |data: &Value| Incoming::parse(data, 42, "reader_bot", 200).is_some();
+        assert!(parse(&original));
+        for (key, value) in [
+            ("date", json!(199)),
+            ("from", json!({"id":18,"is_bot":false})),
+            ("from", json!({"id":17,"is_bot":true})),
+            ("chat", json!({"id":17,"type":"group"})),
+            ("forward_origin", json!({"type":"user"})),
+            ("forward_from", json!({"id":17})),
+            ("via_bot", json!({"id":42})),
+            ("sender_chat", json!({"id":17})),
+            ("business_connection_id", json!("other")),
+            ("text", json!("/start@another_bot")),
+        ] {
+            let mut data = original.clone();
+            data["message"][key] = value;
+            assert!(!parse(&data), "accepted {key}");
+        }
+    }
+
+    #[test]
+    fn callbacks_require_the_bots_own_message_and_an_eligible_sender() {
+        let original = json!({"callback_query":{
+            "id":"query","data":"button","from":{"id":17,"is_bot":false},
+            "message":{"chat":{"id":17,"type":"private"},"message_id":9,"from":{"id":42,"is_bot":true}}
+        }});
+        let parse = |data: &Value| {
+            Incoming::parse(data, 42, "reader_bot", 200).map(|input| input.callback.unwrap().1)
+        };
+        assert_eq!(parse(&original), Some(Some(9)));
+        let mut photo = original.clone();
+        photo["callback_query"]["message"]["photo"] = json!([]);
+        assert_eq!(parse(&photo), Some(None));
+        for (path, value) in [
+            ("/from/id", json!(18)),
+            ("/message/from/id", json!(43)),
+            ("/message/from/is_bot", json!(false)),
+            ("/message/message_id", json!(0)),
+            ("/data", json!("x".repeat(65))),
+            ("/data", json!("")),
+            ("/id", json!("")),
+        ] {
+            let mut data = original.clone();
+            *data["callback_query"].pointer_mut(path).unwrap() = value;
+            assert_eq!(parse(&data), None, "accepted {path}");
+        }
     }
 }

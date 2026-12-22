@@ -31,7 +31,9 @@ pub(crate) async fn list(conn: &mut PgConnection, id: Option<Uuid>) -> Result<Ve
              'registration_default',g.group_id=(SELECT default_group_id FROM site_rules),
              'limits',(SELECT to_jsonb(q)-'group_id' FROM access_group_limits q WHERE q.group_id=g.group_id),
              'member_count',(SELECT count(*) FROM access_group_members m WHERE m.group_id=g.group_id),
-             'pending_invites',(SELECT count(*) FROM invite_state i WHERE i.group_id=g.group_id AND i.status='active'),
+             'pending_invites',(SELECT count(*) FROM invitations i WHERE i.group_id=g.group_id
+                AND i.revoked_at IS NULL AND i.uses<i.max_uses
+                AND (i.legacy_until IS NULL OR i.legacy_until>statement_timestamp())),
              'grants',(SELECT COALESCE(jsonb_agg(jsonb_build_object(
                 'library_id',r.library_id,'library_name',l.name,'read',r.can_read,'play',r.can_play,
                 'edit',r.can_edit,'manage',r.can_manage,'publish',r.can_publish,'download',r.can_download)
@@ -72,17 +74,36 @@ pub(crate) async fn share_new_library(conn: &mut PgConnection, library: Uuid) ->
     refresh(conn, &ids).await
 }
 
+/// An operator can explicitly invite readers into a limits-only group or
+/// a downloader group. Never grant library administration by invitation.
+/// Public registration and automatic referrals use the stricter default.
+pub(crate) enum Enrollment {
+    Invitation { revision: Option<i64> },
+    RegistrationDefault,
+}
+
 pub(crate) async fn require_reader_group(
     conn: &mut PgConnection,
     id: Uuid,
-    revision: Option<i64>,
+    enrollment: Enrollment,
 ) -> Result<(), Error> {
+    let (revision, invitation) = match enrollment {
+        Enrollment::Invitation { revision } => (revision, true),
+        Enrollment::RegistrationDefault => (None, false),
+    };
     // Check rights in a fresh statement after waiting on a concurrent editor.
     lock(conn, id, revision).await?;
-    let eligible:bool=sqlx::query_scalar(
-        "SELECT COALESCE((SELECT bool_and(can_read AND NOT (can_download OR can_manage OR can_edit OR can_publish))
-         FROM access_group_rights WHERE group_id=$1), is_default) FROM access_groups WHERE group_id=$1"
-    ).bind(id).fetch_one(conn).await?;
+    let eligible: bool = sqlx::query_scalar(
+        "SELECT COALESCE(
+            (SELECT bool_and(can_read AND NOT (can_manage OR can_edit OR can_publish)
+                              AND ($2 OR NOT can_download))
+             FROM access_group_rights WHERE group_id=$1), is_default OR $2)
+         FROM access_groups WHERE group_id=$1",
+    )
+    .bind(id)
+    .bind(invitation)
+    .fetch_one(conn)
+    .await?;
     if !eligible {
         return Err(Error::Forbidden);
     }
@@ -157,6 +178,7 @@ pub(crate) async fn save(
     name: &str,
     description: &str,
     rights: &[Rights],
+    limits: Option<Limits>,
 ) -> Result<Value, Error> {
     let libraries = rights.iter().map(|g| g.library_id).collect::<Vec<_>>();
     let count: i64 = sqlx::query_scalar("SELECT count(*) FROM libraries WHERE library_id=ANY($1)")
@@ -176,6 +198,20 @@ pub(crate) async fn save(
             && rights
                 .iter()
                 .any(|r| !r.read || r.download || r.manage || r.edit || r.publish)
+        {
+            return Err(Error::Forbidden);
+        }
+        // Existing browse-only grants may be retained by older installations.
+        // New built-in group assignments always include listening.
+        if old["is_default"] == true
+            && rights.iter().any(|right| {
+                !right.play
+                    && !old["grants"].as_array().is_some_and(|grants| {
+                        grants.iter().any(|grant| {
+                            grant["library_id"] == json!(right.library_id) && grant["play"] == false
+                        })
+                    })
+            })
         {
             return Err(Error::Forbidden);
         }
@@ -202,6 +238,11 @@ pub(crate) async fn save(
          SELECT $1,library_id,\"read\",play,download,edit,manage,publish
          FROM jsonb_to_recordset($2::jsonb) AS r(library_id uuid,\"read\" bool,play bool,download bool,edit bool,manage bool,publish bool)"
     ).bind(id).bind(json!(rights)).execute(&mut *conn).await?;
+    // Keep limits and grants in the caller's transaction. A stale limits
+    // revision must leave the old grants, invitations and members intact.
+    if let Some(limits) = limits {
+        change_limits(conn, actor, id, &limits).await?;
+    }
     let mut result = group(conn, id).await?;
     let mut revoked = 0;
     if old

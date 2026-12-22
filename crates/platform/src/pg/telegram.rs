@@ -34,6 +34,24 @@ pub(crate) async fn policy(conn: &mut PgConnection, lock: bool) -> Result<Option
     Ok(sqlx::query_scalar(sql).fetch_one(conn).await?)
 }
 
+pub(crate) async fn required(conn: &mut PgConnection, user: Uuid) -> Result<bool, Error> {
+    Ok(sqlx::query_scalar("SELECT telegram_binding_required($1)")
+        .bind(user)
+        .fetch_one(conn)
+        .await?)
+}
+
+// Supplying a proof opts into a binding in voluntary mode. Clients that
+// send no proof keep the original login/registration policy.
+pub(crate) async fn running_bot(conn: &mut PgConnection, lock: bool) -> Result<Option<i64>, Error> {
+    let sql = if lock {
+        "SELECT CASE WHEN running THEN bot_id END FROM telegram_settings WHERE singleton FOR SHARE"
+    } else {
+        "SELECT CASE WHEN running THEN bot_id END FROM telegram_settings WHERE singleton"
+    };
+    Ok(sqlx::query_scalar(sql).fetch_one(conn).await?)
+}
+
 pub(crate) async fn find(
     conn: &mut PgConnection,
     bot: i64,
@@ -73,7 +91,12 @@ pub(crate) async fn registration(
     username: Option<&str>,
     lock: bool,
 ) -> Result<Option<Draft>, Error> {
-    let (bot, proof) = match (policy(conn, lock).await?, proof) {
+    let bot = if proof.is_some() {
+        running_bot(conn, lock).await?
+    } else {
+        policy(conn, lock).await?
+    };
+    let (bot, proof) = match (bot, proof) {
         (None, None) => return Ok(None),
         (None, Some(_)) => return Err(Error::TelegramExpired),
         (Some(_), None) => return Err(Error::TelegramRequired),
@@ -98,6 +121,10 @@ pub(crate) async fn finish(
 ) -> Result<(), Error> {
     // The caller holds both the policy lock and the chat's row lock. Issue a
     // receipt only when the user, invitation and binding all commit together.
+    if new {
+        sqlx::query("INSERT INTO telegram_required_users(user_id) SELECT $1 FROM telegram_settings WHERE singleton AND enabled")
+            .bind(user).execute(&mut *conn).await?;
+    }
     let change = sqlx::query(
         "UPDATE telegram_registrations SET stage='complete', user_id=$1,
             username=NULL, ticket_hash=NULL, code_hash=NULL, invite_hash=NULL,
@@ -106,7 +133,7 @@ pub(crate) async fn finish(
             community_verified_at=CASE WHEN enforce THEN clock_timestamp() END,
             community_checked_at=CASE WHEN enforce THEN clock_timestamp() END,
             community_next_at=CASE WHEN enforce THEN clock_timestamp()+interval '10 minutes' END
-         FROM (SELECT enabled AND (community#>>'{channel,enabled}'='true' OR community#>>'{group,enabled}'='true')
+         FROM (SELECT telegram_binding_required($1) AND (community#>>'{channel,enabled}'='true' OR community#>>'{group,enabled}'='true')
              AS enforce FROM telegram_settings WHERE singleton) gate
          WHERE flow_id=$3 AND user_id IS NULL AND expires_at>clock_timestamp()",
     )
@@ -124,6 +151,12 @@ pub(crate) async fn finish(
     if change.rows_affected() != 1 {
         return Err(Error::TelegramExpired);
     }
+    // Binding with the opposite channel must also invalidate any outstanding
+    // website-issued code, even if the account is later unbound.
+    sqlx::query("DELETE FROM telegram_pair_codes WHERE user_id=$1")
+        .bind(user)
+        .execute(&mut *conn)
+        .await?;
     accounts::audit(
         conn,
         Some(user),
@@ -173,31 +206,114 @@ pub(crate) async fn bind_login(
     }
 }
 
-/// Both entry points lock the account and the active bot policy first.
-pub(crate) async fn subscription(
-    conn: &mut PgConnection,
-    user: Uuid,
-    flow: Uuid,
-    enabled: bool,
-) -> Result<(), Error> {
-    let changed = sqlx::query(
-        "UPDATE telegram_registrations SET expiry_opt_in=$1
-            WHERE flow_id=$2 AND user_id=$3 AND expiry_opt_in<>$1",
-    )
-    .bind(enabled)
-    .bind(flow)
-    .bind(user)
-    .execute(&mut *conn)
-    .await?;
-    if changed.rows_affected() > 0 {
-        accounts::audit(
-            conn,
-            Some(user),
-            Some(user),
-            "telegram_expiry_subscription",
-            json!({"enabled":enabled}),
-        )
-        .await?;
+/// The website and private chat both lock the active policy and user before
+/// applying a single change to this binding. A retry never duplicates an audit
+/// record. Withdrawing a subscription also cancels queued deliveries.
+#[derive(Clone, Copy)]
+pub(crate) enum Preference {
+    Expiry { enabled: bool, series: bool },
+    Announcements(bool),
+    Leaderboard(bool),
+    AutoRenew(Option<i64>),
+}
+
+impl Preference {
+    pub(crate) async fn apply(
+        self,
+        conn: &mut PgConnection,
+        user: Uuid,
+        flow: Uuid,
+    ) -> Result<(), Error> {
+        let (changed, action, details, cancel) =
+            match self {
+                Self::Expiry { enabled, series } => {
+                    let series = enabled && series;
+                    let changed = sqlx::query(
+                        "UPDATE telegram_registrations SET expiry_opt_in=$1,expiry_series=$2
+                     WHERE user_id=$3 AND flow_id=$4 AND (expiry_opt_in<>$1 OR expiry_series<>$2)",
+                    )
+                    .bind(enabled)
+                    .bind(series)
+                    .bind(user)
+                    .bind(flow)
+                    .execute(&mut *conn)
+                    .await?;
+                    (
+                        changed,
+                        "telegram_expiry_subscription",
+                        json!({"enabled":enabled,"series":series}),
+                        Some("expiry"),
+                    )
+                }
+                Self::Announcements(enabled) => {
+                    let changed = sqlx::query(
+                        "UPDATE telegram_registrations SET announcements=$1
+                     WHERE user_id=$2 AND flow_id=$3 AND announcements<>$1",
+                    )
+                    .bind(enabled)
+                    .bind(user)
+                    .bind(flow)
+                    .execute(&mut *conn)
+                    .await?;
+                    (
+                        changed,
+                        "telegram_announcements",
+                        json!({"enabled":enabled}),
+                        (!enabled).then_some("broadcast"),
+                    )
+                }
+                Self::Leaderboard(enabled) => {
+                    let changed = sqlx::query(
+                        "UPDATE telegram_registrations SET leaderboard=$1
+                     WHERE user_id=$2 AND flow_id=$3 AND leaderboard<>$1",
+                    )
+                    .bind(enabled)
+                    .bind(user)
+                    .bind(flow)
+                    .execute(&mut *conn)
+                    .await?;
+                    (
+                        changed,
+                        "telegram_leaderboard",
+                        json!({"enabled":enabled}),
+                        None,
+                    )
+                }
+                Self::AutoRenew(limit) => {
+                    let changed=sqlx::query(
+                    "UPDATE telegram_registrations SET auto_renew_limit=$1,auto_renew_after=NULL
+                     WHERE user_id=$2 AND flow_id=$3 AND auto_renew_limit IS DISTINCT FROM $1"
+                ).bind(limit).bind(user).bind(flow).execute(&mut *conn).await?;
+                    // A pending chat quote cannot re-enable a cancelled agreement.
+                    sqlx::query(
+                        "DELETE FROM telegram_inputs i USING telegram_registrations b
+                     WHERE i.flow_id=b.flow_id AND b.user_id=$1 AND i.flow_id=$2 AND i.kind='auto'",
+                    )
+                    .bind(user)
+                    .bind(flow)
+                    .execute(&mut *conn)
+                    .await?;
+                    (
+                        changed,
+                        "telegram_auto_renew",
+                        json!({"max_points":limit}),
+                        None,
+                    )
+                }
+            };
+        if changed.rows_affected() > 0 {
+            if let Some(kind) = cancel {
+                sqlx::query(
+                    "UPDATE telegram_outbox SET state='skipped'
+                             WHERE flow_id=$1 AND kind=$2 AND state='queued'",
+                )
+                .bind(flow)
+                .bind(kind)
+                .execute(&mut *conn)
+                .await?;
+            }
+            accounts::audit(conn, Some(user), Some(user), action, details).await?;
+        }
+        Ok(())
     }
-    Ok(())
 }

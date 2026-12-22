@@ -7,6 +7,8 @@ mod delivery;
 mod handoff;
 mod member;
 mod menu;
+mod operations;
+mod pairing;
 mod profile;
 mod settings;
 mod transport;
@@ -26,7 +28,7 @@ use super::{Problem, Runtime};
 use crate::pg;
 
 pub(crate) use delivery::run;
-pub(super) use handoff::{Proof, verify};
+pub(super) use handoff::{Proof, verify, verify_for};
 use settings::Settings;
 pub(super) use settings::routes;
 use transport::{Client, Failure};
@@ -54,8 +56,14 @@ impl Service {
                 None
             }
         };
+        let mut key = secret.as_ref().map(Key::new).transpose()?;
+        if let (Some(keys), Some(invite)) =
+            (&mut key, crate::config::secret_key("AB_INVITE_KEY_FILE")?)
+        {
+            keys.invites = hmac::Key::new(hmac::HMAC_SHA256, &invite);
+        }
         Ok(Self {
-            key: secret.as_ref().map(Key::new).transpose()?,
+            key,
             client: Client::new()?,
             changed: Notify::new(),
             admin: Semaphore::new(1),
@@ -66,6 +74,7 @@ impl Service {
 struct Key {
     wrapping: aead::LessSafeKey,
     signing: hmac::Key,
+    invites: hmac::Key,
 }
 
 // Bind each encrypted token to the exact site account and private chat.
@@ -97,6 +106,7 @@ impl Key {
         Ok(Self {
             wrapping: aead::LessSafeKey::new(key),
             signing: hmac::Key::new(hmac::HMAC_SHA256, sign.as_ref()),
+            invites: master,
         })
     }
 

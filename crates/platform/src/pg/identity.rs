@@ -346,8 +346,15 @@ pub(crate) async fn login(conn: &mut PgConnection, input: SignIn<'_>) -> Result<
     }
     let bot = if account.is_operator {
         None
+    } else if telegram.is_some() {
+        super::telegram::running_bot(&mut tx, true).await?
     } else {
-        super::telegram::policy(&mut tx, true).await?
+        let bot = super::telegram::policy(&mut tx, true).await?;
+        if bot.is_some() && !super::telegram::required(&mut tx, user).await? {
+            None
+        } else {
+            bot
+        }
     };
     accounts::lock_user(&mut tx, user).await?;
     let (operator, expired): (bool, bool) = sqlx::query_as(
@@ -840,8 +847,32 @@ const INVITE_ALPHABET: &[u8; 32] = b"23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
 // A fresh random ID and a server-only key let administrators re-copy
 // active codes. The database, audit log and public links never contain the key.
 pub(crate) fn invitation_code(key: &ring::hmac::Key, id: Uuid) -> String {
+    short_code(key, id, b"audnext:invitation:v1:")
+}
+
+pub(crate) fn renewal_code(key: &ring::hmac::Key, id: Uuid) -> String {
+    format!("R-{}", short_code(key, id, b"audnext:renewal:v1:"))
+}
+
+pub(crate) fn renewal_digest(raw: &str) -> Option<[u8; 32]> {
+    if raw.len() > 64 {
+        return None;
+    }
+    let value = raw.trim().to_ascii_uppercase();
+    let code: String = value
+        .strip_prefix("R-")?
+        .chars()
+        .filter(|c| *c != '-' && !c.is_ascii_whitespace())
+        .collect();
+    if code.len() != 12 || !code.bytes().all(|c| INVITE_ALPHABET.contains(&c)) {
+        return None;
+    }
+    Some(digest(&format!("audnext:renew:v1:{code}")))
+}
+
+fn short_code(key: &ring::hmac::Key, id: Uuid, domain: &[u8]) -> String {
     let mut mac = ring::hmac::Context::with_key(key);
-    mac.update(b"audnext:invitation:v1:");
+    mac.update(domain);
     mac.update(id.as_bytes());
     mac.sign().as_ref()[..12]
         .iter()

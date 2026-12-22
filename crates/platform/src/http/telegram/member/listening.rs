@@ -104,7 +104,7 @@ impl Panel<'_> {
     }
 }
 
-fn length(ms: i64) -> String {
+pub(super) fn length(ms: i64) -> String {
     match ms / 60_000 {
         0 if ms == 0 => "0 分钟".into(),
         0 => "不到 1 分钟".into(),
@@ -116,7 +116,7 @@ fn length(ms: i64) -> String {
 pub(super) fn playable() -> String {
     format!(
         "WITH visible AS ({})
-             SELECT v.item_id,v.title,v.duration_ms FROM visible v
+             SELECT v.item_id,v.title,v.duration_ms,v.library_id FROM visible v
              JOIN catalog_items i USING(item_id)
              JOIN library_grants g ON g.library_id=v.library_id AND g.user_id=$1 AND g.can_read AND coalesce(g.can_play,true)
              WHERE NOT i.hidden AND v.availability='available' AND v.duration_ms>0", pg::catalog::ITEM_VIEW

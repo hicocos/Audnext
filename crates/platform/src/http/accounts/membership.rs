@@ -78,7 +78,7 @@ fn renewal(days: i32, max_points: i64) -> Result<Change, Problem> {
     Ok(Change::Renew { days, max_points })
 }
 
-async fn password_account(
+pub(super) async fn password_account(
     api: &Api,
     username: &str,
     password: String,

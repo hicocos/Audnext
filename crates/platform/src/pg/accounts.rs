@@ -8,6 +8,7 @@ use super::{Error, identity};
 pub(crate) mod groups;
 pub(crate) mod invites;
 pub(crate) mod membership;
+pub(crate) mod renewal;
 
 #[derive(Deserialize, Serialize, sqlx::FromRow)]
 #[serde(deny_unknown_fields)]
@@ -64,7 +65,12 @@ pub async fn update_rules(
         sqlx::query_scalar("SELECT to_jsonb(s)-'singleton' FROM site_rules s FOR NO KEY UPDATE")
             .fetch_one(&mut **tx)
             .await?;
-    groups::require_reader_group(tx, input.default_group_id, None).await?;
+    groups::require_reader_group(
+        tx,
+        input.default_group_id,
+        groups::Enrollment::RegistrationDefault,
+    )
+    .await?;
     let result: Rules = sqlx::query_as(
         "UPDATE site_rules SET version=version+1,name=$2,announcement=$3,help=$4,contact=$5,registration=$6,
            maintenance=$7,default_group_id=$8,scanner_parse_subtitle=coalesce($9,scanner_parse_subtitle)

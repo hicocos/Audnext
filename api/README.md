@@ -7,7 +7,7 @@
 | 同源网页 | `/api/v1` | 登录选择 `transport: "web"`，由浏览器管理 Cookie。持有书库播放权限且站点允许网页播放时可直接使用网页播放器。 |
 | 原生客户端 | `/api/v1` | 登录选择 `transport: "bearer"`，以 `Authorization: Bearer …` 访问。受保护的播放操作同时要求部署配置的 mTLS App 入口。 |
 | Audiobookshelf 客户端 | `/abs` | 管理员开启兼容插件后，普通读者在同一 HTTPS 地址登录、浏览、同步离线进度、书签和单库整本书单、查询个人统计、直放或转码播放及按授权下载音轨和整书，无需设备证书。停用后返回 404，再次开启需重新登录。[兼容范围](../docs/plugins/audiobookshelf.md) |
-| [Telegram 注册与读者自助](../docs/telegram.md) | `/api/v1/admin/telegram`、`/api/v1/admin/telegram/menu`、`/api/v1/auth/telegram`、`/api/v1/me/telegram` | 管理员管理绑定策略和菜单。访客用票据衔接注册，读者可管理本人的到期提醒。写请求与票据校验须携带同源 `Origin`。 |
+| [Telegram 机器人](../docs/telegram.md) | `/admin/telegram`、`/admin/telegram/operations`、`/me/telegram/pair`、`/me/telegram`、`/auth/telegram` | 绑定、私聊服务与运营。原生客户端兼容方式见[身份接入](../docs/develop/api.md#登录刷新与退出)。 |
 | 第三方目录插件 | `/extensions/{id}/{endpoint}` | 插件已安装且启用时可用，读取需要 Audnext 原生 Bearer。端点名称和输出字段由插件包声明。[插件包格式](../docs/plugins/README.md) |
 
 首次部署时，网页根据 `GET /api/v1/site` 返回的 `setup_required` 显示初始化表单。向 `POST /api/v1/auth/setup` 提交 `username`、`password` 和可选的 `site_name` 后，收到 `204` 即可登录。已经完成初始化的实例返回 `409 SETUP_COMPLETE`。
@@ -108,12 +108,13 @@ App 用设备证书和原生 Bearer 从 App 入口调用 `GET /api/v1/items/{ite
 
 | 用途 | 请求与兼容行为 |
 | --- | --- |
-| 用户组 | `GET/POST /admin/groups`、`PUT/DELETE /admin/groups/{group_id}` 及 `PUT /admin/groups/{group_id}/members`。更新、删除或成员变更必须提供当前修订，成功后使用最新响应。 |
+| 用户组 | `GET/POST /admin/groups`、`PUT/DELETE /admin/groups/{group_id}` 及 `PUT /admin/groups/{group_id}/members`。更新、删除或成员变更必须提供当前修订，成功后使用最新响应。创建或更新组时可同时传完整的 `limits` 对象，新建时使用 `limits.revision=1`，更新时使用当前限额修订。权限与限额在一个事务中保存。 |
 | 生效权限 | `GET /admin/users?include_groups=true` 返回 `groups`、`individual_grants` 和合并后的 `grants`，可用 `group_id` 筛选。原有授权写接口只修改个人授权。 |
 | 角色组限额 | `GET /admin/groups` 返回每组 `limits`。用 `PUT /admin/groups/{group_id}/limits` 提交完整的 8 项限额及该对象的 `revision`。多组账号每项取最高值，无组账号沿用内置组限额。`GET /me` 返回实际生效的 `limits`。 |
-| 注册授权 | `PUT /admin/rules` 的 `default_group_id` 决定无邀请码的开放注册授权。通过邀请码加入时只使用指定角色组。可用于自助注册的组限于读者权限。 |
-| 生成邀请 | `POST /admin/invites` 接受 `quantity`、可选的 `note` 和 `membership_days`。使用 `group_id` 与 `group_revision` 指定角色组，省略两者时使用系统默认角色组。可发送 UUID 格式的 `Idempotency-Key` 避免重复创建。新码 12 位，一人一码，无领取期限，账号期限从注册成功起按天计算。 |
-| 续生成与复制 | `GET /admin/invites` 列出批次。若 `generated < quantity`，签发人向 `POST /admin/invites/batches/{batch_id}/generate` 提交 `{"offset": generated}` 继续生成，每次最多处理 200 个。使用同批次的 `POST …/codes?status=active` 读取可复制的码，按 `next_after` 翻页。链接格式为 `/app/#invite=短码`。可用 `POST …/revoke` 撤销整批，或用 `POST /admin/invites/{invite_id}/revoke` 撤销单个。 |
+| 注册授权 | `PUT /admin/rules` 的 `default_group_id` 决定无邀请码的开放注册授权。通过邀请码加入时只使用指定角色组。邀请码允许指定暂未分配书库的组，注册后只获得该组限额。开放注册的自定义默认组仍须分配书库。管理员明确选择的邀请组可含书库下载权限。默认注册组只能授予浏览、收听权限。编辑、管理和发布权限均须手动授权。 |
+| 邀请码与续期码 | 管理员向 `POST /admin/codes` 提交 `kind`（`invite` 或 `renewal`）、`quantity`、会员期限和可选限制，必传非零 UUID 格式的 `Idempotency-Key`。续生成、查询、复制、预览和确认操作见[接入说明](../docs/develop/api.md#邀请码与续期码)。 |
+| 读者兑换 | 已登录读者使用 `POST /me/renewal-code/preview` 和 `POST /me/renewal-code/confirm`。密码验证入口在 `/auth/renewal-code/` 下，两步分别验证密码和适用的人机验证。预览后仅用同一账号的 `preview_id` 确认，重试返回原回执。 |
+| 兼容接口 | 原 `/admin/invites` 路径保留，默认创建单次、无截止时间的邀请码。旧列表中的已停用和过期码显示为 `revoked`。原 Telegram 运营接口保留单次码操作。新客户端请用统一管理接口，邀请链接仍使用 `/app/#invite=短码`。 |
 | 头像 | 先用 `POST /me/avatar/authorize` 提交验证结果，关闭时发送空对象。若返回 `upload_token` 非空，在 60 秒内用同一会话将其放入 `X-Avatar-Upload` 请求头，再用 `PUT /me/avatar` 上传不超过 128 KiB 的 256 × 256 JPEG。凭证仅可使用一次。关闭验证时也可直接上传。`GET /me/avatar/{avatar_id}` 仅供本人读取。`DELETE /me/avatar` 恢复默认头像。 |
 | 作者与演播者头像 | `GET /discovery/entities` 可返回 `avatar`。`avatar.url` 为 HTTPS 直链时由客户端直接显示，为 null 时使用 `GET /discovery/avatars/{avatar_id}`。站点管理员以 `PUT /admin/entities/{entity_id}/avatar` 提交 256 × 256 JPEG（至多 128 KiB）或 JSON 对象 `{"url":"https://images.example.org/photo.png"}`。用 `DELETE` 恢复默认图标。两种写操作均传 `If-Match`，值为带双引号的当前头像编号或 `"default"`。`409 AVATAR_CHANGED` 表示需重新读取。 |
 | [人物头像搜索](../docs/plugins/avatar-search.md) | 管理员在 `PUT /admin/plugins/avatar-search` 启用后，按需向 `POST /admin/entities/{entity_id}/avatar/search` 提交单人查询。qidian、heiyan、kujiang、qimao 分别支持阅文书库、黑岩阅读、酷匠网、七猫中文网。matched_title 仅提示匹配的公开作品名，可用头像以实际显示为准。带 preview_id 的候选可通过 `GET /admin/entities/{entity_id}/avatar/previews/{preview_id}` 读取临时 JPEG，其余由浏览器匿名加载。确认后沿用人物头像 PUT 保存裁剪好的 JPEG。 |
@@ -176,7 +177,7 @@ App 用设备证书和原生 Bearer 从 App 入口调用 `GET /api/v1/items/{ite
 
 | 对象 | 单条操作 | 批量操作 |
 | --- | --- | --- |
-| 邀请码 | `DELETE /admin/invites/{invite_id}` 或 `DELETE /admin/invites/batches/{batch_id}`，可用码需显式加 `?revoke=true`。未完成的批次只支持整批撤销并删除 | `/admin/invites/cleanup`，传 `status` 为 `inactive`、`used`、`revoked` 或 `active`，可传搜索词 `q`。仅 `active` 会使选中的可用码失效，均跳过未完成批次 |
+| 邀请码（旧接口） | `DELETE /admin/invites/{invite_id}` 或 `DELETE /admin/invites/batches/{batch_id}`，可用码需显式加 `?revoke=true`。未完成的批次只支持整批撤销并删除 | `/admin/invites/cleanup`，传 `status` 为 `inactive`、`used`、`revoked` 或 `active`，可传搜索词 `q`。仅 `active` 会使选中的可用码失效，均跳过未完成批次 |
 | 任务记录 | `DELETE /jobs/{job_id}/history` | `/jobs/history/cleanup`，必传 `hide_unchanged`，可带 `library_id`、`type` 和结束状态 `state` |
 | 消息 | `DELETE /me/notifications/{notification_id}` | `/me/notifications/cleanup`，传布尔值 `unread`，为真时只清未读 |
 | 最近收听 | `DELETE /me/recent/{item_id}?shelf=in_progress&revision=…` | `/me/recent/cleanup`，传 `shelf` 为 `in_progress` 或 `completed` |

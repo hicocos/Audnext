@@ -1,4 +1,9 @@
 SELECT has_column_privilege('public.libraries', 'availability', 'UPDATE')
+   AND NOT EXISTS (SELECT FROM unnest(ARRAY['telegram_inputs','telegram_pair_codes','telegram_operators','telegram_referrals','telegram_required_users',
+                          'renewal_codes','renewal_redemptions','renewal_previews','membership_codes','telegram_broadcasts','telegram_outbox']) t
+        WHERE has_any_column_privilege('public.'||t,'SELECT,INSERT,UPDATE') OR has_table_privilege('public.'||t,'DELETE'))
+   AND NOT has_function_privilege('public.telegram_binding_required(uuid)','EXECUTE')
+   AND NOT has_function_privilege('public.revoke_telegram_credentials()','EXECUTE')
    AND NOT has_function_privilege('public.initialize_administrator(text,text,text)','EXECUTE')
    AND NOT has_any_column_privilege('public.telegram_renewals','SELECT')
    AND NOT has_any_column_privilege('public.telegram_renewals','UPDATE')
