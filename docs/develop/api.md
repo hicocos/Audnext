@@ -140,7 +140,11 @@ unset ACCESS_TOKEN
 
 管理员先向 `POST /api/v1/admin/messages/preview` 提交 `title`、`body`、`audience` 和 `target_ids`。标题最多 100 字，正文最多 4,000 字，均按纯文本展示。全站选 `all`，编号数组留空。角色组选 `groups`，指定用户选 `users`，编号数量受管理员批量限额约束。
 
+全站消息可在草稿中传 `include_future_users=true`，默认关闭。角色组和指定用户消息传 true 会返回 422。启用后，新账号注册成功时会自动收到未读消息。网页和安卓沿用同一收件箱接口。
+
 预览返回 `recipient_count` 和 `snapshot`。核对后将原草稿作为 `draft`，与 `snapshot` 一起发给 `POST /api/v1/admin/messages`，请求头 `Idempotency-Key` 使用新的 UUID。网络重试复用原键和原请求体。范围或内容变化返回 409，重新预览后再确认。使用 `GET /api/v1/admin/messages` 查看发送记录，使用 `DELETE /api/v1/admin/messages/{message_id}` 撤回。
+
+预览和发送收据的 `recipient_count` 只计算当次发送人数。发送记录中的 `recipient_count` 统计累计收件人数，`new_user_count` 单独列出注册时收到的人数。管理员可向 `PUT /api/v1/admin/messages/{message_id}/future-users` 提交 `enabled` 和 `revision`，后者取自发送记录的 `future_users_revision`。仅未撤回的全站消息可调整。开启时不补发给现有账号，关闭时保留之前投递的消息。收到 409 时重新获取发送记录。
 
 管理员使用 `DELETE /api/v1/admin/messages/{message_id}/history` 删除已撤回的发送记录。消息仍有效时返回 `409 MESSAGE_NOT_RECALLED`。用户明确确认「撤回并删除」后，传入 `recall=true` 可在同一事务中完成两项操作。成功和重复删除均返回 204。已删除的消息无法重新投递，原发送键重试会返回 409。
 

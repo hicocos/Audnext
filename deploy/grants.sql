@@ -148,6 +148,11 @@ GRANT SELECT, INSERT, UPDATE (recalled_at, recalled_by) ON site_messages TO :"ap
 GRANT SELECT, INSERT, UPDATE (read_at, dismissed) ON site_message_recipients TO :"api_role";
 GRANT SELECT ON account_inbox TO :"api_role";
 SELECT EXISTS (SELECT FROM information_schema.columns WHERE table_schema='public'
+    AND table_name='site_messages' AND column_name='include_future_users') AS have_future_users \gset
+\if :have_future_users
+GRANT UPDATE (include_future_users, future_users_revision) ON site_messages TO :"api_role";
+\endif
+SELECT EXISTS (SELECT FROM information_schema.columns WHERE table_schema='public'
     AND table_name='site_messages' AND column_name='removed_at') AS have_message_removal \gset
 \if :have_message_removal
 GRANT UPDATE (removed_at) ON site_messages TO :"api_role";

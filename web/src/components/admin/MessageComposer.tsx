@@ -8,7 +8,7 @@ import { ApiError, describeError } from "@/lib/api";
 import { randomUUID } from "@/lib/browser";
 import { audienceName, audiences, messageDraft, type Audience, type MessageDraft } from "@/lib/messages";
 import type { AccessGroup, Member } from "@/lib/types";
-import { GlassButton, GlassInput, GlassModal, GlassTabs, GlassTextarea, InfoCallout } from "@/components/glass";
+import { GlassButton, GlassInput, GlassModal, GlassSwitch, GlassTabs, GlassTextarea, InfoCallout } from "@/components/glass";
 
 function Recipients({
   audience,
@@ -124,13 +124,14 @@ export function MessageComposer({ close, sent }: { close: () => void; sent: () =
   const limit = profile?.limits?.admin_batch ?? 1;
   const [audience, setAudience] = useState<Audience>("all");
   const [selected, setSelected] = useState(new Map<string, string>());
+  const [includeFutureUsers, setIncludeFutureUsers] = useState(false);
   const [title, setTitle] = useState("");
   const [body, setBody] = useState("");
   const [preview, setPreview] = useState<Preview>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const previous = useRef<{ snapshot: string; key: string }>(undefined);
-  const draft = messageDraft(title, body, audience, selected, limit);
+  const draft = messageDraft(title, body, audience, selected, limit, includeFutureUsers);
 
   function toggle(id: string, name: string) {
     const next = new Map(selected);
@@ -167,7 +168,8 @@ export function MessageComposer({ close, sent }: { close: () => void; sent: () =
       const result = await accountRequest<{ recipient_count: number }>(
         "/admin/messages", "POST", { draft: preview.draft, snapshot: preview.snapshot }, preview.key,
       );
-      notify("已发送给 " + result.recipient_count + " 人", "success");
+      const more = preview.draft.include_future_users ? "，新用户注册时也会收到" : "";
+      notify("已发送给 " + result.recipient_count + " 人" + more, "success");
       sent();
     } catch (e) {
       if (e instanceof ApiError && (e.status === 409 || e.status === 422)) setPreview(undefined);
@@ -198,8 +200,11 @@ export function MessageComposer({ close, sent }: { close: () => void; sent: () =
       {error && <div className="mb-4" role="alert"><InfoCallout tone="warning">{error}</InfoCallout></div>}
       {preview ? (
         <section className="space-y-4 [overflow-wrap:anywhere]">
-          <InfoCallout title={"将发送给 " + preview.recipient_count + " 人"}>
+          <InfoCallout title={(preview.draft.include_future_users ? "现在发送给 " : "将发送给 ") + preview.recipient_count + " 人"}>
             {audienceName(preview.draft.audience, [...selected.values()])}
+            {preview.draft.include_future_users && (
+              <p className="mt-1">以后注册的用户也会收到，直到关闭此选项或撤回消息。</p>
+            )}
           </InfoCallout>
           <h3 className="text-lg font-semibold">{preview.draft.title}</h3>
           <p className="text-sm leading-7 whitespace-pre-wrap">{preview.draft.body}</p>
@@ -215,12 +220,22 @@ export function MessageComposer({ close, sent }: { close: () => void; sent: () =
               onChange={(value) => {
                 if (value === audience) return;
                 setAudience(value);
+                setIncludeFutureUsers(false);
                 setSelected(new Map());
                 setError("");
               }}
             />
             {audience === "all" ? (
-              <p className="text-xs text-[var(--ink-muted)]">发送给所有启用的账号，含管理员。</p>
+              <div className="space-y-2">
+                <p className="text-xs text-[var(--ink-muted)]">发送给所有启用的账号，含管理员。</p>
+                <GlassSwitch
+                  label="以后注册的用户也接收"
+                  description="开启后，新用户注册时自动收到这条消息。"
+                  checked={includeFutureUsers}
+                  onChange={setIncludeFutureUsers}
+                  disabled={busy}
+                />
+              </div>
             ) : (
               <Recipients key={audience} audience={audience} selected={selected} limit={limit} toggle={toggle} />
             )}

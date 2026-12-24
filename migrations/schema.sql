@@ -3971,3 +3971,35 @@ REVOKE ALL ON FUNCTION clear_removed_site_message() FROM PUBLIC;
 CREATE TRIGGER clear_removed_site_message BEFORE UPDATE OF removed_at ON site_messages
 FOR EACH ROW WHEN (OLD.removed_at IS NULL AND NEW.removed_at IS NOT NULL)
 EXECUTE FUNCTION clear_removed_site_message();
+-- migration: 0074_site_messages_for_new_users
+-- The original setting belongs to the send receipt. An administrator may
+-- separately change future delivery without changing an idempotent retry.
+ALTER TABLE site_messages
+    ADD COLUMN future_users_at_send boolean NOT NULL DEFAULT false,
+    ADD COLUMN include_future_users boolean NOT NULL DEFAULT false,
+    ADD COLUMN future_users_revision bigint NOT NULL DEFAULT 1 CHECK (future_users_revision > 0),
+    ADD CONSTRAINT site_message_future_audience CHECK (
+        audience='all' OR (NOT future_users_at_send AND NOT include_future_users)
+    );
+CREATE INDEX site_messages_for_signup ON site_messages (message_id)
+    WHERE include_future_users AND recalled_at IS NULL AND removed_at IS NULL;
+
+-- Serialise publication with registration. Registrations share the lock, so
+-- they can run concurrently. The next statement sees any just-committed send.
+-- Row locks order delivery with a concurrent recall or change of the setting.
+CREATE FUNCTION deliver_site_messages_on_signup() RETURNS trigger
+LANGUAGE plpgsql SET search_path = pg_catalog, public, pg_temp AS $$
+BEGIN
+    PERFORM pg_advisory_xact_lock_shared(6064872074);
+    INSERT INTO site_message_recipients (message_id,user_id)
+        SELECT m.message_id,NEW.user_id FROM site_messages m
+        WHERE m.include_future_users AND m.audience='all'
+            AND m.recalled_at IS NULL AND m.removed_at IS NULL
+        ORDER BY m.message_id FOR SHARE OF m
+        ON CONFLICT (message_id,user_id) DO NOTHING;
+    RETURN NULL;
+END $$;
+REVOKE ALL ON FUNCTION deliver_site_messages_on_signup() FROM PUBLIC;
+CREATE TRIGGER deliver_site_messages_on_signup AFTER INSERT ON users
+FOR EACH ROW WHEN (NEW.disabled_at IS NULL AND NEW.erased_at IS NULL)
+EXECUTE FUNCTION deliver_site_messages_on_signup();

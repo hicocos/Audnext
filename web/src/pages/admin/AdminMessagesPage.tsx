@@ -7,11 +7,11 @@ import { useApp } from "@/contexts/AppContext";
 import { useToast } from "@/contexts/ToastContext";
 import { useArrayPages } from "@/hooks/useArrayPages";
 import { useVisibleRefresh } from "@/hooks/useVisibleRefresh";
-import { describeError } from "@/lib/api";
+import { ApiError, describeError } from "@/lib/api";
 import { formatShortDateTime } from "@/lib/format";
 import { audienceName, messageActionPath, type SentMessage } from "@/lib/messages";
 import {
-  GlassBadge, GlassButton, GlassCard, GlassModal, InfoCallout, RefreshButton, SectionHeader,
+  GlassBadge, GlassButton, GlassCard, GlassModal, GlassSwitch, InfoCallout, RefreshButton, SectionHeader,
 } from "@/components/glass";
 
 function MessageDetails({
@@ -24,12 +24,16 @@ function MessageDetails({
 }) {
   const { accountRequest } = useApp();
   const { notify } = useToast();
-  const [action, setAction] = useState<"recall" | "remove" | null>(deleting ? "remove" : null);
+  const [action, setAction] = useState<"recall" | "remove" | "future" | null>(deleting ? "remove" : null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const remove = action === "remove";
   const active = !row.recalled_at;
-  const title = remove ? (active ? "撤回并删除这条消息？" : "删除这条发送记录？") : "撤回这条消息？";
+  const changeFuture = action === "future";
+  const enable = !row.include_future_users;
+  const title = changeFuture
+    ? enable ? "让新用户接收这条消息？" : "停止发给新用户？"
+    : remove ? (active ? "撤回并删除这条消息？" : "删除这条发送记录？") : "撤回这条消息？";
 
   function cancel() {
     if (busy) return;
@@ -45,11 +49,23 @@ function MessageDetails({
     setBusy(true);
     setError("");
     try {
+      if (action === "future") {
+        await accountRequest("/admin/messages/" + row.message_id + "/future-users", "PUT", {
+          enabled: enable,
+          revision: row.future_users_revision,
+        });
+        notify(enable ? "以后注册的用户也会收到" : "已停止发给新用户", "success");
+        saved();
+        return;
+      }
       await accountRequest(messageActionPath(row, action), "DELETE");
       notify(remove ? (active ? "消息已撤回，发送记录已删除" : "发送记录已删除") : "已撤回站内消息", "success");
       saved(remove ? row.message_id : undefined);
     } catch (e) {
-      setError(describeError(e));
+      if (changeFuture && e instanceof ApiError && (e.status === 409 || e.status === 404)) {
+        notify("消息或设置已变化，请重新核对", "info");
+        saved();
+      } else setError(describeError(e));
     } finally {
       setBusy(false);
     }
@@ -65,7 +81,11 @@ function MessageDetails({
           <GlassButton disabled={busy} onClick={cancel}>
             {action ? "取消" : "关闭"}
           </GlassButton>
-          {action ? (
+          {changeFuture ? (
+            <GlassButton variant="tinted" loading={busy} onClick={confirm}>
+              {enable ? "确认开启" : "确认关闭"}
+            </GlassButton>
+          ) : action ? (
             <GlassButton variant="danger" loading={busy} onClick={confirm}>
               {remove ? <Trash2 size={16} /> : <Undo2 size={16} />}
               {remove ? (active ? "撤回并删除" : "确认删除") : "确认撤回"}
@@ -93,9 +113,24 @@ function MessageDetails({
           <p>{row.sender} · {formatShortDateTime(row.created_at)}</p>
           <p>{audienceName(row.audience, row.targets)}</p>
           <p>已发送 {row.recipient_count} 人 · 已读 {row.read_count} 人</p>
+          {row.new_user_count > 0 && <p>其中 {row.new_user_count} 人在注册时收到</p>}
           {row.recalled_at && <p>已于 {formatShortDateTime(row.recalled_at)} 撤回</p>}
         </div>
-        {action ? (
+        {!action && active && row.audience === "all" && (
+          <GlassSwitch
+            checked={row.include_future_users}
+            label="以后注册的用户也接收"
+            description={row.include_future_users ? "关闭后，已收到的消息会保留。" : "仅对开启后注册的新用户生效。"}
+            onChange={() => setAction("future")}
+          />
+        )}
+        {changeFuture ? (
+          <InfoCallout>
+            {enable
+              ? "从现在起，新用户注册时会收到这条消息。现有账号不会补发。"
+              : "关闭后，新注册的用户不会再收到这条消息。已经发出的消息会保留。"}
+          </InfoCallout>
+        ) : action ? (
           <InfoCallout tone="warning">
             {remove
               ? active
@@ -168,6 +203,7 @@ export function AdminMessagesPage() {
                 <span className="min-w-0 flex-1 space-y-1.5">
                   <span className="flex flex-wrap items-center gap-2">
                     {row.recalled_at && <GlassBadge>已撤回</GlassBadge>}
+                    {row.include_future_users && <GlassBadge tone="accent">新用户也接收</GlassBadge>}
                     <strong className="line-clamp-2 font-semibold [overflow-wrap:anywhere]">{row.title}</strong>
                   </span>
                   <span className="block truncate text-xs text-[var(--ink-secondary)]">

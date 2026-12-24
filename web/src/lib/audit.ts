@@ -45,6 +45,7 @@ export const eventLabels: Record<string, string> = {
   publication_changed: "更新发布状态",
   catalog_batch_item_saved: "替换书目标签",
   catalog_batch_submitted: "提交批量标签任务",
+  site_message_future_users_changed: "修改站内消息的新用户接收设置",
   site_message_sent: "发送站内消息",
   site_message_recalled: "撤回站内消息",
   site_message_history_removed: "删除站内消息发送记录",

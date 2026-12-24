@@ -31,3 +31,14 @@ test("recall and history removal are distinct and only active deletion opts into
   assert.equal(messageActionPath(recalled, "remove"), "/admin/messages/m/history");
   assert.equal(messageActionPath(sent, "remove"), "/admin/messages/m/history?recall=true");
 });
+
+test("signup delivery is opt-in and cannot follow a switch to groups or individual users", () => {
+  const draft = (audience, enabled) => messageDraft("标题", "正文", audience, chosen, 5, enabled);
+  assert.deepEqual(draft("all"), { title: "标题", body: "正文", audience: "all", target_ids: [] });
+  assert.deepEqual(draft("all", true), { ...draft("all"), include_future_users: true });
+  assert.deepEqual(draft("all", false), draft("all"));
+  for (const audience of ["users", "groups"]) {
+    assert.deepEqual(draft(audience, true), draft(audience));
+    assert.equal(draft(audience, true).include_future_users, undefined);
+  }
+});

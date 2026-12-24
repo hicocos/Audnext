@@ -7,6 +7,7 @@ export interface MessageDraft {
   body: string;
   audience: Audience;
   target_ids: string[];
+  include_future_users?: boolean;
 }
 
 export interface SentMessage extends SiteMessage {
@@ -15,6 +16,9 @@ export interface SentMessage extends SiteMessage {
   sender: string;
   recipient_count: number;
   read_count: number;
+  new_user_count: number;
+  include_future_users: boolean;
+  future_users_revision: number;
   recalled_at: string | null;
 }
 
@@ -35,11 +39,15 @@ export function messageDraft(
   audience: Audience,
   selected: Map<string, string>,
   limit: number,
+  includeFutureUsers = false,
 ): MessageDraft | undefined {
   const target_ids = audience === "all" ? [] : [...selected.keys()].sort();
   if (audience !== "all" && (!target_ids.length || target_ids.length > limit)) return;
   if (!title.trim() || !body.trim() || title.length > 100 || body.length > 4000) return;
-  return { title: title.trim(), body: body.trim(), audience, target_ids };
+  return {
+    title: title.trim(), body: body.trim(), audience, target_ids,
+    ...(audience === "all" && includeFutureUsers ? { include_future_users: true } : {}),
+  };
 }
 
 // Only a confirmed combined action may retract a still-visible message.

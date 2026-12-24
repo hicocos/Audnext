@@ -1,5 +1,5 @@
 //! Administrator-authored inbox messages. No feedback tickets or external
-//! deliveries are created. The confirmed audience is immutable after sending.
+//! deliveries are created. An all-site message may also reach new accounts.
 use super::*;
 use crate::http::auth::single_header;
 use axum::{http::HeaderName, routing::delete};
@@ -15,6 +15,10 @@ pub(super) fn routes() -> Router<Api> {
             "/api/v1/admin/messages/{message_id}/history",
             delete(remove_history),
         )
+        .route(
+            "/api/v1/admin/messages/{message_id}/future-users",
+            put(future_users),
+        )
         .route("/api/v1/me/messages/{message_id}", get(detail))
 }
 
@@ -25,6 +29,8 @@ struct Draft {
     body: String,
     audience: String,
     target_ids: Vec<Uuid>,
+    #[serde(default)]
+    include_future_users: bool,
 }
 
 impl Draft {
@@ -37,6 +43,7 @@ impl Draft {
             || !length(&self.body, 4000)
             || !matches!(self.audience.as_str(), "all" | "users" | "groups")
             || (self.audience == "all") != self.target_ids.is_empty()
+            || (self.include_future_users && self.audience != "all")
             || self.target_ids.iter().any(Uuid::is_nil)
             || self.target_ids.windows(2).any(|pair| pair[0] == pair[1])
         {
@@ -49,7 +56,12 @@ impl Draft {
     // members between preview and send must require a new confirmation.
     fn snapshot(&self, actor: Uuid, recipients: &[Uuid]) -> String {
         let mut hash = Sha256::new();
-        hash.update(b"site-message-v1");
+        // Keep the legacy snapshot byte-for-byte when the option is off.
+        if self.include_future_users {
+            hash.update(b"site-message-v1-with-signups");
+        } else {
+            hash.update(b"site-message-v1");
+        }
         hash.update(actor.as_bytes());
         for text in [&self.title, &self.body, &self.audience] {
             hash.update(text.as_bytes());
@@ -166,7 +178,8 @@ async fn previous(
 ) -> Result<Option<Value>, Problem> {
     let draft = &input.draft;
     let row: Option<(bool, Value)> = sqlx::query_as(
-        "SELECT removed_at IS NULL AND snapshot=$3 AND title=$4 AND body=$5 AND audience=$6 AND target_ids=$7,
+        "SELECT removed_at IS NULL AND snapshot=$3 AND title=$4 AND body=$5 AND audience=$6 AND target_ids=$7
+                AND future_users_at_send=$8,
                 jsonb_build_object('message_id',message_id,'recipient_count',recipient_count)
          FROM site_messages WHERE sender_id=$1 AND idempotency_key=$2",
     )
@@ -177,6 +190,7 @@ async fn previous(
     .bind(&draft.body)
     .bind(&draft.audience)
     .bind(&draft.target_ids)
+    .bind(draft.include_future_users)
     .fetch_optional(conn)
     .await
     .map_err(pg::Error::from)?;
@@ -185,6 +199,17 @@ async fn previous(
         Some((true, result)) => Ok(Some(result)),
         None => Ok(None),
     }
+}
+
+// Pairs with the shared lock in deliver_site_messages_on_signup. Take it
+// before resolving the current audience so registration cannot fall between
+// that snapshot and publication. Registrations may still run in parallel.
+async fn lock_publication(conn: &mut PgConnection) -> Result<(), Problem> {
+    sqlx::query("SELECT pg_advisory_xact_lock(6064872074)")
+        .execute(conn)
+        .await
+        .map_err(pg::Error::from)?;
+    Ok(())
 }
 
 async fn deliver(
@@ -199,17 +224,21 @@ async fn deliver(
         return Ok(result);
     }
     let draft = &input.draft;
+    if draft.include_future_users {
+        lock_publication(conn).await?;
+    }
     let users = draft.recipients(conn, actor).await?;
     if draft.snapshot(actor, &users) != input.snapshot {
         return Err(changed());
     }
     let id: Option<Uuid> = sqlx::query_scalar(
-        "INSERT INTO site_messages(sender_id,idempotency_key,snapshot,title,body,audience,target_ids,recipient_count)
-         VALUES($1,$2,$3,$4,$5,$6,$7,$8)
+        "INSERT INTO site_messages(sender_id,idempotency_key,snapshot,title,body,audience,target_ids,recipient_count,
+                                   future_users_at_send,include_future_users)
+         VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$9)
          ON CONFLICT (sender_id,idempotency_key) DO NOTHING RETURNING message_id",
     )
     .bind(actor).bind(key).bind(&input.snapshot).bind(&draft.title).bind(&draft.body)
-    .bind(&draft.audience).bind(&draft.target_ids).bind(users.len() as i64)
+    .bind(&draft.audience).bind(&draft.target_ids).bind(users.len() as i64).bind(draft.include_future_users)
     .fetch_optional(&mut *conn).await.map_err(pg::Error::from)?;
     let Some(id) = id else {
         return previous(conn, actor, key, input)
@@ -230,7 +259,7 @@ async fn deliver(
         None,
         Some(actor),
         "site_message_sent",
-        receipt.clone(),
+        json!({"message_id":id,"recipient_count":users.len(),"include_future_users":draft.include_future_users}),
     )
     .await?;
     Ok(receipt)
@@ -253,15 +282,98 @@ async fn history(
                                       ON u.user_id=t.id AND u.erased_at IS NULL ORDER BY 1)
                ELSE ARRAY[]::text[] END,
             'sender',s.username,'created_at',m.created_at,'recalled_at',m.recalled_at,
-            'recipient_count',m.recipient_count,
-            'read_count',(SELECT count(*) FROM site_message_recipients r WHERE r.message_id=m.message_id AND r.read_at IS NOT NULL))
+            'include_future_users',m.include_future_users AND m.recalled_at IS NULL,
+            'future_users_revision',m.future_users_revision,
+            'recipient_count',receipts.total,'new_user_count',receipts.total-m.recipient_count,
+            'read_count',receipts.reads)
          FROM site_messages m JOIN users s ON m.sender_id=s.user_id
+         CROSS JOIN LATERAL (
+            SELECT count(*) AS total, count(r.read_at) AS reads
+            FROM site_message_recipients r WHERE r.message_id=m.message_id
+         ) receipts
          WHERE m.removed_at IS NULL AND ($1::uuid IS NULL OR (m.created_at,m.message_id) <
            (SELECT created_at,message_id FROM site_messages WHERE message_id=$1))
          ORDER BY m.created_at DESC,m.message_id DESC LIMIT 50",
     )
     .bind(page.after).fetch_all(&mut *conn).await.map_err(pg::Error::from)?;
     Ok(Json(rows))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeliverySetting {
+    revision: i64,
+    enabled: bool,
+}
+
+async fn future_users(
+    State(api): State<Api>,
+    path: Result<Path<String>, PathRejection>,
+    request: Request,
+) -> Result<StatusCode, Problem> {
+    let message = id(path)?;
+    let headers = request.headers().clone();
+    let setting = typed_input::<DeliverySetting>(request).await?;
+    if setting.revision < 1 {
+        return Err(Problem::InvalidFields);
+    }
+    let (mut conn, actor) = admin(&api, &headers, true).await?;
+    let mut tx = conn.begin().await.map_err(pg::Error::from)?;
+    lock_admin_write(&api, &mut tx, &headers, &actor).await?;
+    set_future_users(&mut tx, actor.user_id, message, setting).await?;
+    tx.commit().await.map_err(pg::Error::from)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn set_future_users(
+    conn: &mut PgConnection,
+    actor: Uuid,
+    message: Uuid,
+    setting: DeliverySetting,
+) -> Result<(), Problem> {
+    if setting.enabled {
+        lock_publication(conn).await?;
+    }
+    let (eligible, enabled, revision): (bool, bool, i64) = sqlx::query_as(
+        "SELECT audience='all' AND recalled_at IS NULL,include_future_users,future_users_revision
+         FROM site_messages WHERE message_id=$1 AND removed_at IS NULL FOR UPDATE",
+    )
+    .bind(message)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(pg::Error::from)?
+    .ok_or(Problem::Missing)?;
+    if !eligible {
+        return Err(Problem::Domain(
+            StatusCode::CONFLICT,
+            "MESSAGE_FUTURE_USERS_UNAVAILABLE",
+            "只有未撤回的全站消息可以设置新用户接收。",
+        ));
+    }
+    if enabled == setting.enabled {
+        return Ok(());
+    }
+    if revision != setting.revision {
+        return Err(Problem::Revision(revision));
+    }
+    sqlx::query(
+        "UPDATE site_messages SET include_future_users=$2,future_users_revision=future_users_revision+1
+         WHERE message_id=$1",
+    )
+    .bind(message)
+    .bind(setting.enabled)
+    .execute(&mut *conn)
+    .await
+    .map_err(pg::Error::from)?;
+    store::audit(
+        conn,
+        None,
+        Some(actor),
+        "site_message_future_users_changed",
+        json!({"message_id":message, "enabled":setting.enabled}),
+    )
+    .await?;
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -344,7 +456,7 @@ async fn apply_change(
                 "消息尚未撤回，请确认撤回并删除。",
             ));
         }
-        sqlx::query("UPDATE site_messages SET recalled_at=clock_timestamp(), recalled_by=$2 WHERE message_id=$1")
+        sqlx::query("UPDATE site_messages SET recalled_at=clock_timestamp(), recalled_by=$2, include_future_users=false WHERE message_id=$1")
             .bind(message).bind(actor).execute(&mut *conn).await.map_err(pg::Error::from)?;
         store::audit(
             conn,
@@ -413,7 +525,132 @@ mod tests {
             body: " 第一行\n第二行 🌱 ".into(),
             audience: "groups".into(),
             target_ids: vec![Uuid::from_u128(2), Uuid::from_u128(1)],
+            include_future_users: false,
         }
+    }
+
+    #[test]
+    fn future_delivery_is_explicit_and_bound_to_the_preview() {
+        let mut draft: Draft = serde_json::from_value(json!({
+            "title":"公告","body":"欢迎","audience":"all","target_ids":[]
+        }))
+        .unwrap();
+        assert!(!draft.include_future_users);
+        let actor = Uuid::new_v4();
+        let scope = draft.snapshot(actor, &[actor]);
+        draft.include_future_users = true;
+        draft.normalize().unwrap();
+        assert_ne!(draft.snapshot(actor, &[actor]), scope);
+        for audience in ["groups", "users"] {
+            draft.audience = audience.into();
+            draft.target_ids = vec![Uuid::new_v4()];
+            assert!(draft.normalize().is_err());
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires AUDNEXT_TEST_DATABASE_URL_FILE for a disposable migrated PostgreSQL database"]
+    async fn new_accounts_only_receive_active_opted_in_messages_once() {
+        let path = std::env::var("AUDNEXT_TEST_DATABASE_URL_FILE").unwrap();
+        let url = std::fs::read_to_string(path).unwrap();
+        let mut db = PgConnection::connect(url.trim()).await.unwrap();
+        let mut tx = db.begin().await.unwrap();
+        let actor = Uuid::new_v4();
+        let before = Uuid::new_v4();
+        let after = Uuid::new_v4();
+        let skipped = Uuid::new_v4();
+        let last = Uuid::new_v4();
+        let insert = "INSERT INTO users(user_id,username,password_hash,is_operator)
+                      VALUES($1,$1::uuid::text,'$argon2id$fixture',$2)";
+        sqlx::query(insert)
+            .bind(actor)
+            .bind(true)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query(insert)
+            .bind(before)
+            .bind(false)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let mut draft = Draft {
+            audience: "all".into(),
+            target_ids: vec![],
+            include_future_users: true,
+            ..sample()
+        };
+        draft.normalize().unwrap();
+        let audience = draft.recipients(&mut tx, actor).await.unwrap();
+        let input = Confirmation {
+            snapshot: draft.snapshot(actor, &audience),
+            draft,
+        };
+        let key = Uuid::new_v4();
+        let receipt = deliver(&mut tx, actor, key, &input).await.unwrap();
+        let id = Uuid::parse_str(receipt["message_id"].as_str().unwrap()).unwrap();
+        sqlx::query(insert)
+            .bind(after)
+            .bind(false)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let fresh: bool = sqlx::query_scalar(
+            "SELECT read_at IS NULL AND NOT dismissed FROM account_inbox
+                                               WHERE user_id=$1 AND notification_id=$2",
+        )
+        .bind(after)
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        assert!(fresh);
+        let setting = |revision, enabled| DeliverySetting { revision, enabled };
+        set_future_users(&mut tx, actor, id, setting(1, false))
+            .await
+            .unwrap();
+        sqlx::query(insert)
+            .bind(skipped)
+            .bind(false)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        assert!(matches!(
+            set_future_users(&mut tx, actor, id, setting(1, true)).await,
+            Err(Problem::Revision(2))
+        ));
+        assert_eq!(deliver(&mut tx, actor, key, &input).await.unwrap(), receipt);
+        set_future_users(&mut tx, actor, id, setting(2, true))
+            .await
+            .unwrap();
+        sqlx::query("UPDATE users SET disabled_at=NULL WHERE user_id=$1")
+            .bind(skipped)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let counts: (i64,i64) = sqlx::query_as(
+            "SELECT count(*),count(*) FILTER (WHERE user_id=$2) FROM site_message_recipients WHERE message_id=$1"
+        ).bind(id).bind(skipped).fetch_one(&mut *tx).await.unwrap();
+        assert_eq!(counts, (audience.len() as i64 + 1, 0));
+        apply_change(&mut tx, actor, id, Action::Recall)
+            .await
+            .unwrap();
+        assert!(
+            set_future_users(&mut tx, actor, id, setting(3, true))
+                .await
+                .is_err()
+        );
+        sqlx::query(insert)
+            .bind(last)
+            .bind(false)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let any: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT FROM site_message_recipients WHERE message_id=$1 AND (user_id=$2 OR NOT dismissed))"
+        ).bind(id).bind(last).fetch_one(&mut *tx).await.unwrap();
+        assert!(!any);
+        tx.rollback().await.unwrap();
     }
 
     #[test]
