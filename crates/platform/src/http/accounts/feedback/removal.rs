@@ -109,7 +109,7 @@ pub(super) async fn dismiss(
     let (mut conn, principal, _) = api.authenticate(&headers, true, false).await?;
     let mut tx = conn.begin().await.map_err(pg::Error::from)?;
     api.lock_write(&mut tx, &headers, &principal).await?;
-    if dismiss_ids(&mut tx, principal.user_id, &[notice], false).await? == 0 {
+    if dismiss_ids(&mut tx, principal.user_id, &[notice], false, true).await? == 0 {
         return Err(Problem::Missing);
     }
     tx.commit().await.map_err(pg::Error::from)?;
@@ -121,16 +121,26 @@ async fn dismiss_ids(
     user: Uuid,
     ids: &[Uuid],
     unread: bool,
+    include_messages: bool,
 ) -> Result<u64, Problem> {
-    Ok(sqlx::query(
+    let mut count = sqlx::query(
         "UPDATE feedback_notifications SET dismissed=true
           WHERE user_id=$1 AND notification_id=ANY($2) AND NOT dismissed AND (NOT $3 OR read_at IS NULL)"
-    ).bind(user).bind(ids).bind(unread).execute(conn).await.map_err(pg::Error::from)?.rows_affected())
+    ).bind(user).bind(ids).bind(unread).execute(&mut *conn).await.map_err(pg::Error::from)?.rows_affected();
+    if include_messages {
+        count += sqlx::query(
+            "UPDATE site_message_recipients SET dismissed=true
+             WHERE user_id=$1 AND message_id=ANY($2) AND NOT dismissed AND (NOT $3 OR read_at IS NULL)"
+        ).bind(user).bind(ids).bind(unread).execute(conn).await.map_err(pg::Error::from)?.rows_affected();
+    }
+    Ok(count)
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Selection {
+    #[serde(default)]
+    include_messages: bool,
     unread: bool,
     snapshot: Option<String>,
 }
@@ -145,24 +155,37 @@ pub(super) async fn cleanup(
     let mut tx = conn.begin().await.map_err(pg::Error::from)?;
     api.lock_write(&mut tx, &headers, &principal).await?;
     let mut ids: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT notification_id FROM feedback_notifications
+        "SELECT notification_id FROM account_inbox
           WHERE user_id=$1 AND NOT dismissed AND (NOT $2 OR read_at IS NULL)
+            AND ($4 OR feedback_id IS NOT NULL)
           ORDER BY created_at,notification_id LIMIT $3",
     )
     .bind(principal.user_id)
     .bind(input.unread)
     .bind((LIMIT + 1) as i64)
+    .bind(input.include_messages)
     .fetch_all(&mut *tx)
     .await
     .map_err(pg::Error::from)?;
     let preview = Preview::check(
-        "notifications",
+        if input.include_messages {
+            "inbox"
+        } else {
+            "notifications"
+        },
         principal.user_id,
         &mut ids,
         input.snapshot.as_deref(),
     )?;
     if input.snapshot.is_some()
-        && dismiss_ids(&mut tx, principal.user_id, &ids, input.unread).await?
+        && dismiss_ids(
+            &mut tx,
+            principal.user_id,
+            &ids,
+            input.unread,
+            input.include_messages,
+        )
+        .await?
             != preview.count as u64
     {
         return Err(Problem::Conflict);

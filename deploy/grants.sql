@@ -142,6 +142,12 @@ GRANT SELECT ON automatic_scan_limits TO :"worker_role";
 GRANT UPDATE (device_limit,playback_limit,download_limit,download_seconds,scan_queue,transcode_queue,
     sync_batch,admin_batch) ON site_rules TO :"api_role";
 \endif
+SELECT to_regclass('public.site_messages') IS NOT NULL AS have_site_messages \gset
+\if :have_site_messages
+GRANT SELECT, INSERT, UPDATE (recalled_at, recalled_by) ON site_messages TO :"api_role";
+GRANT SELECT, INSERT, UPDATE (read_at, dismissed) ON site_message_recipients TO :"api_role";
+GRANT SELECT ON account_inbox TO :"api_role";
+\endif
 GRANT SELECT, INSERT ON account_events, feedback TO :"api_role";
 GRANT SELECT, INSERT, UPDATE (uses,revoked_at) ON invitations TO :"api_role";
 SELECT to_regclass('public.abs_local_sessions') IS NOT NULL AS have_abs_listening \gset

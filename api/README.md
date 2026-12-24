@@ -99,6 +99,7 @@ App 用设备证书和原生 Bearer 从 App 入口调用 `GET /api/v1/items/{ite
 | 任务与优惠 | 管理员通过 `GET /api/v1/admin/membership-points/overview` 查看当日统计，通过 `GET/PUT /api/v1/admin/membership-points/policy` 维护政策。旧客户端省略 `rewards` 可保留现有规则。日价乘以天数后，恰好 7、30、365 天分别减免对应百分比，最终价格向上取整。 |
 | 领取奖励 | 已登录读者从 `GET /api/v1/me/membership-points` 的 `progress.day` 读取北京时间当日日期。向 `POST /api/v1/me/membership-points/claim` 提交 `{"task":"checkin","day":"2026-03-06"}` 或将任务改为 `listening`。开启签到验证后，签到请求须附带本次 `geetest` 结果。以账号、任务和日期去重，重试返回最新钱包。任务规则见[积分与会员](../docs/accounts.md#积分与会员)。 |
 | 积分续期 | 已登录读者通过 `GET /api/v1/me/membership-points` 读余额和费率，再调用 `POST /api/v1/me/renew-membership`。会员到期后可在 168 小时保留期内使用 `/api/v1/auth/membership-points` 和 `/api/v1/auth/renew-membership`，按契约提供账号凭据。 |
+| 站内消息 | 站点声明 `site_messages=true` 时，收件箱加 `include_messages=true` 读取管理员消息和反馈。后台先预览收件人数再发送。详见[站内消息和反馈通知](../docs/develop/api.md#站内消息和反馈通知)。 |
 | 邮件通知 | 管理员用 `PUT /api/v1/admin/smtp` 保存发信配置，再用 `POST /api/v1/admin/smtp/test` 测试。返回 `204` 表示 SMTP 服务器已接受邮件。读者通过 `/api/v1/me/email` 设置接收偏好，通过 `/api/v1/me/email/verify` 验证地址。[账号与通知](../docs/accounts.md) |
 | 用户邮箱限制 | `/api/v1/admin/smtp` 的 `email_filter` 包含 `enabled`、`mode`（`allowlist` 或 `blocklist`）和 `keywords`（用逗号或换行分隔）。省略整个对象保留原设置。注册、绑定或换绑地址不符合[关键词规则](../docs/accounts.md#邮件)时返回 `422 EMAIL_RESTRICTED`。公开站点信息不包含名单。 |
 

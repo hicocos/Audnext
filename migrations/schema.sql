@@ -3883,3 +3883,63 @@ FROM (
            v.days,v.expires_at,v.uses,v.max_uses,v.revoked_at,v.disabled_at,v.revision
     FROM renewal_codes v WHERE v.removed_at IS NULL
 ) c JOIN invite_batches b ON b.batch_id=c.batch_id;
+-- migration: 0072_site_messages
+-- Freeze the audience at send time. Keep a single copy of the text and
+-- separate read/dismissal state for each account, including after recall.
+CREATE TABLE site_messages (
+    message_id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    sender_id uuid NOT NULL REFERENCES users,
+    idempotency_key uuid NOT NULL,
+    snapshot text NOT NULL CHECK (snapshot ~ '^[a-f0-9]{64}$'),
+    title text NOT NULL CHECK (char_length(btrim(title)) BETWEEN 1 AND 100),
+    body text NOT NULL CHECK (char_length(btrim(body)) BETWEEN 1 AND 4000),
+    audience text NOT NULL CHECK (audience IN ('all','groups','users')),
+    target_ids uuid[] NOT NULL,
+    recipient_count bigint NOT NULL CHECK (recipient_count > 0),
+    created_at timestamptz NOT NULL DEFAULT statement_timestamp(),
+    recalled_at timestamptz,
+    recalled_by uuid REFERENCES users,
+    CHECK ((recalled_at IS NULL) = (recalled_by IS NULL)),
+    CHECK ((audience = 'all') = (cardinality(target_ids) = 0)),
+    UNIQUE (sender_id, idempotency_key)
+);
+CREATE INDEX site_messages_history ON site_messages (created_at DESC, message_id DESC);
+
+CREATE TABLE site_message_recipients (
+    message_id uuid NOT NULL REFERENCES site_messages ON DELETE CASCADE,
+    user_id uuid REFERENCES users,
+    read_at timestamptz,
+    dismissed boolean NOT NULL DEFAULT false,
+    UNIQUE (message_id, user_id),
+    CHECK (user_id IS NOT NULL OR dismissed)
+);
+CREATE INDEX site_message_inbox ON site_message_recipients (user_id, message_id);
+CREATE INDEX site_message_reads ON site_message_recipients (message_id) WHERE read_at IS NOT NULL;
+
+-- A per-user cursor spans both sources. Keep dismissed rows as pagination
+-- anchors, but never include the text or any other recipient in the view.
+CREATE VIEW account_inbox WITH (security_invoker = true) AS
+    SELECT notification_id, user_id, created_at, read_at, dismissed,
+           feedback_id, feedback_revision, status, NULL::text AS title
+    FROM feedback_notifications
+    UNION ALL
+    SELECT message_id, user_id, created_at, read_at, dismissed OR recalled_at IS NOT NULL,
+           NULL::uuid, NULL::bigint, NULL::text, title
+    FROM site_message_recipients JOIN site_messages USING (message_id);
+
+-- Preserve aggregate read counts without retaining an erased account's
+-- delivery history or its identity in a manually selected audience.
+CREATE FUNCTION forget_site_messages() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $$
+BEGIN
+    UPDATE site_messages m SET target_ids=array_replace(target_ids,NEW.user_id,NULL::uuid)
+    WHERE m.audience='users' AND m.message_id IN
+        (SELECT message_id FROM site_message_recipients WHERE user_id=NEW.user_id);
+    UPDATE site_message_recipients SET user_id=NULL,dismissed=true
+    WHERE user_id=NEW.user_id;
+    RETURN NULL;
+END $$;
+REVOKE ALL ON FUNCTION forget_site_messages() FROM PUBLIC;
+CREATE TRIGGER erase_site_messages AFTER UPDATE OF erased_at ON users
+FOR EACH ROW WHEN (OLD.erased_at IS NULL AND NEW.erased_at IS NOT NULL)
+EXECUTE FUNCTION forget_site_messages();

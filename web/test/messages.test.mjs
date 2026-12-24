@@ -1,0 +1,25 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { messageDraft, audienceName } from "../src/lib/messages.ts";
+
+const chosen = new Map([["2", "听友会"], ["1", "试读组"]]);
+
+test("target selection cannot accidentally widen to the entire site", () => {
+  for (const audience of ["groups", "users"]) {
+    assert.equal(messageDraft("标题", "内容", audience, new Map(), 5), undefined);
+    assert.equal(messageDraft("标题", "内容", audience, chosen, 1), undefined);
+    assert.deepEqual(messageDraft(" 标题 ", " 正文\n内容 ", audience, chosen, 2), {
+      title: "标题", body: "正文\n内容", audience, target_ids: ["1", "2"],
+    });
+  }
+  assert.deepEqual(messageDraft("标题", "内容", "all", chosen, 1).target_ids, []);
+  assert.equal(audienceName("all", []), "全站用户");
+  assert.equal(audienceName("groups", [...chosen.values()]), "角色组 · 听友会、试读组");
+});
+
+test("empty or oversized titles and bodies cannot be previewed", () => {
+  for (const [title, body] of [[" ", "body"], ["title", "\n"], ["书".repeat(101), "x"], ["x", "书".repeat(4001)]]) {
+    assert.equal(messageDraft(title, body, "all", new Map(), 10), undefined);
+  }
+  assert.ok(messageDraft("书".repeat(100), "文".repeat(4000), "all", new Map(), 10));
+});

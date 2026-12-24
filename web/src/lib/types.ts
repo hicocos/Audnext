@@ -28,6 +28,7 @@ export interface SiteInfo {
   web_playback: boolean;
   track_favorites?: boolean;
   collection_tracks?: boolean;
+  site_messages?: boolean;
   web_download?: boolean;
   media_notice?: MediaNotice;
 }
@@ -382,12 +383,20 @@ export interface UsageLimits {
   admin_batch: number;
 }
 
-export interface InAppNotification {
+export type InAppNotification = {
   created_at: string;
   notification_id: string;
-  feedback_id: string;
-  status: string;
   read_at: string | null;
+} & (
+  | { kind: "message"; title: string }
+  | { kind?: undefined; feedback_id: string; status: string; category?: string }
+);
+
+export interface SiteMessage {
+  message_id: string;
+  title: string;
+  body: string;
+  created_at: string;
 }
 
 export interface Grant {

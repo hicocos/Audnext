@@ -1,23 +1,26 @@
 import { useEffect, useRef, useState } from "react";
 import { Link, useLocation } from "react-router";
 import { Popover } from "@base-ui/react/popover";
-import { ArrowRight, Bell, Check, ChevronRight, LoaderCircle, MailOpen, X } from "lucide-react";
+import { ArrowRight, Bell, Check, ChevronRight, LoaderCircle, MailOpen, SquarePen, X } from "lucide-react";
 import { useAccountData } from "@/hooks/useAccountData";
 import { useVisibleRefresh } from "@/hooks/useVisibleRefresh";
 import { FEEDBACK_CATEGORIES, FEEDBACK_STATES, formatShortDateTime } from "@/lib/format";
 import type { InAppNotification } from "@/lib/types";
-import { GlassModal } from "@/components/glass";
-import { Feedback, noticeReadEvent, useNotice, ReadThroughButton } from "@/components/personal/Feedback";
+import { useApp } from "@/contexts/AppContext";
+import { NoticeDialog, noticeReadEvent, useNotice, ReadThroughButton } from "@/components/personal/Feedback";
 
 interface InboxSummary {
   unread: number;
-  items: (InAppNotification & { category: string })[];
+  items: InAppNotification[];
 }
 
 export function NotificationBell() {
   const { key } = useLocation();
   const [expanded, setExpanded] = useState(false);
-  const { data, loading, error, reload } = useAccountData<InboxSummary>("/me/notifications/summary");
+  const { site, profile } = useApp();
+  const { data, loading, error, reload } = useAccountData<InboxSummary>(
+    "/me/notifications/summary" + (site?.site_messages ? "?include_messages=true" : ""),
+  );
   const { open, opening, detail, close, cancel } = useNotice();
   const unread = data?.unread ?? 0;
   const latest = data?.items.find((item) => !item.read_at);
@@ -25,9 +28,9 @@ export function NotificationBell() {
   const trigger = useRef<HTMLButtonElement>(null);
   const [ring, setRing] = useState(false);
   const checkedAt = useRef(0);
-  useVisibleRefresh(!expanded, () => {
-    if (!loading) reload();
-  }, 90_000);
+  useVisibleRefresh(!detail, () => {
+    if (!loading && !opening) reload();
+  }, 90_000, { onFocus: true, minInterval: 10_000 });
 
   useEffect(() => {
     window.addEventListener(noticeReadEvent, reload);
@@ -85,6 +88,16 @@ export function NotificationBell() {
               <div className="notice-head">
                 <Popover.Title>站内消息</Popover.Title>
                 {data && <span>{unread ? `${unread} 条未读` : "暂无未读"}</span>}
+                {profile?.administrator && site?.site_messages && (
+                  <Link
+                    to="/admin/messages?compose=1"
+                    className="notice-compose"
+                    aria-label="新建站内消息"
+                    title="新建站内消息"
+                  >
+                    <SquarePen size={17} />
+                  </Link>
+                )}
                 <Popover.Close aria-label="关闭消息">
                   <X size={17} />
                 </Popover.Close>
@@ -112,9 +125,11 @@ export function NotificationBell() {
                           )}
                         </span>
                         <span className="min-w-0 flex-1">
-                          <strong>
-                            {FEEDBACK_CATEGORIES[row.category] || "反馈"} ·{" "}
-                            {FEEDBACK_STATES[row.status] || "有更新"}
+                          <strong className="line-clamp-2 [overflow-wrap:anywhere]">
+                            {row.kind === "message"
+                              ? row.title
+                              : (FEEDBACK_CATEGORIES[row.category ?? ""] || "反馈") +
+                                " · " + (FEEDBACK_STATES[row.status] || "有更新")}
                           </strong>
                           <time dateTime={row.created_at}>{formatShortDateTime(row.created_at)}</time>
                         </span>
@@ -147,16 +162,13 @@ export function NotificationBell() {
         </Popover.Portal>
       </Popover.Root>
       {detail && (
-        <GlassModal
-          open
-          title="反馈详情"
-          onClose={() => {
+        <NoticeDialog
+          row={detail}
+          close={() => {
             close();
             requestAnimationFrame(() => trigger.current?.focus({ preventScroll: true }));
           }}
-        >
-          <Feedback row={detail} />
-        </GlassModal>
+        />
       )}
     </>
   );

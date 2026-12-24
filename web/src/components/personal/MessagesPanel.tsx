@@ -5,24 +5,29 @@ import { useEffect, useState } from "react";
 import { Bell, ChevronRight } from "lucide-react";
 import { FEEDBACK_STATES, formatShortDateTime } from "@/lib/format";
 import type { FeedbackRecord, InAppNotification } from "@/lib/types";
+import { useVisibleRefresh } from "@/hooks/useVisibleRefresh";
 import { useArrayPages } from "@/hooks/useArrayPages";
 import { FeedbackComposer } from "@/components/FeedbackModal";
 import { LoadError } from "@/components/ReaderState";
-import { GlassBadge, GlassButton, GlassCard, GlassModal } from "@/components/glass";
+import { GlassBadge, GlassButton, GlassCard } from "@/components/glass";
 
-import { Feedback, useNotice, noticeReadEvent, ReadThroughButton } from "./Feedback";
+import { Feedback, NoticeDialog, useNotice, noticeReadEvent, ReadThroughButton } from "./Feedback";
 
 export function MessagesPanel() {
-  const { accountRequest } = useApp();
+  const { accountRequest, site } = useApp();
+  const messages = !!site?.site_messages;
   const refreshNotices = () => window.dispatchEvent(new CustomEvent(noticeReadEvent, { detail: null }));
   const [unreadOnly, setUnreadOnly] = useState(false);
   const inbox = useArrayPages<InAppNotification>(
-    "/me/notifications?recent=true" + (unreadOnly ? "&unread=true" : ""),
+    "/me/notifications?recent=true" + (messages ? "&include_messages=true" : "") + (unreadOnly ? "&unread=true" : ""),
     "notification_id",
   );
   const feed = useArrayPages<FeedbackRecord>("/me/feedback?recent=true", "feedback_id");
   const { opening, open, detail, close } = useNotice();
   const { setRows, reload: reloadInbox } = inbox;
+  useVisibleRefresh(messages && !opening && !detail, () => {
+    if (!inbox.loading) void reloadInbox();
+  }, 90_000, { onFocus: true, minInterval: 10_000 });
   useEffect(() => {
     const mark = (event: Event) => {
       const id = (event as CustomEvent<string | null>).detail;
@@ -37,7 +42,7 @@ export function MessagesPanel() {
     return () => window.removeEventListener(noticeReadEvent, mark);
   }, [setRows, unreadOnly, reloadInbox]);
   useEffect(() => {
-    if (detail) {
+    if (detail && "feedback_id" in detail) {
       feed.setRows((rows) => rows.map((row) => (row.feedback_id === detail.feedback_id ? detail : row)));
     }
   }, [detail, feed.setRows]);
@@ -56,7 +61,7 @@ export function MessagesPanel() {
                 text="清理"
                 title={unreadOnly ? "清理未读消息" : "清理站内消息"}
                 disabled={inbox.loading || !!opening}
-                cleanup={{ path: "/me/notifications/cleanup", scope: { unread: unreadOnly } }}
+                cleanup={{ path: "/me/notifications/cleanup", scope: { unread: unreadOnly, ...(messages ? { include_messages: true } : {}) } }}
                 onRemoved={refreshNotices}
               >
                 {unreadOnly ? "删除全部未读消息。" : "删除全部已读和未读消息。"}
@@ -112,7 +117,9 @@ export function MessagesPanel() {
                 onClick={() => open(row)}
               >
                 {!row.read_at && <GlassBadge tone="accent">未读</GlassBadge>}
-                <span className="min-w-28 flex-1">反馈{FEEDBACK_STATES[row.status] || "有更新"}</span>
+                <span className="line-clamp-2 min-w-28 flex-1 [overflow-wrap:anywhere]">
+                  {row.kind === "message" ? row.title : "反馈" + (FEEDBACK_STATES[row.status] || "有更新")}
+                </span>
                 <time className="text-xs tabular-nums text-[var(--ink-muted)]">
                   {formatShortDateTime(row.created_at)}
                 </time>
@@ -125,7 +132,9 @@ export function MessagesPanel() {
                 remove={() => accountRequest("/me/notifications/" + row.notification_id, "DELETE")}
                 onRemoved={refreshNotices}
               >
-                删除 {formatShortDateTime(row.created_at)} 的这条消息？仍可在「我的反馈」查看回复。
+                {row.kind === "message"
+                  ? "从收件箱删除「" + row.title + "」？删除后无法恢复。"
+                  : "删除 " + formatShortDateTime(row.created_at) + " 的这条消息？仍可在「我的反馈」查看回复。"}
               </RemoveRecords>
             </li>
           ))}
@@ -194,11 +203,7 @@ export function MessagesPanel() {
           </GlassButton>
         )}
       </GlassCard>
-      {detail && (
-        <GlassModal open onClose={close} title="反馈详情">
-          <Feedback row={detail} />
-        </GlassModal>
-      )}
+      {detail && <NoticeDialog row={detail} close={close} />}
     </>
   );
 }

@@ -3,15 +3,15 @@ import { Link } from "react-router";
 import { ArrowRight, CheckCheck } from "lucide-react";
 import { useApp } from "@/contexts/AppContext";
 import { useToast } from "@/contexts/ToastContext";
-import { describeError } from "@/lib/api";
+import { ApiError, describeError } from "@/lib/api";
 import { FEEDBACK_CATEGORIES, FEEDBACK_STATES, formatShortDateTime } from "@/lib/format";
-import type { FeedbackRecord, InAppNotification } from "@/lib/types";
-import { GlassBadge, GlassButton } from "@/components/glass";
+import type { FeedbackRecord, InAppNotification, SiteMessage } from "@/lib/types";
+import { GlassBadge, GlassButton, GlassModal } from "@/components/glass";
 
 export const noticeReadEvent = "audnext:notice-read";
 
 export function ReadThroughButton({ through, disabled }: { through: string; disabled?: boolean }) {
-  const { accountRequest } = useApp();
+  const { accountRequest, site } = useApp();
   const { notify } = useToast();
   const [busy, setBusy] = useState(false);
   async function mark() {
@@ -19,7 +19,7 @@ export function ReadThroughButton({ through, disabled }: { through: string; disa
     setBusy(true);
     try {
       const result = await accountRequest<{ updated: number }>(
-        "/me/notifications/" + through + "/read-through",
+        "/me/notifications/" + through + "/read-through" + (site?.site_messages ? "?include_messages=true" : ""),
         "PUT",
       );
       window.dispatchEvent(new CustomEvent(noticeReadEvent, { detail: null }));
@@ -52,7 +52,7 @@ export function useNotice() {
   const { accountRequest } = useApp();
   const { notify } = useToast();
   const [opening, setOpening] = useState("");
-  const [detail, setDetail] = useState<FeedbackRecord>();
+  const [detail, setDetail] = useState<FeedbackRecord | SiteMessage>();
   const request = useRef<AbortController | null>(null);
   useEffect(() => () => request.current?.abort(), []);
   const cancel = () => {
@@ -66,8 +66,10 @@ export function useNotice() {
     request.current = controller;
     setOpening(notice.notification_id);
     try {
-      const row = await accountRequest<FeedbackRecord>(
-        "/me/feedback/" + notice.feedback_id,
+      const row = await accountRequest<FeedbackRecord | SiteMessage>(
+        notice.kind === "message"
+          ? "/me/messages/" + notice.notification_id
+          : "/me/feedback/" + notice.feedback_id,
         "GET",
         undefined,
         undefined,
@@ -80,7 +82,12 @@ export function useNotice() {
         window.dispatchEvent(new CustomEvent(noticeReadEvent, { detail: notice.notification_id }));
       }
     } catch (e) {
-      if (!controller.signal.aborted) notify(describeError(e), "error");
+      if (controller.signal.aborted) return;
+      if (notice.kind === "message" && e instanceof ApiError && e.status === 404) {
+        setDetail(undefined);
+        window.dispatchEvent(new CustomEvent(noticeReadEvent, { detail: null }));
+        notify("消息已撤回或删除", "info");
+      } else notify(describeError(e), "error");
     } finally {
       if (request.current === controller) {
         request.current = null;
@@ -89,6 +96,25 @@ export function useNotice() {
     }
   };
   return { opening, open, detail, cancel, close: () => setDetail(undefined) };
+}
+
+export function NoticeDialog({ row, close }: { row: FeedbackRecord | SiteMessage; close: () => void }) {
+  const message = "message_id" in row;
+  return (
+    <GlassModal open title={message ? "站内消息" : "反馈详情"} onClose={close}>
+      {message ? (
+        <article className="space-y-3 [overflow-wrap:anywhere]">
+          <h3 className="text-lg font-semibold">{row.title}</h3>
+          <time className="block text-xs text-[var(--ink-muted)]" dateTime={row.created_at}>
+            站点管理员 · {formatShortDateTime(row.created_at)}
+          </time>
+          <p className="select-text text-sm leading-7 whitespace-pre-wrap">{row.body}</p>
+        </article>
+      ) : (
+        <Feedback row={row} />
+      )}
+    </GlassModal>
+  );
 }
 
 export function Feedback({ row }: { row: FeedbackRecord }) {

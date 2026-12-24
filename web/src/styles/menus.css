@@ -185,6 +185,7 @@
   color: var(--ink-muted);
   font-size: 0.8125rem;
 }
+.notice-head .notice-compose,
 .notice-head button {
   display: grid;
   place-items: center;
@@ -193,6 +194,14 @@
   margin-left: auto;
   border-radius: 50%;
   color: var(--ink-muted);
+}
+.notice-head .notice-compose {
+  flex-shrink: 0;
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+.notice-compose + button {
+  margin-left: 0;
 }
 .notice-list button,
 .notice-retry,

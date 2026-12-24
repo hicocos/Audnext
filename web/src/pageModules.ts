@@ -25,6 +25,7 @@ const adminPages = {
   users: () => import("@/pages/admin/AdminUsersPage").then((m) => ({ default: m.AdminUsersPage })),
   groups: () => import("@/pages/admin/AdminGroupsPage").then((m) => ({ default: m.AdminGroupsPage })),
   invites: () => import("@/pages/admin/AdminInvitesPage").then((m) => ({ default: m.AdminInvitesPage })),
+  messages: () => import("@/pages/admin/AdminMessagesPage").then((m) => ({ default: m.AdminMessagesPage })),
   feedback: () => import("@/pages/admin/AdminFeedbackPage").then((m) => ({ default: m.AdminFeedbackPage })),
   settings: () => import("@/pages/admin/AdminSettingsPage").then((m) => ({ default: m.AdminSettingsPage })),
   points: () => import("@/pages/admin/AdminPointsPage").then((m) => ({ default: m.AdminPointsPage })),

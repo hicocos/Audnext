@@ -497,12 +497,26 @@ async fn delivery_history(
 
 #[derive(Deserialize)]
 struct InboxPage {
+    #[serde(default)]
+    include_messages: bool,
     after: Option<Uuid>,
     #[serde(default)]
     recent: bool,
     #[serde(default)]
     unread: bool,
 }
+
+// Clients that require feedback_id on every row keep their existing list,
+// unread count and bulk operations until they explicitly opt in.
+#[derive(Deserialize)]
+struct InboxScope {
+    #[serde(default)]
+    include_messages: bool,
+}
+
+const NOTICE: &str = "CASE WHEN n.feedback_id IS NOT NULL THEN to_jsonb(n)-'user_id'-'dismissed'-'title'
+                     ELSE jsonb_build_object('kind','message','title',n.title,
+                       'notification_id',n.notification_id,'created_at',n.created_at,'read_at',n.read_at) END";
 
 async fn inbox(
     State(api): State<Api>,
@@ -513,48 +527,56 @@ async fn inbox(
     let Query(page) = query.map_err(|_| Problem::Invalid)?;
     let order = if page.recent {
         "($2::uuid IS NULL OR (created_at, notification_id) <
-           (SELECT created_at, notification_id FROM feedback_notifications
-            WHERE user_id=$1 AND notification_id=$2))
+           (SELECT created_at, notification_id FROM account_inbox
+            WHERE user_id=$1 AND notification_id=$2 AND ($4 OR feedback_id IS NOT NULL)))
          ORDER BY created_at DESC, notification_id DESC"
     } else {
         "($2::uuid IS NULL OR notification_id>$2) ORDER BY notification_id"
     };
     Ok(Json(
         sqlx::query_scalar(&format!(
-            "SELECT to_jsonb(n)-'user_id'-'dismissed' FROM feedback_notifications n
-             WHERE user_id=$1 AND NOT dismissed AND (NOT $3 OR read_at IS NULL) AND {order} LIMIT 50",
+            "SELECT {NOTICE} FROM account_inbox n
+             WHERE user_id=$1 AND NOT dismissed AND (NOT $3 OR read_at IS NULL)
+               AND ($4 OR feedback_id IS NOT NULL) AND {order} LIMIT 50",
         ))
         .bind(principal.user_id)
         .bind(page.after)
         .bind(page.unread)
+        .bind(page.include_messages)
         .fetch_all(&mut *conn)
         .await
         .map_err(pg::Error::from)?,
     ))
 }
 
-// The list cursor is an opaque UUID, not a time. Count the entire inbox in
-// the same snapshot as the bounded preview, without fetching feedback bodies.
-async fn inbox_summary(State(api): State<Api>, headers: HeaderMap) -> Result<Json<Value>, Problem> {
+// Count and preview in the same snapshot, without reading message bodies.
+async fn inbox_summary(
+    State(api): State<Api>,
+    headers: HeaderMap,
+    query: Result<Query<InboxScope>, QueryRejection>,
+) -> Result<Json<Value>, Problem> {
     let (mut conn, principal, _) = api.authenticate(&headers, false, false).await?;
-    let summary = sqlx::query_scalar(
+    let Query(scope) = query.map_err(|_| Problem::Invalid)?;
+    let summary = sqlx::query_scalar(&format!(
         "WITH recent AS (
-            SELECT notification_id, feedback_id, feedback_revision, status, created_at, read_at,
+            SELECT {NOTICE} AS notice, feedback_id, created_at, notification_id, read_at,
                    count(*) FILTER (WHERE read_at IS NULL) OVER () AS unread
-            FROM feedback_notifications
-            WHERE user_id = $1 AND NOT dismissed
+            FROM account_inbox n
+            WHERE user_id = $1 AND NOT dismissed AND ($2 OR feedback_id IS NOT NULL)
             ORDER BY (read_at IS NULL) DESC, created_at DESC, notification_id DESC
             LIMIT 5
          )
          SELECT jsonb_build_object(
             'unread', coalesce(max(n.unread), 0),
             'items', coalesce(jsonb_agg(
-                (to_jsonb(n) - 'unread') || jsonb_build_object('category', f.category)
+                CASE WHEN n.feedback_id IS NULL THEN n.notice
+                     ELSE n.notice || jsonb_build_object('category', f.category) END
                 ORDER BY (n.read_at IS NULL) DESC, n.created_at DESC, n.notification_id DESC
             ), '[]'::jsonb)
-         ) FROM recent n JOIN feedback f ON f.feedback_id = n.feedback_id AND f.user_id = $1",
-    )
+         ) FROM recent n LEFT JOIN feedback f ON f.feedback_id = n.feedback_id AND f.user_id = $1",
+    ))
     .bind(principal.user_id)
+    .bind(scope.include_messages)
     .fetch_one(&mut *conn)
     .await
     .map_err(pg::Error::from)?;
@@ -574,38 +596,58 @@ async fn mark_read(
         "UPDATE feedback_notifications SET read_at=coalesce(read_at,clock_timestamp()) WHERE user_id=$1 AND notification_id=$2 AND NOT dismissed",
     ).bind(principal.user_id).bind(notice).execute(&mut *tx).await.map_err(pg::Error::from)?;
     if updated.rows_affected() == 0 {
-        return Err(Problem::Missing);
+        let receipt = sqlx::query(
+            "UPDATE site_message_recipients SET read_at=coalesce(read_at,clock_timestamp())
+             WHERE user_id=$1 AND message_id=$2 AND NOT dismissed",
+        )
+        .bind(principal.user_id)
+        .bind(notice)
+        .execute(&mut *tx)
+        .await
+        .map_err(pg::Error::from)?;
+        if receipt.rows_affected() == 0 {
+            return Err(Problem::Missing);
+        }
     }
     tx.commit().await.map_err(pg::Error::from)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
-// Use the latest unread row from the displayed summary as a high-water mark.
-// Notifications arriving after that row stay unread, including on retries.
+// The displayed row bounds both sources. Newer arrivals stay unread on retry.
 async fn mark_read_through(
     State(api): State<Api>,
     headers: HeaderMap,
     path: Result<Path<String>, PathRejection>,
+    query: Result<Query<InboxScope>, QueryRejection>,
 ) -> Result<Json<Value>, Problem> {
     let notice = id(path)?;
+    let Query(scope) = query.map_err(|_| Problem::Invalid)?;
     let (mut conn, principal, _) = api.authenticate(&headers, true, false).await?;
     let mut tx = conn.begin().await.map_err(pg::Error::from)?;
     api.lock_write(&mut tx, &headers, &principal).await?;
     let updated: i64 = sqlx::query_scalar(
         "WITH boundary AS (
-            SELECT created_at, notification_id FROM feedback_notifications
-            WHERE user_id=$1 AND notification_id=$2 AND NOT dismissed
+            SELECT created_at, notification_id FROM account_inbox
+            WHERE user_id=$1 AND notification_id=$2 AND NOT dismissed AND ($3 OR feedback_id IS NOT NULL)
          ), changed AS (
             UPDATE feedback_notifications n SET read_at=statement_timestamp()
             FROM boundary b
             WHERE n.user_id=$1 AND n.read_at IS NULL AND NOT n.dismissed
               AND (n.created_at, n.notification_id) <= (b.created_at, b.notification_id)
             RETURNING 1
+         ), messages AS (
+            UPDATE site_message_recipients r SET read_at=statement_timestamp()
+            FROM boundary b, site_messages m
+            WHERE $3 AND r.user_id=$1 AND r.message_id=m.message_id AND r.read_at IS NULL
+              AND NOT r.dismissed AND m.recalled_at IS NULL
+              AND (m.created_at, m.message_id) <= (b.created_at, b.notification_id)
+            RETURNING 1
          )
-         SELECT (SELECT count(*) FROM changed) FROM boundary",
+         SELECT (SELECT count(*) FROM changed) + (SELECT count(*) FROM messages) FROM boundary",
     )
     .bind(principal.user_id)
     .bind(notice)
+    .bind(scope.include_messages)
     .fetch_optional(&mut *tx)
     .await
     .map_err(pg::Error::from)?

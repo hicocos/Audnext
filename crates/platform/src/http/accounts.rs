@@ -36,6 +36,7 @@ mod groups;
 pub(super) mod invites;
 mod mail_templates;
 mod membership;
+mod messages;
 mod operations;
 mod plugins;
 mod renewal;
@@ -68,6 +69,7 @@ pub(super) fn routes() -> Router<Api> {
         .merge(feedback::routes())
         .merge(mail_templates::routes())
         .merge(membership::routes())
+        .merge(messages::routes())
         .merge(renewal::routes())
         .merge(operations::routes())
         .merge(plugins::routes())
@@ -189,6 +191,7 @@ async fn site(State(api): State<Api>) -> Result<Json<Value>, Problem> {
     site["setup_required"] = json!(api.web_setup && !settings.initialized);
     site["track_favorites"] = json!(true);
     site["collection_tracks"] = json!(true);
+    site["site_messages"] = json!(true);
     if settings.book_requests {
         site["book_requests"] = json!(true);
     }
