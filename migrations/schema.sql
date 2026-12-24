@@ -3943,3 +3943,31 @@ REVOKE ALL ON FUNCTION forget_site_messages() FROM PUBLIC;
 CREATE TRIGGER erase_site_messages AFTER UPDATE OF erased_at ON users
 FOR EACH ROW WHEN (OLD.erased_at IS NULL AND NEW.erased_at IS NOT NULL)
 EXECUTE FUNCTION forget_site_messages();
+-- migration: 0073_remove_site_message_history
+-- Keep the original id and timestamps as pagination anchors and the unique
+-- send key to prevent a delayed retry from delivering a deleted message again.
+ALTER TABLE site_messages
+    ADD COLUMN removed_at timestamptz,
+    ALTER COLUMN title DROP NOT NULL,
+    ALTER COLUMN body DROP NOT NULL,
+    ALTER COLUMN target_ids DROP NOT NULL,
+    ADD CONSTRAINT site_message_removal CHECK (
+        (removed_at IS NULL AND title IS NOT NULL AND body IS NOT NULL AND target_ids IS NOT NULL)
+        OR
+        (removed_at IS NOT NULL AND recalled_at IS NOT NULL
+            AND title IS NULL AND body IS NULL AND target_ids IS NULL)
+    );
+
+-- The API can remove a record without permission to edit a sent message.
+CREATE FUNCTION clear_removed_site_message() RETURNS trigger
+LANGUAGE plpgsql SET search_path = pg_catalog, public, pg_temp AS $$
+BEGIN
+    NEW.title := NULL;
+    NEW.body := NULL;
+    NEW.target_ids := NULL;
+    RETURN NEW;
+END $$;
+REVOKE ALL ON FUNCTION clear_removed_site_message() FROM PUBLIC;
+CREATE TRIGGER clear_removed_site_message BEFORE UPDATE OF removed_at ON site_messages
+FOR EACH ROW WHEN (OLD.removed_at IS NULL AND NEW.removed_at IS NOT NULL)
+EXECUTE FUNCTION clear_removed_site_message();

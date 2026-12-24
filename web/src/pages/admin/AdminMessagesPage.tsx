@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { useSearchParams } from "react-router";
-import { ChevronRight, MailOpen, SquarePen, Undo2 } from "lucide-react";
+import { ChevronRight, MailOpen, SquarePen, Trash2, Undo2 } from "lucide-react";
 import { MessageComposer } from "@/components/admin/MessageComposer";
 import { noticeReadEvent } from "@/components/personal/Feedback";
 import { useApp } from "@/contexts/AppContext";
@@ -9,26 +9,45 @@ import { useArrayPages } from "@/hooks/useArrayPages";
 import { useVisibleRefresh } from "@/hooks/useVisibleRefresh";
 import { describeError } from "@/lib/api";
 import { formatShortDateTime } from "@/lib/format";
-import { audienceName, type SentMessage } from "@/lib/messages";
+import { audienceName, messageActionPath, type SentMessage } from "@/lib/messages";
 import {
   GlassBadge, GlassButton, GlassCard, GlassModal, InfoCallout, RefreshButton, SectionHeader,
 } from "@/components/glass";
 
-function MessageDetails({ row, close, saved }: { row: SentMessage; close: () => void; saved: () => void }) {
+function MessageDetails({
+  row, deleting, close, saved,
+}: {
+  row: SentMessage;
+  deleting: boolean;
+  close: () => void;
+  saved: (removedId?: string) => void;
+}) {
   const { accountRequest } = useApp();
   const { notify } = useToast();
-  const [confirm, setConfirm] = useState(false);
+  const [action, setAction] = useState<"recall" | "remove" | null>(deleting ? "remove" : null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const remove = action === "remove";
+  const active = !row.recalled_at;
+  const title = remove ? (active ? "撤回并删除这条消息？" : "删除这条发送记录？") : "撤回这条消息？";
 
-  async function recall() {
-    if (!confirm || busy) return;
+  function cancel() {
+    if (busy) return;
+    if (!action || deleting) close();
+    else {
+      setError("");
+      setAction(null);
+    }
+  }
+
+  async function confirm() {
+    if (!action || busy) return;
     setBusy(true);
     setError("");
     try {
-      await accountRequest("/admin/messages/" + row.message_id, "DELETE");
-      notify("已撤回站内消息", "success");
-      saved();
+      await accountRequest(messageActionPath(row, action), "DELETE");
+      notify(remove ? (active ? "消息已撤回，发送记录已删除" : "发送记录已删除") : "已撤回站内消息", "success");
+      saved(remove ? row.message_id : undefined);
     } catch (e) {
       setError(describeError(e));
     } finally {
@@ -39,18 +58,31 @@ function MessageDetails({ row, close, saved }: { row: SentMessage; close: () => 
   return (
     <GlassModal
       open
-      title={confirm ? "撤回这条消息？" : "发送详情"}
+      title={action ? title : "发送详情"}
       onClose={() => !busy && close()}
       footer={
         <>
-          <GlassButton disabled={busy} onClick={() => confirm ? setConfirm(false) : close()}>
-            {confirm ? "取消" : "关闭"}
+          <GlassButton disabled={busy} onClick={cancel}>
+            {action ? "取消" : "关闭"}
           </GlassButton>
-          {!row.recalled_at && (
-            <GlassButton variant={confirm ? "danger" : "subtle"} loading={busy} onClick={confirm ? recall : () => setConfirm(true)}>
-              <Undo2 size={16} />
-              {confirm ? "确认撤回" : "撤回消息"}
+          {action ? (
+            <GlassButton variant="danger" loading={busy} onClick={confirm}>
+              {remove ? <Trash2 size={16} /> : <Undo2 size={16} />}
+              {remove ? (active ? "撤回并删除" : "确认删除") : "确认撤回"}
             </GlassButton>
+          ) : (
+            <>
+              {active && (
+                <GlassButton variant="subtle" onClick={() => setAction("recall")}>
+                  <Undo2 size={16} />
+                  撤回消息
+                </GlassButton>
+              )}
+              <GlassButton variant="ghost" className="remove-records" onClick={() => setAction("remove")}>
+                <Trash2 size={16} />
+                删除
+              </GlassButton>
+            </>
           )}
         </>
       }
@@ -63,9 +95,13 @@ function MessageDetails({ row, close, saved }: { row: SentMessage; close: () => 
           <p>已发送 {row.recipient_count} 人 · 已读 {row.read_count} 人</p>
           {row.recalled_at && <p>已于 {formatShortDateTime(row.recalled_at)} 撤回</p>}
         </div>
-        {confirm ? (
+        {action ? (
           <InfoCallout tone="warning">
-            消息会从所有收件箱移除，已经看过的内容无法收回。后台保留发送记录。
+            {remove
+              ? active
+                ? "将从所有收件箱撤回消息，并删除后台发送记录和正文。删除后无法恢复。"
+                : "消息已撤回。将删除后台发送记录和正文，删除后无法恢复。"
+              : "消息会从所有收件箱移除，已经看过的内容无法收回。后台保留发送记录。"}
           </InfoCallout>
         ) : (
           <p className="select-text border-t border-[var(--glass-border-subtle)] pt-3 leading-7 whitespace-pre-wrap">
@@ -81,19 +117,20 @@ function MessageDetails({ row, close, saved }: { row: SentMessage; close: () => 
 export function AdminMessagesPage() {
   const [params, setParams] = useSearchParams();
   const compose = params.get("compose") === "1";
-  const [current, setCurrent] = useState<string>();
+  const [current, setCurrent] = useState<{ id: string; deleting?: boolean }>();
   const history = useArrayPages<SentMessage>("/admin/messages", "message_id");
-  const detail = history.rows.find((entry) => entry.message_id === current);
+  const detail = history.rows.find((entry) => entry.message_id === current?.id);
   const close = () => {
     if (compose) setParams({}, { replace: true });
     setCurrent(undefined);
   };
-  const saved = () => {
+  const saved = (removedId?: string) => {
     close();
+    if (removedId) history.setRows((rows) => rows.filter((row) => row.message_id !== removedId));
     void history.reload();
     window.dispatchEvent(new CustomEvent(noticeReadEvent, { detail: null }));
   };
-  useVisibleRefresh(!compose && !history.loading && history.rows.some((row) => !row.recalled_at), history.reload, 60_000);
+  useVisibleRefresh(!compose && !detail && !history.loading && history.rows.length > 0, history.reload, 60_000);
 
   return (
     <div className="space-y-5">
@@ -117,16 +154,16 @@ export function AdminMessagesPage() {
         {!history.rows.length && !history.error && (
           <div role="status" className="flex flex-col items-center gap-3 px-5 py-14 text-sm text-[var(--ink-muted)]">
             <MailOpen size={32} aria-hidden="true" />
-            {history.loading ? "正在加载…" : "还没有发送过站内消息"}
+            {history.loading ? "正在加载…" : "暂无发送记录"}
           </div>
         )}
         <ul>
           {history.rows.map((row) => (
-            <li key={row.message_id} className="border-t border-[var(--glass-border-subtle)]">
+            <li key={row.message_id} className="record-line border-t border-[var(--glass-border-subtle)]">
               <button
                 type="button"
-                className="flex min-h-20 w-full items-center gap-3 px-4 py-4 text-left text-sm hover:bg-[var(--glass-bg-hover)] sm:px-5"
-                onClick={() => setCurrent(row.message_id)}
+                className="flex min-h-20 items-center gap-2 py-4 pr-1 pl-4 text-left text-sm hover:bg-[var(--glass-bg-hover)] sm:px-5"
+                onClick={() => setCurrent({ id: row.message_id })}
               >
                 <span className="min-w-0 flex-1 space-y-1.5">
                   <span className="flex flex-wrap items-center gap-2">
@@ -143,6 +180,16 @@ export function AdminMessagesPage() {
                 </span>
                 <ChevronRight size={17} className="shrink-0 text-[var(--ink-muted)]" />
               </button>
+              <GlassButton
+                className="remove-records"
+                variant="ghost"
+                size="sm"
+                aria-label={"删除发送记录「" + row.title + "」"}
+                onClick={() => setCurrent({ id: row.message_id, deleting: true })}
+              >
+                <Trash2 size={16} />
+                删除
+              </GlassButton>
             </li>
           ))}
         </ul>
@@ -153,7 +200,9 @@ export function AdminMessagesPage() {
         )}
       </GlassCard>
       {compose && <MessageComposer close={close} sent={saved} />}
-      {!compose && detail && <MessageDetails key={detail.message_id} row={detail} close={close} saved={saved} />}
+      {!compose && detail && (
+        <MessageDetails key={detail.message_id} row={detail} deleting={!!current?.deleting} close={close} saved={saved} />
+      )}
     </div>
   );
 }

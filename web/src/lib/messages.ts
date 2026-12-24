@@ -41,3 +41,13 @@ export function messageDraft(
   if (!title.trim() || !body.trim() || title.length > 100 || body.length > 4000) return;
   return { title: title.trim(), body: body.trim(), audience, target_ids };
 }
+
+// Only a confirmed combined action may retract a still-visible message.
+export function messageActionPath(
+  row: Pick<SentMessage, "message_id" | "recalled_at">,
+  action: "recall" | "remove",
+) {
+  const path = "/admin/messages/" + row.message_id;
+  if (action === "recall") return path;
+  return path + "/history" + (row.recalled_at ? "" : "?recall=true");
+}

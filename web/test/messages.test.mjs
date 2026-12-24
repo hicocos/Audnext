@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { messageDraft, audienceName } from "../src/lib/messages.ts";
+import { messageDraft, audienceName, messageActionPath } from "../src/lib/messages.ts";
 
 const chosen = new Map([["2", "听友会"], ["1", "试读组"]]);
 
@@ -22,4 +22,12 @@ test("empty or oversized titles and bodies cannot be previewed", () => {
     assert.equal(messageDraft(title, body, "all", new Map(), 10), undefined);
   }
   assert.ok(messageDraft("书".repeat(100), "文".repeat(4000), "all", new Map(), 10));
+});
+
+test("recall and history removal are distinct and only active deletion opts into recall", () => {
+  const sent = { message_id: "m", recalled_at: null };
+  const recalled = { ...sent, recalled_at: "2026-12-24T01:00:00Z" };
+  assert.equal(messageActionPath(sent, "recall"), "/admin/messages/m");
+  assert.equal(messageActionPath(recalled, "remove"), "/admin/messages/m/history");
+  assert.equal(messageActionPath(sent, "remove"), "/admin/messages/m/history?recall=true");
 });

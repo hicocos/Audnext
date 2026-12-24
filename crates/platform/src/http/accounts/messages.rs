@@ -11,6 +11,10 @@ pub(super) fn routes() -> Router<Api> {
         .route("/api/v1/admin/messages", get(history).post(send))
         .route("/api/v1/admin/messages/preview", post(preview))
         .route("/api/v1/admin/messages/{message_id}", delete(recall))
+        .route(
+            "/api/v1/admin/messages/{message_id}/history",
+            delete(remove_history),
+        )
         .route("/api/v1/me/messages/{message_id}", get(detail))
 }
 
@@ -162,7 +166,7 @@ async fn previous(
 ) -> Result<Option<Value>, Problem> {
     let draft = &input.draft;
     let row: Option<(bool, Value)> = sqlx::query_as(
-        "SELECT snapshot=$3 AND title=$4 AND body=$5 AND audience=$6 AND target_ids=$7,
+        "SELECT removed_at IS NULL AND snapshot=$3 AND title=$4 AND body=$5 AND audience=$6 AND target_ids=$7,
                 jsonb_build_object('message_id',message_id,'recipient_count',recipient_count)
          FROM site_messages WHERE sender_id=$1 AND idempotency_key=$2",
     )
@@ -252,12 +256,24 @@ async fn history(
             'recipient_count',m.recipient_count,
             'read_count',(SELECT count(*) FROM site_message_recipients r WHERE r.message_id=m.message_id AND r.read_at IS NOT NULL))
          FROM site_messages m JOIN users s ON m.sender_id=s.user_id
-         WHERE $1::uuid IS NULL OR (m.created_at,m.message_id) <
-           (SELECT created_at,message_id FROM site_messages WHERE message_id=$1)
+         WHERE m.removed_at IS NULL AND ($1::uuid IS NULL OR (m.created_at,m.message_id) <
+           (SELECT created_at,message_id FROM site_messages WHERE message_id=$1))
          ORDER BY m.created_at DESC,m.message_id DESC LIMIT 50",
     )
     .bind(page.after).fetch_all(&mut *conn).await.map_err(pg::Error::from)?;
     Ok(Json(rows))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RemoveQuery {
+    #[serde(default)]
+    recall: bool,
+}
+
+enum Action {
+    Recall,
+    Remove { recall: bool },
 }
 
 async fn recall(
@@ -265,35 +281,110 @@ async fn recall(
     headers: HeaderMap,
     path: Result<Path<String>, PathRejection>,
 ) -> Result<StatusCode, Problem> {
-    let message = id(path)?;
+    change_message(api, headers, id(path)?, Action::Recall).await
+}
+
+async fn remove_history(
+    State(api): State<Api>,
+    headers: HeaderMap,
+    path: Result<Path<String>, PathRejection>,
+    query: Result<Query<RemoveQuery>, QueryRejection>,
+) -> Result<StatusCode, Problem> {
+    let Query(opts) = query.map_err(|_| Problem::Invalid)?;
+    change_message(
+        api,
+        headers,
+        id(path)?,
+        Action::Remove {
+            recall: opts.recall,
+        },
+    )
+    .await
+}
+
+async fn change_message(
+    api: Api,
+    headers: HeaderMap,
+    message: Uuid,
+    action: Action,
+) -> Result<StatusCode, Problem> {
     let (mut conn, actor) = admin(&api, &headers, true).await?;
     let mut tx = conn.begin().await.map_err(pg::Error::from)?;
     lock_admin_write(&api, &mut tx, &headers, &actor).await?;
-    let active: bool = sqlx::query_scalar(
-        "SELECT recalled_at IS NULL FROM site_messages WHERE message_id=$1 FOR UPDATE",
+    apply_change(&mut tx, actor.user_id, message, action).await?;
+    tx.commit().await.map_err(pg::Error::from)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn apply_change(
+    conn: &mut PgConnection,
+    actor: Uuid,
+    message: Uuid,
+    action: Action,
+) -> Result<(), Problem> {
+    let (active, removed): (bool, bool) = sqlx::query_as(
+        "SELECT recalled_at IS NULL, removed_at IS NOT NULL
+         FROM site_messages WHERE message_id=$1 FOR UPDATE",
     )
     .bind(message)
-    .fetch_optional(&mut *tx)
+    .fetch_optional(&mut *conn)
     .await
     .map_err(pg::Error::from)?
     .ok_or(Problem::Missing)?;
+    // Retries, including concurrent requests from other administrators,
+    // cannot repeat an audit entry or change a previous recall.
+    if removed {
+        return Ok(());
+    }
     if active {
+        if matches!(action, Action::Remove { recall: false }) {
+            return Err(Problem::Domain(
+                StatusCode::CONFLICT,
+                "MESSAGE_NOT_RECALLED",
+                "消息尚未撤回，请确认撤回并删除。",
+            ));
+        }
         sqlx::query("UPDATE site_messages SET recalled_at=clock_timestamp(), recalled_by=$2 WHERE message_id=$1")
-            .bind(message).bind(actor.user_id).execute(&mut *tx).await.map_err(pg::Error::from)?;
-        // Also invalidate concurrent read markers without losing prior reads.
-        sqlx::query("UPDATE site_message_recipients SET dismissed=true WHERE message_id=$1 AND NOT dismissed")
-            .bind(message).execute(&mut *tx).await.map_err(pg::Error::from)?;
+            .bind(message).bind(actor).execute(&mut *conn).await.map_err(pg::Error::from)?;
         store::audit(
-            &mut tx,
+            conn,
             None,
-            Some(actor.user_id),
+            Some(actor),
             "site_message_recalled",
             json!({"message_id":message}),
         )
         .await?;
     }
-    tx.commit().await.map_err(pg::Error::from)?;
-    Ok(StatusCode::NO_CONTENT)
+    if matches!(action, Action::Remove { .. }) {
+        // The removal trigger clears the title, text and target list. Keep
+        // dismissed cursors so that paging from a stale inbox still works.
+        sqlx::query("UPDATE site_messages SET removed_at=clock_timestamp() WHERE message_id=$1")
+            .bind(message)
+            .execute(&mut *conn)
+            .await
+            .map_err(pg::Error::from)?;
+        sqlx::query(
+            "UPDATE site_message_recipients SET dismissed=true, read_at=NULL
+                     WHERE message_id=$1 AND (NOT dismissed OR read_at IS NOT NULL)",
+        )
+        .bind(message)
+        .execute(&mut *conn)
+        .await
+        .map_err(pg::Error::from)?;
+        store::audit(
+            conn,
+            None,
+            Some(actor),
+            "site_message_history_removed",
+            json!({"message_id":message}),
+        )
+        .await?;
+    } else if active {
+        // Recall alone preserves the read count for the sender.
+        sqlx::query("UPDATE site_message_recipients SET dismissed=true WHERE message_id=$1 AND NOT dismissed")
+            .bind(message).execute(&mut *conn).await.map_err(pg::Error::from)?;
+    }
+    Ok(())
 }
 
 async fn detail(
@@ -454,6 +545,104 @@ mod tests {
              FROM site_messages m JOIN site_message_recipients r USING(message_id) WHERE message_id=$1"
         ).bind(message).fetch_one(&mut *tx).await.unwrap();
         assert_eq!(counts, (0, 1, true));
+        tx.rollback().await.unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires AUDNEXT_TEST_DATABASE_URL_FILE for a disposable migrated PostgreSQL database"]
+    async fn removing_history_clears_content_and_prevents_replay() {
+        let path = std::env::var("AUDNEXT_TEST_DATABASE_URL_FILE").unwrap();
+        let url = std::fs::read_to_string(path).unwrap();
+        let mut db = PgConnection::connect(url.trim()).await.unwrap();
+        let mut tx = db.begin().await.unwrap();
+        let actor = Uuid::new_v4();
+        let reader = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO users(user_id,username,password_hash,is_operator)
+             SELECT id,id::text,'$argon2id$fixture',id=$2 FROM unnest($1::uuid[]) t(id)",
+        )
+        .bind([actor, reader].as_slice())
+        .bind(actor)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        let mut draft = Draft {
+            audience: "users".into(),
+            target_ids: vec![reader],
+            ..sample()
+        };
+        draft.normalize().unwrap();
+        let input = Confirmation {
+            snapshot: draft.snapshot(actor, &[reader]),
+            draft,
+        };
+        for combined in [false, true] {
+            let key = Uuid::new_v4();
+            let sent = deliver(&mut tx, actor, key, &input).await.unwrap();
+            let id = Uuid::parse_str(sent["message_id"].as_str().unwrap()).unwrap();
+            assert!(matches!(
+                apply_change(&mut tx, actor, id, Action::Remove { recall: false }).await,
+                Err(Problem::Domain(
+                    StatusCode::CONFLICT,
+                    "MESSAGE_NOT_RECALLED",
+                    _
+                ))
+            ));
+            let visible: bool = sqlx::query_scalar(
+                "SELECT NOT dismissed FROM account_inbox WHERE notification_id=$1 AND user_id=$2",
+            )
+            .bind(id)
+            .bind(reader)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+            assert!(visible);
+            if !combined {
+                apply_change(&mut tx, actor, id, Action::Recall)
+                    .await
+                    .unwrap();
+                let title: String = sqlx::query_scalar(
+                    "SELECT title FROM site_messages WHERE message_id=$1 AND removed_at IS NULL",
+                )
+                .bind(id)
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap();
+                assert_eq!(title, input.draft.title);
+            }
+            for _ in 0..2 {
+                apply_change(&mut tx, actor, id, Action::Remove { recall: combined })
+                    .await
+                    .unwrap();
+            }
+            let cleared: bool = sqlx::query_scalar(
+                "SELECT recalled_at IS NOT NULL AND removed_at IS NOT NULL AND title IS NULL
+                   AND body IS NULL AND target_ids IS NULL AND dismissed AND read_at IS NULL
+                 FROM site_messages JOIN site_message_recipients USING(message_id)
+                 WHERE message_id=$1 AND user_id=$2",
+            )
+            .bind(id)
+            .bind(reader)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+            assert!(cleared);
+            assert!(matches!(
+                deliver(&mut tx, actor, key, &input).await,
+                Err(Problem::Conflict)
+            ));
+            let events: Vec<String> = sqlx::query_scalar(
+                "SELECT action FROM account_events WHERE actor=$1 AND details->>'message_id'=$2 ORDER BY event_id"
+            ).bind(actor).bind(id.to_string()).fetch_all(&mut *tx).await.unwrap();
+            assert_eq!(
+                events,
+                [
+                    "site_message_sent",
+                    "site_message_recalled",
+                    "site_message_history_removed"
+                ]
+            );
+        }
         tx.rollback().await.unwrap();
     }
 }

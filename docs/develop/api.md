@@ -142,6 +142,8 @@ unset ACCESS_TOKEN
 
 预览返回 `recipient_count` 和 `snapshot`。核对后将原草稿作为 `draft`，与 `snapshot` 一起发给 `POST /api/v1/admin/messages`，请求头 `Idempotency-Key` 使用新的 UUID。网络重试复用原键和原请求体。范围或内容变化返回 409，重新预览后再确认。使用 `GET /api/v1/admin/messages` 查看发送记录，使用 `DELETE /api/v1/admin/messages/{message_id}` 撤回。
 
+管理员使用 `DELETE /api/v1/admin/messages/{message_id}/history` 删除已撤回的发送记录。消息仍有效时返回 `409 MESSAGE_NOT_RECALLED`。用户明确确认「撤回并删除」后，传入 `recall=true` 可在同一事务中完成两项操作。成功和重复删除均返回 204。已删除的消息无法重新投递，原发送键重试会返回 409。
+
 ## 用少量请求搭建首页
 
 | 页面 | 调用与取值 |
