@@ -2,9 +2,9 @@ import { useSearchPlaceholder } from "@/hooks/useSearchPlaceholder";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useLocation, useNavigate } from "react-router";
 import { Autocomplete } from "@base-ui/react/autocomplete";
-import { ArrowRight, BookOpen, ChevronRight, Feather, LibraryBig, Mic2, Search, X } from "lucide-react";
+import { ArrowRight, BookOpen, ChevronRight, Feather, Mic2, Search, X } from "lucide-react";
 import { useAccountData, useLibraryScope } from "@/hooks/useAccountData";
-import { entityTypes, linkToEntity, type EntityKind } from "@/lib/catalog";
+import { linkToEntity, personTypes, type PersonType } from "@/lib/catalog";
 import type { Book, EntityRow, Page } from "@/lib/types";
 import { EntityImage } from "./EntityImage";
 import type { LibrarySearchProps } from "./LibrarySearch";
@@ -20,7 +20,6 @@ const layers = {
   books: { title: "书目", Icon: BookOpen },
   authors: { title: "作者", Icon: Feather },
   narrators: { title: "演播者", Icon: Mic2 },
-  series: { title: "系列", Icon: LibraryBig },
 };
 type Source = keyof typeof layers;
 const sources = Object.keys(layers) as Source[];
@@ -33,7 +32,7 @@ interface Suggestion {
   avatar?: EntityRow["avatar"];
 }
 
-function entityPath(kind: EntityKind, filter: URLSearchParams) {
+function entityPath(kind: PersonType["kind"], filter: URLSearchParams) {
   return "/discovery/entities?kind=" + kind + "&" + filter;
 }
 
@@ -46,7 +45,6 @@ function useSuggestions(term: string, scope: Source | null, matches: ExplorerPro
   const narrators = useAccountData<Page<EntityRow>>(
     active("narrators") ? entityPath("narrators", params) : null,
   );
-  const series = useAccountData<Page<EntityRow>>(active("series") ? entityPath("series", params) : null);
   // On the main search page the underlying shelf already owns the book request.
   const books = useAccountData<Page<Book>>(
     active("books") && !matches ? "/items?cards=true&sort=relevance&" + params : null,
@@ -63,9 +61,9 @@ function useSuggestions(term: string, scope: Source | null, matches: ExplorerPro
       });
     }
   }
-  for (const entity of entityTypes) {
+  for (const entity of personTypes) {
     if (!active(entity.kind)) continue;
-    const result = { authors, narrators, series }[entity.kind];
+    const result = { authors, narrators }[entity.kind];
     for (const row of result.data?.items ?? []) {
       suggestions.push({
         label: row.name,
@@ -76,7 +74,7 @@ function useSuggestions(term: string, scope: Source | null, matches: ExplorerPro
       });
     }
   }
-  const results = [active("books") && matches ? matches : books, authors, narrators, series];
+  const results = [active("books") && matches ? matches : books, authors, narrators];
   const failed = results.filter((item) => item.error);
   return {
     suggestions,

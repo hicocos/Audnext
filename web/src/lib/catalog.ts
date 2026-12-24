@@ -1,8 +1,14 @@
 import { UUID_RE } from "./format.ts";
 
-export const entityTypes = [
+export const personTypes = [
   { kind: "authors", field: "author_id", name: "author_name", label: "作者" },
   { kind: "narrators", field: "narrator_id", name: "narrator_name", label: "演播者" },
+] as const;
+export type PersonType = (typeof personTypes)[number];
+
+// Book details and saved links can still open a series ordered by volume.
+export const entityTypes = [
+  ...personTypes,
   { kind: "series", field: "series_id", name: "series_name", label: "系列" },
 ] as const;
 export type EntityType = (typeof entityTypes)[number];

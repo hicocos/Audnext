@@ -6,7 +6,6 @@ import {
   ArrowRight,
   ChevronRight,
   Feather,
-  LibraryBig,
   Mic2,
   History,
   Search,
@@ -15,7 +14,7 @@ import {
 } from "lucide-react";
 import { useApp } from "@/contexts/AppContext";
 import { useLibraryScope, useAccountData } from "@/hooks/useAccountData";
-import { catalogQuery, entityTypes } from "@/lib/catalog";
+import { catalogQuery, entityTypes, personTypes } from "@/lib/catalog";
 import { withFavorite } from "@/lib/books";
 import type { Book, Page, LibraryHome } from "@/lib/types";
 import { GlassButton } from "@/components/glass";
@@ -282,8 +281,8 @@ function Discover({
         </section>
       )}
       <nav className="discovery-links" aria-label="分类查找">
-        {entityTypes.map((entity) => {
-          const Icon = entity.kind === "authors" ? Feather : entity.kind === "narrators" ? Mic2 : LibraryBig;
+        {personTypes.map((entity) => {
+          const Icon = entity.kind === "authors" ? Feather : Mic2;
           return (
             <Link key={entity.field} to={"/reader/entities/" + entity.kind}>
               <Icon size={17} />找{entity.label}

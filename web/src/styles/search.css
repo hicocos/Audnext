@@ -5,7 +5,7 @@
   --field-radius: 1.65rem;
   --drop-size: 44px;
   --drop-gap: 6px;
-  --drop-space: calc(4 * var(--drop-size) + 4 * var(--drop-gap));
+  --drop-space: calc(3 * (var(--drop-size) + var(--drop-gap)));
   min-height: var(--field-size);
   border-radius: var(--field-radius);
   box-shadow: none;
@@ -117,9 +117,6 @@
 }
 .search-drops button:nth-child(3) {
   --travel: 165%;
-}
-.search-drops button:nth-child(4) {
-  --travel: 220%;
 }
 @media (width >= 45rem) {
   .search-explorer[data-droplets] .search-submit {
@@ -310,9 +307,6 @@
   }
   .search-explorer[data-droplets] .search-drops button:nth-child(3) {
     transition-delay: 50ms;
-  }
-  .search-explorer[data-droplets] .search-drops button:nth-child(4) {
-    transition-delay: 90ms;
   }
   @starting-style {
     .lookup-sheet {

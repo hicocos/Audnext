@@ -162,8 +162,13 @@
 .discovery-links,
 .catalog-index {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 1rem;
+}
+.discovery-links {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+.catalog-index {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
 }
 .discovery-links a,
 .index-entry {
@@ -496,7 +501,7 @@
   }
   .discovery-links {
     gap: 0.55rem;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
   .discovery-links a {
     justify-content: center;

@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { Check, ChevronDown, X } from "lucide-react";
 import { useLibraryScope, useAccountData } from "@/hooks/useAccountData";
-import { availability, entityTypes, listening, recordings, type EntityType } from "@/lib/catalog";
+import { availability, listening, personTypes, recordings, type PersonType } from "@/lib/catalog";
 import type { EntityRow, Page } from "@/lib/types";
 import { EntityImage } from "./EntityImage";
 import { LibrarySearch } from "./LibrarySearch";
@@ -25,7 +25,7 @@ export function CatalogFilters({
     else next.delete(key);
     setDraft(next);
   };
-  const select = (kind: EntityType, row?: EntityRow) => {
+  const select = (kind: PersonType, row?: EntityRow) => {
     const next = new URLSearchParams(draft);
     if (row) {
       next.set(kind.field, row.entity_id);
@@ -34,7 +34,6 @@ export function CatalogFilters({
       next.delete(kind.field);
       next.delete(kind.name);
     }
-    if (kind.kind === "series" && next.get("sort") === "volume") next.delete("sort");
     setDraft(next);
     setOpen("");
   };
@@ -106,7 +105,7 @@ export function CatalogFilters({
             </option>
           ))}
         </GlassSelect>
-        {entityTypes.map((entity) => {
+        {personTypes.map((entity) => {
           const selected = draft.get(entity.field);
           const expanded = open === entity.kind;
           return (
@@ -155,7 +154,7 @@ function EntityPicker({
   choose,
   state,
 }: {
-  entity: EntityType;
+  entity: PersonType;
   state: string | null;
   value: string | null;
   choose: (row: EntityRow) => void;
