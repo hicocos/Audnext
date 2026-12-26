@@ -109,4 +109,4 @@ The detailed guides are in Simplified Chinese.
 
 ## 📄 License
 
-[GNU AGPL v3.0](LICENSE) · [hicocos/Audnext](https://github.com/hicocos/Audnext) · [L站](https://linux.do/)
+[GNU AGPL v3.0](LICENSE) · [hicocos/Audnext](https://github.com/hicocos/Audnext)
