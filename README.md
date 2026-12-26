@@ -107,4 +107,4 @@ library/
 
 ## 📄 开源协议
 
-本项目基于 [GNU AGPL v3.0](LICENSE) 开源 · [hicocos/Audnext](https://github.com/hicocos/Audnext) · [L站](https://linux.do/)
+本项目基于 [GNU AGPL v3.0](LICENSE) 开源 · [hicocos/Audnext](https://github.com/hicocos/Audnext)
