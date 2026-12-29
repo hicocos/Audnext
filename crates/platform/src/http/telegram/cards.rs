@@ -55,7 +55,10 @@ pub(super) fn link(text: &str, url: String) -> Value {
 
 pub(super) fn receipt(origin: &str, message: &str, name: &str, home: Value) -> Value {
     card(
-        format!("{message}\n网站账号  {}", clip(name, 60)),
+        format!(
+            "{message}\n网站账号  {}\n\n站点通知和到期提醒默认开启，可在「账号与通知」中分别关闭。已退订的项目保持关闭。",
+            clip(name, 60)
+        ),
         vec![vec![link("登录网站", format!("{origin}/app/")), home]],
     )
 }

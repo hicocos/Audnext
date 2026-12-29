@@ -90,11 +90,15 @@ pub(super) struct Settings {
 
 impl Settings {
     pub async fn read(conn: &mut PgConnection) -> Result<Self, pg::Error> {
-        Ok(
-            sqlx::query_as("SELECT * FROM telegram_settings WHERE singleton")
-                .fetch_one(conn)
-                .await?,
-        )
+        let mut current: Self = sqlx::query_as("SELECT * FROM telegram_settings WHERE singleton")
+            .fetch_one(conn)
+            .await?;
+        if let Some(menu) = current.menu.as_deref_mut()
+            && menu.needs_lines_button()
+        {
+            menu.include_lines_button(menu::Menu::or_default(None));
+        }
+        Ok(current)
     }
 
     pub(super) fn expect(&self, revision: i64) -> Result<(), Problem> {
@@ -235,13 +239,18 @@ async fn invalidate_prompts(conn: &mut PgConnection) -> Result<(), pg::Error> {
 async fn save_menu(State(api): State<Api>, request: Request) -> Result<Json<Value>, Problem> {
     let headers = request.headers().clone();
     api.check_origin(&headers)?;
-    let MenuInput { revision, menu } = typed_input::<MenuInput>(request).await?;
+    let MenuInput { revision, mut menu } = typed_input::<MenuInput>(request).await?;
     let (mut conn, actor) = admin(&api, &headers, true).await?;
+    if menu.needs_lines_button() {
+        let current = Settings::read(&mut conn).await?;
+        current.expect(revision)?;
+        menu.include_lines_button(current.menu());
+    }
     if !menu.valid() {
         return Err(Problem::Domain(
             StatusCode::UNPROCESSABLE_ENTITY,
             "TELEGRAM_MENU_INVALID",
-            "请检查按钮、HTTPS 链接、消息变量和续期天数",
+            "请检查按钮、线路网址、HTTPS 链接、消息变量和续期天数",
         ));
     }
     let mut tx = conn.begin().await.map_err(pg::Error::from)?;

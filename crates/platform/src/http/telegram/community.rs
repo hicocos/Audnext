@@ -113,6 +113,16 @@ async fn require_admin(client: &Client, token: &str, room: i64, bot: i64) -> Res
     Ok(())
 }
 
+// Only the bot's own permissions are common to simultaneous checks. Each
+// reader still gets a live lookup in every room, including on a recheck.
+type AdminCheck = tokio::sync::OnceCell<Result<(), Failure>>;
+
+#[derive(Default)]
+pub(super) struct AdminChecks {
+    channel: AdminCheck,
+    group: AdminCheck,
+}
+
 async fn inspect(
     client: &Client,
     token: &str,
@@ -120,13 +130,18 @@ async fn inspect(
     peer: i64,
     target: Option<&Room>,
     bit: i16,
+    admin: &AdminCheck,
 ) -> Check {
     let Some(room) = target.filter(|r| r.enabled) else {
         return Check::default();
     };
     let query = async {
         let (_, data) = tokio::try_join!(
-            require_admin(client, token, room.chat_id, bot),
+            async {
+                *admin
+                    .get_or_init(|| require_admin(client, token, room.chat_id, bot))
+                    .await
+            },
             member(client, token, room.chat_id, peer)
         )?;
         if data["user"]["is_bot"] != false {
@@ -164,9 +179,37 @@ impl Policy {
         i16::from(ch.is_some()) * CHANNEL + i16::from(g.is_some()) * GROUP
     }
     pub async fn verify(&self, client: &Client, token: &str, bot: i64, peer: i64) -> Check {
+        self.verify_with(client, token, bot, peer, &AdminChecks::default())
+            .await
+    }
+
+    pub(super) async fn verify_with(
+        &self,
+        client: &Client,
+        token: &str,
+        bot: i64,
+        peer: i64,
+        admin: &AdminChecks,
+    ) -> Check {
         let (ch, g) = tokio::join!(
-            inspect(client, token, bot, peer, self.channel.as_ref(), CHANNEL),
-            inspect(client, token, bot, peer, self.group.as_ref(), GROUP),
+            inspect(
+                client,
+                token,
+                bot,
+                peer,
+                self.channel.as_ref(),
+                CHANNEL,
+                &admin.channel
+            ),
+            inspect(
+                client,
+                token,
+                bot,
+                peer,
+                self.group.as_ref(),
+                GROUP,
+                &admin.group
+            ),
         );
         Check {
             missing: ch.missing | g.missing,

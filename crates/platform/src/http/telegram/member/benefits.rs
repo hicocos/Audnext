@@ -80,7 +80,15 @@ impl Panel<'_> {
         } else {
             vec![]
         };
-        Ok(self.answer(format!("站点通知 · {}\n\n订阅后可接收管理员发送的站点公告。随时发送「退订通知」即可关闭，不影响到期提醒。",if on{"已订阅"}else{"未订阅"}),rows))
+        let status = if on { "已订阅" } else { "未订阅" };
+        let tip = if !self.menu.services.announcements {
+            "站点已暂停发送公告，仍可退订。"
+        } else if on {
+            "可在下方退订，或发送「退订通知」。到期提醒和工单回复不受影响。"
+        } else {
+            "已关闭站点公告。需要时可在下方重新订阅。"
+        };
+        Ok(self.answer(format!("站点通知 · {status}\n\n{tip}"), rows))
     }
 
     pub(super) async fn board(

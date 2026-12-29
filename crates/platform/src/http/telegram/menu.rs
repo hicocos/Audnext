@@ -25,6 +25,7 @@ pub(super) enum Feature {
     Feedback,
     Help,
     Site,
+    Lines,
 }
 
 use Feature::*;
@@ -54,6 +55,63 @@ struct Button {
     enabled: bool,
     label: String,
     style: Style,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    urls: Vec<String>,
+    // Keep urls as real links for existing editors. Each optional prefix
+    // contains the name and spacing directly before its corresponding URL.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    url_prefixes: Vec<String>,
+}
+
+impl Button {
+    fn line_reply(&self) -> String {
+        let mut reply = String::new();
+        for (i, url) in self.urls.iter().enumerate() {
+            if i > 0 {
+                reply.push('\n');
+            }
+            if let Some(prefix) = self.url_prefixes.get(i) {
+                reply.push_str(prefix);
+            }
+            reply.push_str(url);
+        }
+        reply
+    }
+
+    fn valid(&self) -> bool {
+        if !label(&self.label) {
+            return false;
+        }
+        if self.id != Lines {
+            return self.urls.is_empty() && self.url_prefixes.is_empty();
+        }
+        (!self.enabled || !self.urls.is_empty())
+            && (self.url_prefixes.is_empty() || self.url_prefixes.len() == self.urls.len())
+            && self
+                .url_prefixes
+                .iter()
+                .all(|prefix| valid_line_prefix(prefix))
+            && self.urls.iter().all(|url| safe_link(url))
+            && self.line_reply().encode_utf16().count() <= 4096
+    }
+}
+
+// A name may occupy its own line or precede the link on the same line.
+// Do not allow a second link, token or hidden control in the name.
+fn valid_line_prefix(prefix: &str) -> bool {
+    let name = prefix.trim_matches('\n');
+    if name.is_empty() {
+        return true;
+    }
+    if !prefix.ends_with(['\n', '：', ':', ' ']) || !clean(name, 80, false) {
+        return false;
+    }
+    let name = name
+        .trim_end()
+        .strip_suffix(['：', ':'])
+        .unwrap_or(name)
+        .trim();
+    !name.is_empty() && !name.contains(['/', '\\', '@', '.', '。', '．', '｡', ':', '：', '<', '>'])
 }
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
@@ -120,7 +178,7 @@ impl Default for Services {
             referral_reward: 50,
             leaderboard: false,
             leaderboard_limit: 10,
-            announcements: false,
+            announcements: true,
             welcome_image: String::new(),
             reminder_days: vec![],
             request_hint:
@@ -184,6 +242,7 @@ impl Default for Menu {
                 (Feedback, "消息与反馈", false, Plain),
                 (Help, "使用帮助", true, Plain),
                 (Site, "🌐 网页控制台", true, Plain),
+                (Lines, "线路", false, Plain),
             ]
             .into_iter()
             .map(|(id, label, enabled, style)| Button {
@@ -191,6 +250,8 @@ impl Default for Menu {
                 label: label.into(),
                 enabled,
                 style,
+                urls: vec![],
+                url_prefixes: vec![],
             })
             .collect(),
             links: vec![],
@@ -341,6 +402,31 @@ pub(super) fn render(
 }
 
 impl Menu {
+    // Menus saved before the lines button have exactly 13 entries. Preserve a
+    // configured button (including its position) when older editors omit it.
+    pub fn needs_lines_button(&self) -> bool {
+        self.buttons.len() == 13 && !self.buttons.iter().any(|b| b.id == Lines)
+    }
+
+    pub fn include_lines_button(&mut self, source: &Self) {
+        if let Some((i, button)) = source
+            .buttons
+            .iter()
+            .enumerate()
+            .find(|(_, b)| b.id == Lines)
+        {
+            self.buttons
+                .insert(i.min(self.buttons.len()), button.clone());
+        }
+    }
+
+    pub fn line_reply(&self) -> Option<String> {
+        self.buttons
+            .iter()
+            .find(|b| b.id == Lines && b.enabled && !b.urls.is_empty())
+            .map(Button::line_reply)
+    }
+
     pub(super) fn or_default(value: Option<&Self>) -> &Self {
         static DEFAULT: std::sync::LazyLock<Menu> = std::sync::LazyLock::new(Menu::default);
         value.unwrap_or(&DEFAULT)
@@ -352,10 +438,7 @@ impl Menu {
         self.services.valid()
             && (1..=2).contains(&self.columns)
             && self.buttons.len() == Self::default().buttons.len()
-            && self
-                .buttons
-                .iter()
-                .all(|b| seen.insert(b.id) && label(&b.label))
+            && self.buttons.iter().all(|b| seen.insert(b.id) && b.valid())
             && self.on(Bind)
             && self.links.len() <= 3
             && self
@@ -489,7 +572,7 @@ impl MemberMenu<'_> {
         let points = access && self.policy.enabled;
         match id {
             Register | Bind => false,
-            Account | Site | Help => true,
+            Account | Site | Help | Lines => true,
             Checkin => points && self.policy.rewards.checkin_points > 0,
             Listening => points && self.policy.rewards.listen_points > 0,
             Renew => online && self.renewable && self.policy.enabled,
@@ -570,6 +653,7 @@ impl MemberMenu<'_> {
                     ));
                 }
                 Help => "help",
+                Lines => "lines",
                 Site => return Some(cards::link(label, format!("{}/app/", self.origin))),
                 _ => return None,
             };

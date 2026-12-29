@@ -63,28 +63,46 @@ pub(super) fn retry<'a>(buttons: &Buttons<'_>, input: Input<'a>) -> Input<'a> {
     }
 }
 
+impl State {
+    async fn probe_wait(&self) -> Option<Duration> {
+        self.probe_after
+            .lock()
+            .await
+            .and_then(|at| at.checked_duration_since(Instant::now()))
+    }
+
+    // Only a fresh Telegram response can extend the deadline. Reusing the
+    // rounded seconds from a deferred check would keep a busy bot waiting.
+    async fn note_limit(&self, seconds: u32) {
+        let until = Instant::now() + Duration::from_secs(seconds.into());
+        let mut deadline = self.probe_after.lock().await;
+        *deadline = (*deadline).max(Some(until));
+    }
+}
+
 impl Poll<'_> {
-    pub(super) async fn check_member(&self, state: &mut State, chat: i64) -> Check {
+    pub(super) async fn check_member(
+        &self,
+        state: &State,
+        chat: i64,
+        admin: &community::AdminChecks,
+    ) -> Check {
         let policy = self.settings.community();
         if !self.settings.enabled || !policy.active() {
             return Check::default();
         }
-        if let Some(at) = state.probe_after
-            && at > Instant::now()
-        {
+        if let Some(wait) = state.probe_wait().await {
             return Check {
                 unknown: policy.mask(),
-                retry_after: Some(
-                    at.saturating_duration_since(Instant::now()).as_secs() as u32 + 1,
-                ),
+                retry_after: Some(wait.as_secs() as u32 + 1),
                 ..Check::default()
             };
         }
         let result = policy
-            .verify(self.client(), &self.token, self.binding.bot, chat)
+            .verify_with(self.client(), &self.token, self.binding.bot, chat, admin)
             .await;
         if let Some(seconds) = result.retry_after {
-            state.probe_after = Some(Instant::now() + Duration::from_secs(seconds.into()));
+            state.note_limit(seconds).await;
         }
         result
     }
@@ -199,7 +217,6 @@ impl Poll<'_> {
             let mut buttons = self.bound_buttons(flow, chat)?;
             buttons.scope = None;
             let card = policy.card(&buttons, check, Input::Start, effect);
-            state.pace(chat).await;
             let kind = if effect.grace_until.is_some() {
                 Kind::Grace
             } else {
@@ -237,7 +254,9 @@ impl Poll<'_> {
         flow: Uuid,
         due: bool,
     ) -> Result<bool, Error> {
-        let result = self.check_member(state, chat).await;
+        let result = self
+            .check_member(state, chat, &community::AdminChecks::default())
+            .await;
         let mut conn = self.runtime.pg().acquire().await?;
         let mut tx = conn.begin().await.map_err(pg::Error::from)?;
         let locked=sqlx::query("UPDATE telegram_settings SET lease_until=clock_timestamp()+interval '45 seconds'
@@ -260,7 +279,7 @@ impl Poll<'_> {
     }
 
     pub(super) async fn review(&self, state: &mut State) -> Result<bool, Error> {
-        if state.probe_after.is_some_and(|at| at > Instant::now()) {
+        if state.probe_wait().await.is_some() {
             return Ok(false);
         }
         let mut conn = self.runtime.pg().acquire().await?;
@@ -275,10 +294,34 @@ impl Poll<'_> {
         let more = rows.len() > 4;
         for (flow, chat, due) in rows.into_iter().take(4) {
             self.probe(state, chat, flow, due).await?;
-            if state.probe_after.is_some_and(|at| at > Instant::now()) {
+            if state.probe_wait().await.is_some() {
                 return Ok(false);
             }
         }
         Ok(more)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn concurrent_limits_keep_the_longest_deadline_and_waiters_do_not_extend_it() {
+        let state = State::default();
+        assert_eq!(state.probe_wait().await, None);
+        tokio::join!(
+            state.note_limit(30),
+            state.note_limit(60),
+            state.note_limit(1)
+        );
+        let until = state.probe_after.lock().await.unwrap();
+        assert!(until > Instant::now() + Duration::from_secs(50));
+        for _ in 0..10 {
+            assert!(state.probe_wait().await.is_some());
+        }
+        assert_eq!(*state.probe_after.lock().await, Some(until));
+        *state.probe_after.lock().await = Some(Instant::now() - Duration::from_secs(1));
+        assert_eq!(state.probe_wait().await, None);
     }
 }

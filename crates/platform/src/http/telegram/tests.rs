@@ -137,6 +137,105 @@ fn menus_require_safe_defaults_and_single_binding_across_customizations() {
 }
 
 #[test]
+fn lines_are_opt_in_and_legacy_edits_preserve_the_current_reply() {
+    let default = menu::Menu::default();
+    assert!(default.line_reply().is_none());
+    let mut old = json!(default);
+    let mut line = old["buttons"].as_array_mut().unwrap().pop().unwrap();
+    assert_eq!(line["id"], "lines");
+    let mut current = old.clone();
+    line["enabled"] = json!(true);
+    line["urls"] = json!([
+        "https://reader.example.org/a?b=1#part",
+        "https://b.example.org:8443"
+    ]);
+    current["buttons"].as_array_mut().unwrap().insert(2, line);
+    let saved: menu::Menu = serde_json::from_value(current.clone()).unwrap();
+    assert!(saved.valid());
+    assert_eq!(
+        saved.line_reply().unwrap(),
+        "https://reader.example.org/a?b=1#part\nhttps://b.example.org:8443"
+    );
+    current["buttons"][2]["url_prefixes"] = json!(["直连线路：\n", "\nCF线路："]);
+    let saved: menu::Menu = serde_json::from_value(current.clone()).unwrap();
+    assert!(saved.valid());
+    assert_eq!(
+        saved.line_reply().unwrap(),
+        "直连线路：\nhttps://reader.example.org/a?b=1#part\n\nCF线路：https://b.example.org:8443"
+    );
+    let mut legacy: menu::Menu = serde_json::from_value(old).unwrap();
+    assert!(legacy.needs_lines_button());
+    legacy.include_lines_button(&saved);
+    assert_eq!(json!(legacy), current);
+    assert!(!legacy.needs_lines_button());
+    for bad in [
+        vec![],
+        vec!["http://books.example.org"],
+        vec!["https://a.example.org\nhttps://b.example.org"],
+        vec!["https://name:password@books.example.org"],
+        vec!["https://127.0.0.1"],
+        vec!["https://books.example.org"; 200],
+    ] {
+        let mut invalid = current.clone();
+        invalid["buttons"][2]["urls"] = json!(bad);
+        invalid["buttons"][2]
+            .as_object_mut()
+            .unwrap()
+            .remove("url_prefixes");
+        assert!(
+            !serde_json::from_value::<menu::Menu>(invalid)
+                .unwrap()
+                .valid()
+        );
+    }
+    for prefixes in [
+        vec!["错位：\n"],
+        vec!["没有分隔符", ""],
+        vec!["http://bad.example\n", ""],
+        vec!["直连：\n另一行\n", ""],
+        vec!["直连\u{202e}：\n", ""],
+        vec!["5000000001:abcdefghijklmnopqrstuvwxyz_-A1\n", ""],
+    ] {
+        let mut invalid = current.clone();
+        invalid["buttons"][2]["url_prefixes"] = json!(prefixes);
+        assert!(
+            !serde_json::from_value::<menu::Menu>(invalid)
+                .unwrap()
+                .valid()
+        );
+    }
+    let mut invalid = current.clone();
+    invalid["buttons"][0]["url_prefixes"] = json!(["站点：\n"]);
+    assert!(
+        !serde_json::from_value::<menu::Menu>(invalid)
+            .unwrap()
+            .valid()
+    );
+    current["buttons"][0]["urls"] = json!(["https://reader.example.org"]);
+    assert!(
+        !serde_json::from_value::<menu::Menu>(current)
+            .unwrap()
+            .valid()
+    );
+}
+
+#[test]
+fn line_reply_budget_includes_names_spacing_and_supplementary_characters() {
+    let url = "https://a.example.org/";
+    let mut data = json!(menu::Menu::default());
+    let line = data["buttons"].as_array_mut().unwrap().last_mut().unwrap();
+    line["enabled"] = json!(true);
+    line["urls"] = json!([url]);
+    for units in [4096, 4097] {
+        let prefix = format!("🎧{}", "\n".repeat(units - url.len() - 2));
+        data["buttons"].as_array_mut().unwrap().last_mut().unwrap()["url_prefixes"] =
+            json!([prefix]);
+        let parsed: menu::Menu = serde_json::from_value(data.clone()).unwrap();
+        assert_eq!(parsed.valid(), units <= 4096);
+    }
+}
+
+#[test]
 fn keyboards_and_rendered_templates_are_scoped_to_the_reader() {
     let key = Key::new(&[1; 32]).unwrap();
     let buttons = Buttons {

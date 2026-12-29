@@ -4003,3 +4003,84 @@ REVOKE ALL ON FUNCTION deliver_site_messages_on_signup() FROM PUBLIC;
 CREATE TRIGGER deliver_site_messages_on_signup AFTER INSERT ON users
 FOR EACH ROW WHEN (NEW.disabled_at IS NULL AND NEW.erased_at IS NULL)
 EXECUTE FUNCTION deliver_site_messages_on_signup();
+-- migration: 0075_telegram_reader_notifications
+-- The old false default was not an explicit refusal. Resolve each choice
+-- independently and keep a reader's opt-out across unlink/relink and audit
+-- retention. Nothing here subscribes drafts, operators, or paid renewals.
+CREATE TABLE telegram_notification_opt_outs (
+    user_id uuid PRIMARY KEY REFERENCES users ON DELETE CASCADE,
+    expiry boolean NOT NULL,
+    announcements boolean NOT NULL,
+    CHECK (expiry OR announcements)
+);
+REVOKE ALL ON telegram_notification_opt_outs FROM PUBLIC;
+
+-- Don't race a preference update or a binding while copying the old state.
+LOCK TABLE telegram_registrations IN SHARE ROW EXCLUSIVE MODE;
+WITH latest AS (
+    SELECT DISTINCT ON (subject,action) subject,action,details->>'enabled' AS enabled
+    FROM account_events
+    WHERE subject IS NOT NULL AND action IN ('telegram_expiry_subscription','telegram_announcements')
+    ORDER BY subject,action,event_id DESC
+)
+INSERT INTO telegram_notification_opt_outs(user_id,expiry,announcements)
+SELECT subject,bool_or(action='telegram_expiry_subscription'),bool_or(action='telegram_announcements')
+FROM latest JOIN users u ON u.user_id=subject
+WHERE enabled='false' AND u.erased_at IS NULL
+GROUP BY subject;
+
+-- Never change an explicitly configured preference, even if the other
+-- notification kind was never touched. Preserve older bindings where the
+-- 180-day audit history may no longer contain a previous unsubscribe.
+UPDATE telegram_registrations b SET
+    expiry_opt_in=b.expiry_opt_in OR NOT EXISTS (
+        SELECT FROM account_events WHERE subject=b.user_id AND action='telegram_expiry_subscription'
+    ),
+    announcements=b.announcements OR NOT EXISTS (
+        SELECT FROM account_events WHERE subject=b.user_id AND action='telegram_announcements'
+    )
+FROM users u
+WHERE u.user_id=b.user_id AND NOT u.is_operator AND u.erased_at IS NULL AND u.disabled_at IS NULL
+    AND b.registered_at>=statement_timestamp()-interval '180 days'
+    AND (NOT b.expiry_opt_in OR NOT b.announcements);
+
+-- Private bot drafts and website-issued pairing links complete by UPDATE
+-- and INSERT respectively. Initialize once at the binding boundary only.
+CREATE FUNCTION telegram_notification_defaults() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public,pg_temp AS $$
+BEGIN
+    IF TG_OP='INSERT' OR OLD.user_id IS DISTINCT FROM NEW.user_id THEN
+        SELECT NOT coalesce(o.expiry,false),NOT coalesce(o.announcements,false)
+        INTO NEW.expiry_opt_in,NEW.announcements
+        FROM users u LEFT JOIN telegram_notification_opt_outs o USING(user_id)
+        WHERE u.user_id=NEW.user_id AND NOT u.is_operator AND u.erased_at IS NULL;
+        IF NOT FOUND THEN
+            NEW.expiry_opt_in:=false;
+            NEW.announcements:=false;
+        END IF;
+    ELSIF OLD.expiry_opt_in IS DISTINCT FROM NEW.expiry_opt_in
+       OR OLD.announcements IS DISTINCT FROM NEW.announcements THEN
+        IF NEW.expiry_opt_in AND NEW.announcements THEN
+            DELETE FROM telegram_notification_opt_outs WHERE user_id=NEW.user_id;
+        ELSE
+            INSERT INTO telegram_notification_opt_outs(user_id,expiry,announcements)
+            VALUES(NEW.user_id,NOT NEW.expiry_opt_in,NOT NEW.announcements)
+            ON CONFLICT(user_id) DO UPDATE SET expiry=excluded.expiry,announcements=excluded.announcements;
+        END IF;
+    END IF;
+    RETURN NEW;
+END
+$$;
+REVOKE ALL ON FUNCTION telegram_notification_defaults() FROM PUBLIC;
+CREATE TRIGGER telegram_notification_defaults
+    BEFORE INSERT OR UPDATE OF user_id,expiry_opt_in,announcements ON telegram_registrations
+    FOR EACH ROW WHEN (NEW.user_id IS NOT NULL) EXECUTE FUNCTION telegram_notification_defaults();
+
+CREATE OR REPLACE FUNCTION erase_telegram_registration() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public,pg_temp AS $$
+BEGIN
+    DELETE FROM telegram_registrations WHERE user_id=NEW.user_id;
+    DELETE FROM telegram_notification_opt_outs WHERE user_id=NEW.user_id;
+    RETURN NEW;
+END
+$$;

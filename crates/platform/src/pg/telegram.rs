@@ -168,6 +168,29 @@ pub(crate) async fn finish(
     Ok(())
 }
 
+// Check once before processing a submitted code and again under the account
+// lock at sign-in. A frozen reader must resolve the existing membership.
+pub(crate) async fn check_login_binding(
+    conn: &mut PgConnection,
+    bot: i64,
+    user: Uuid,
+    supplied: bool,
+) -> Result<(), Error> {
+    let frozen: Option<bool> = sqlx::query_scalar(
+        "SELECT community_frozen_at IS NOT NULL FROM telegram_registrations WHERE bot_id=$1 AND user_id=$2",
+    )
+    .bind(bot)
+    .bind(user)
+    .fetch_optional(conn)
+    .await?;
+    match (frozen, supplied) {
+        (Some(true), _) => Err(Error::TelegramCommunity),
+        (Some(false), true) => Err(Error::TelegramBound),
+        (None, false) => Err(Error::TelegramRequired),
+        _ => Ok(()),
+    }
+}
+
 pub(crate) async fn bind_login(
     conn: &mut PgConnection,
     bot: Option<i64>,
@@ -181,29 +204,14 @@ pub(crate) async fn bind_login(
             Ok(false)
         };
     };
-    let frozen: Option<bool> = sqlx::query_scalar(
-        "SELECT community_frozen_at IS NOT NULL FROM telegram_registrations WHERE bot_id=$1 AND user_id=$2",
-    )
-    .bind(bot)
-    .bind(user)
-    .fetch_optional(&mut *conn)
-    .await?;
-    if frozen == Some(true) {
-        return Err(Error::TelegramCommunity);
+    check_login_binding(conn, bot, user, proof.is_some()).await?;
+    let Some(token) = proof else { return Ok(false) };
+    let draft = find(conn, bot, token, true).await?;
+    if draft.stage != "bind" {
+        return Err(Error::TelegramExpired);
     }
-    match (frozen.is_some(), proof) {
-        (true, None) => Ok(false),
-        (true, Some(_)) => Err(Error::TelegramBound),
-        (false, None) => Err(Error::TelegramRequired),
-        (false, Some(token)) => {
-            let draft = find(conn, bot, token, true).await?;
-            if draft.stage != "bind" {
-                return Err(Error::TelegramExpired);
-            }
-            finish(conn, &draft, user, false).await?;
-            Ok(true)
-        }
-    }
+    finish(conn, &draft, user, false).await?;
+    Ok(true)
 }
 
 /// The website and private chat both lock the active policy and user before

@@ -570,7 +570,7 @@ impl From<pg::Error> for Problem {
             pg::Error::TelegramBound => Self::Domain(
                 StatusCode::CONFLICT,
                 "TELEGRAM_ALREADY_BOUND",
-                "账号已绑定或无需绑定，请直接登录。如需换绑，请联系管理员",
+                "账号已绑定或无需绑定 Telegram，请清空绑定码，用用户名和密码登录。如需换绑，请联系管理员",
             ),
             pg::Error::MembershipExpired => Self::Domain(
                 StatusCode::FORBIDDEN,

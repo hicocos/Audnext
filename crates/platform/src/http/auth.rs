@@ -147,6 +147,9 @@ async fn login(State(api): State<Api>, request: Request) -> Result<Response, Pro
     let account = api
         .guarded_password("login", &input.username, input.password, input.geetest)
         .await?;
+    if account.is_operator && input.telegram.is_some() {
+        return Err(pg::Error::TelegramBound.into());
+    }
     let telegram =
         super::telegram::verify_for(&api.runtime, input.telegram, Some(account.user_id)).await?;
     issue_session(

@@ -108,6 +108,56 @@ async fn setup(conn: &mut PgConnection, menu: &menu::Menu) -> (Binding, Uuid, Uu
 
 #[tokio::test]
 #[ignore = "requires AUDNEXT_TEST_DATABASE_URL_FILE for a disposable migrated PostgreSQL database"]
+async fn lines_button_replies_with_the_configured_names_urls_and_spacing() {
+    let mut conn = database().await;
+    let mut tx = conn.begin().await.unwrap();
+    let key = Key::new(&[42; 32]).unwrap();
+    let mut config = json!(menu::Menu::default());
+    let button_config = config["buttons"]
+        .as_array_mut()
+        .unwrap()
+        .last_mut()
+        .unwrap();
+    button_config["enabled"] = json!(true);
+    button_config["urls"] = json!([
+        "https://a.example.org/",
+        "https://cf.example.org/",
+        "https://a.example.org/abs"
+    ]);
+    button_config["url_prefixes"] = json!(["直连线路：\n", "CF线路：\n", "ABS兼容线路：\n"]);
+    let menu: menu::Menu = serde_json::from_value(config).unwrap();
+    assert!(menu.valid());
+    let (who, user, _) = setup(&mut tx, &menu).await;
+    let guest = input(&mut tx, &key, who, &menu, Input::Start).await;
+    assert!(!guest.to_string().contains("线路"));
+    bind(&mut tx, who, user).await;
+    let home = input(&mut tx, &key, who, &menu, Input::Start).await;
+    let click = Input::Callback(button(&home, "线路"));
+    let reply = input(&mut tx, &key, who, &menu, click).await;
+    assert_eq!(
+        reply["text"],
+        "直连线路：\nhttps://a.example.org/\nCF线路：\nhttps://cf.example.org/\nABS兼容线路：\nhttps://a.example.org/abs"
+    );
+    assert_eq!(
+        reply["reply_markup"]["inline_keyboard"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let disabled = menu::Menu::default();
+    let stale = input(&mut tx, &key, who, &disabled, click).await;
+    assert!(!stale.to_string().contains("a.example.org"));
+    assert!(
+        !input(&mut tx, &key, who, &disabled, Input::Start)
+            .await
+            .to_string()
+            .contains("线路")
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires AUDNEXT_TEST_DATABASE_URL_FILE for a disposable migrated PostgreSQL database"]
 async fn private_flows_survive_reentry_and_use_shared_tickets() {
     let mut conn = database().await;
     let mut tx = conn.begin().await.unwrap();
@@ -326,7 +376,7 @@ async fn points_security_and_renewal_confirmations_are_single_use() {
 
 #[tokio::test]
 #[ignore = "requires AUDNEXT_TEST_DATABASE_URL_FILE for a disposable migrated PostgreSQL database"]
-async fn referral_registration_and_explicit_broadcast_consent() {
+async fn referral_registration_and_broadcast_opt_out() {
     use pg::accounts::invites::{join, verification::Email};
     let mut conn = database().await;
     let mut tx = conn.begin().await.unwrap();
@@ -388,12 +438,17 @@ async fn referral_registration_and_explicit_broadcast_consent() {
         .await
         .ok()
         .unwrap();
-    assert_eq!(initial["recipients"], 0);
+    assert_eq!(initial["recipients"], 2);
+    shows(
+        ask!(friend, commands::parse("退订通知", "example_bot").unwrap()),
+        "未订阅",
+    );
     let home = ask!(who, Input::Start);
     let settings = ask!(who, Input::Callback(button(&home, "账号与通知")));
     let news = ask!(who, Input::Callback(button(&settings, "站点通知")));
+    let off = ask!(who, Input::Callback(button(&news, "退订通知")));
     shows(
-        ask!(who, Input::Callback(button(&news, "订阅站点通知"))),
+        ask!(who, Input::Callback(button(&off, "订阅站点通知"))),
         "已订阅",
     );
     let next = operations::preview(&mut tx, actor, 3, "active", "测试公告")
@@ -403,7 +458,7 @@ async fn referral_registration_and_explicit_broadcast_consent() {
     assert_eq!(next["recipients"], 1);
     let id = Uuid::parse_str(next["broadcast_id"].as_str().unwrap()).unwrap();
     assert!(operations::confirm(&mut tx, actor, 3, id, 2).await.is_err());
-    // A different consenting reader cannot silently replace the recipient,
+    // A different reader cannot silently replace the recipient,
     // even if the total, timing, operator and configuration still match.
     sqlx::query("UPDATE telegram_registrations SET announcements=NOT announcements WHERE bot_id=$1 AND user_id IS NOT NULL")
         .bind(who.bot).execute(&mut *tx).await.unwrap();
@@ -528,7 +583,7 @@ async fn new_reader_scope_and_group_grace_require_fresh_proof() {
 
 #[tokio::test]
 #[ignore = "requires AUDNEXT_TEST_DATABASE_URL_FILE for a disposable migrated PostgreSQL database"]
-async fn reminders_preserve_single_opt_in_and_deduplicate_each_selected_day() {
+async fn reminders_default_to_single_and_deduplicate_each_selected_day() {
     let mut conn = database().await;
     let mut tx = conn.begin().await.unwrap();
     let mut menu = menu::Menu::default();
@@ -552,14 +607,6 @@ async fn reminders_preserve_single_opt_in_and_deduplicate_each_selected_day() {
     }
     macro_rules! expiry{($hours:expr)=>{sqlx::query("UPDATE users SET membership_expires_at=now()+make_interval(hours=>$2) WHERE user_id=$1").bind(user).bind($hours).execute(&mut *tx).await.unwrap()}}
     expiry!(60);
-    assert_eq!(queue!(), 0);
-    pg::telegram::Preference::Expiry {
-        enabled: true,
-        series: false,
-    }
-    .apply(&mut tx, user, flow)
-    .await
-    .unwrap();
     assert_eq!(queue!(), 1);
     assert_eq!(queue!(), 0);
     let lead: i32 = sqlx::query_scalar("SELECT reminder_day FROM telegram_outbox WHERE flow_id=$1")
@@ -598,6 +645,40 @@ async fn reminders_preserve_single_opt_in_and_deduplicate_each_selected_day() {
     .await
     .unwrap();
     assert_eq!(pending, 0);
+    tx.rollback().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires AUDNEXT_TEST_DATABASE_URL_FILE for a disposable migrated PostgreSQL database"]
+async fn login_checks_the_existing_account_before_looking_up_a_code() {
+    use pg::telegram::check_login_binding;
+
+    let mut conn = database().await;
+    let mut tx = conn.begin().await.unwrap();
+    let (who, user, _) = setup(&mut tx, &menu::Menu::default()).await;
+    assert!(matches!(
+        check_login_binding(&mut tx, who.bot, user, false).await,
+        Err(pg::Error::TelegramRequired)
+    ));
+    check_login_binding(&mut tx, who.bot, user, true)
+        .await
+        .unwrap();
+    let flow = bind(&mut tx, who, user).await;
+    check_login_binding(&mut tx, who.bot, user, false)
+        .await
+        .unwrap();
+    assert!(matches!(
+        check_login_binding(&mut tx, who.bot, user, true).await,
+        Err(pg::Error::TelegramBound)
+    ));
+    sqlx::query("UPDATE telegram_registrations SET community_missing=2,community_frozen_at=now() WHERE flow_id=$1")
+        .bind(flow).execute(&mut *tx).await.unwrap();
+    for supplied in [false, true] {
+        assert!(matches!(
+            check_login_binding(&mut tx, who.bot, user, supplied).await,
+            Err(pg::Error::TelegramCommunity)
+        ));
+    }
     tx.rollback().await.unwrap();
 }
 
@@ -709,5 +790,89 @@ async fn binding_and_role_changes_retire_private_credentials() {
         .unwrap()
     );
     shows(ask!(support, Input::Callback(queue)), "失效");
+    tx.rollback().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires AUDNEXT_TEST_DATABASE_URL_FILE for a disposable migrated PostgreSQL database"]
+async fn notification_defaults_and_independent_withdrawal_survive_rebinding() {
+    use pg::telegram::Preference;
+    let mut conn = database().await;
+    let mut tx = conn.begin().await.unwrap();
+    let key = Key::new(&[91; 32]).unwrap();
+    let menu = menu::Menu::default();
+    assert!(menu.services.announcements);
+    let (who, user, admin) = setup(&mut tx, &menu).await;
+    let operator = Binding {
+        chat: who.chat + 1,
+        ..who
+    };
+    let operator_flow = bind(&mut tx, operator, admin).await;
+    let mut flow = bind(&mut tx, who, user).await;
+    macro_rules! prefs {
+        ($id:expr) => {
+            sqlx::query_as::<_, (bool, bool, bool, bool, bool)>(
+                "SELECT expiry_opt_in,announcements,expiry_series,leaderboard,auto_renew_limit IS NOT NULL
+                 FROM telegram_registrations WHERE flow_id=$1"
+            ).bind($id).fetch_one(&mut *tx).await.unwrap()
+        };
+    }
+    assert_eq!(prefs!(operator_flow), (false, false, false, false, false));
+    assert_eq!(prefs!(flow), (true, true, false, false, false));
+    let off = commands::parse("退订通知", "example_bot").unwrap();
+    shows(input(&mut tx, &key, who, &menu, off).await, "未订阅");
+    assert_eq!(prefs!(flow), (true, false, false, false, false));
+    sqlx::query("DELETE FROM telegram_registrations WHERE flow_id=$1")
+        .bind(flow)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let code = input(&mut tx, &key, who, &menu, Input::Bind).await;
+    let raw = code["reply_markup"]["inline_keyboard"][0][0]["copy_text"]["text"]
+        .as_str()
+        .unwrap();
+    let proof = pg::telegram::Proof::Code(handoff::code_digest(raw).unwrap());
+    let draft = pg::telegram::find(&mut tx, who.bot, proof, true)
+        .await
+        .unwrap();
+    assert_eq!(prefs!(draft.flow_id), (false, false, false, false, false));
+    pg::telegram::finish(&mut tx, &draft, user, false)
+        .await
+        .unwrap();
+    flow = draft.flow_id;
+    assert_eq!(prefs!(flow), (true, false, false, false, false));
+    Preference::Announcements(true)
+        .apply(&mut tx, user, flow)
+        .await
+        .unwrap();
+    shows(
+        input(&mut tx, &key, who, &menu, Input::Command("unsubscribe", "")).await,
+        "退订",
+    );
+    assert_eq!(prefs!(flow), (false, true, false, false, false));
+    sqlx::query("DELETE FROM telegram_registrations WHERE flow_id=$1")
+        .bind(flow)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    flow = bind(&mut tx, who, user).await;
+    assert_eq!(prefs!(flow), (false, true, false, false, false));
+    Preference::Expiry {
+        enabled: true,
+        series: false,
+    }
+    .apply(&mut tx, user, flow)
+    .await
+    .unwrap();
+    assert_eq!(prefs!(flow), (true, true, false, false, false));
+    assert!(
+        !sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT FROM telegram_notification_opt_outs WHERE user_id=$1)"
+        )
+        .bind(user)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap()
+    );
     tx.rollback().await.unwrap();
 }

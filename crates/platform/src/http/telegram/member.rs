@@ -228,6 +228,11 @@ impl Panel<'_> {
             "news" | "news_on" if access && services.announcements => self.news(conn, name).await,
             "news" | "news_off" if self.view.announcements => self.news(conn, name).await,
             "account" if self.enabled(Account) => self.account(conn).await,
+            "lines" => Ok(self.info(
+                self.menu
+                    .line_reply()
+                    .unwrap_or_else(|| "暂无可用线路。".into()),
+            )),
             "help" | "unknown" => {
                 let mut text = String::from("使用帮助\n\n/start 返回首页，/cancel 退出当前操作。");
                 if services.search && access {

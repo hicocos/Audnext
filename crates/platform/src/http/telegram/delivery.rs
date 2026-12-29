@@ -1,5 +1,6 @@
 //! Lease a single long poller across API replicas. Process each update in a
 //! short transaction, with no database connection held while contacting Telegram.
+mod batch;
 mod checks;
 mod limits;
 mod outbox;
@@ -13,7 +14,10 @@ use chrono::Utc;
 use commands::Input;
 use sqlx::{Connection, PgConnection};
 use std::collections::HashMap;
-use tokio::{sync::watch, time::sleep};
+use tokio::{
+    sync::{Mutex, watch},
+    time::sleep,
+};
 
 const IDLE: Duration = Duration::from_secs(8);
 const PACE: Duration = Duration::from_millis(1050);
@@ -63,16 +67,15 @@ pub(crate) async fn run(
 #[derive(Default)]
 struct State {
     revision: i64,
-    chats: HashMap<i64, Instant>,
+    pacing: Mutex<Pacing>,
     traffic: limits::Traffic,
-    last_send: Option<Instant>,
     errors: u32,
     cleanup: Option<Instant>,
     reminders: Option<Instant>,
     renewals: Option<Instant>,
     deliveries_pending: bool,
     review_backlog: bool,
-    probe_after: Option<Instant>,
+    probe_after: Mutex<Option<Instant>>,
 }
 
 enum Kind {
@@ -224,15 +227,26 @@ impl<'a> Incoming<'a> {
     }
 }
 
+#[derive(Default)]
+struct Pacing {
+    chats: HashMap<i64, Instant>,
+    last_start: Option<Instant>,
+}
+
 impl State {
-    async fn pace(&mut self, chat: i64) {
-        if let Some(last) = self.chats.get(&chat) {
-            sleep(PACE.saturating_sub(last.elapsed())).await
+    async fn pace(&self, chat: i64) {
+        // Batches contain distinct chats. Wait for this chat outside the
+        // global gate so a rapid second click cannot stall other readers.
+        let last = self.pacing.lock().await.chats.get(&chat).copied();
+        if let Some(last) = last {
+            sleep(PACE.saturating_sub(last.elapsed())).await;
         }
-        if let Some(last) = self.last_send {
-            sleep(Duration::from_millis(45).saturating_sub(last.elapsed())).await
+        let mut pacing = self.pacing.lock().await;
+        if let Some(last) = pacing.last_start {
+            sleep(Duration::from_millis(45).saturating_sub(last.elapsed())).await;
         }
-        self.chats.retain(|_, last| last.elapsed() < PACE);
+        pacing.chats.retain(|_, last| last.elapsed() < PACE);
+        pacing.last_start = Some(Instant::now());
     }
 }
 
@@ -341,6 +355,7 @@ impl Poll<'_> {
             )
             .await?;
         self.heartbeat().await?;
+        let mut batch = batch::Batch::default();
         let mut ignored = None;
         for update in &updates {
             let Some(id) = update["update_id"]
@@ -351,6 +366,7 @@ impl Poll<'_> {
             };
             offset = Some(id + 1);
             if let Some(event) = checks::Event::parse(update, &self.settings) {
+                self.flush(state, &mut batch).await?;
                 self.event(state, event, id + 1).await?;
                 ignored = None;
                 continue;
@@ -366,58 +382,13 @@ impl Poll<'_> {
                 ignored = offset;
                 continue;
             };
-            let chat = incoming.chat;
-            let registration = matches!(incoming.input, Input::Register | Input::Invitation(_))
-                || matches!(incoming.input,Input::Callback(data)
-                    if data.split_once('.').is_some_and(|(_,action)|action=="register"||action.starts_with("again:")));
-            let decision = state.traffic.admit(chat, registration, Instant::now());
-            let limited = decision != limits::Decision::Allow;
-            let warning = if registration {
-                "注册操作过于频繁，请稍后重试。"
-            } else {
-                "操作过于频繁，请稍后重试。"
-            };
-            if let Some((query, _)) = incoming.callback
-                && let Err(err) = self
-                    .client()
-                    .answer(&self.token, query, limited.then_some(warning))
-                    .await
-                && err.retry_after.is_some()
-            {
-                return Err(err.into());
+            if batch.must_flush(incoming.chat) {
+                self.flush(state, &mut batch).await?;
             }
-            if limited {
-                ignored = offset;
-                if decision == limits::Decision::Warn && incoming.callback.is_none() {
-                    state.pace(chat).await;
-                    self.send(
-                        state,
-                        chat,
-                        None,
-                        cards::card(warning, vec![]),
-                        None,
-                        Kind::Regular,
-                    )
-                    .await?;
-                }
-                continue;
-            }
-            state.pace(chat).await;
-            let (card, scope) = self.process(state, chat, incoming.input, id + 1).await?;
+            batch.push(incoming, id + 1, &mut state.traffic);
             ignored = None;
-            self.send(
-                state,
-                chat,
-                incoming.callback.and_then(|(_, msg)| msg),
-                card,
-                scope,
-                Kind::Regular,
-            )
-            .await?;
-            if incoming.input == Input::Start {
-                self.commands(chat, scope).await?;
-            }
         }
+        self.flush(state, &mut batch).await?;
         if let Some(next) = ignored {
             let mut conn = self.runtime.pg().acquire().await?;
             self.advance(&mut conn, next, false).await?;
@@ -533,12 +504,11 @@ impl Poll<'_> {
 
     async fn process(
         &self,
-        state: &mut State,
+        checked: community::Check,
         chat: i64,
         input: Input<'_>,
         next: i64,
     ) -> Result<(Value, Option<Uuid>), Error> {
-        let checked = self.check_member(state, chat).await;
         let mut buttons = Buttons {
             relay: self.runtime.notification_relay().is_some(),
             scope: None,
@@ -637,7 +607,6 @@ impl Poll<'_> {
             &name,
             buttons.action("打开菜单", "home"),
         );
-        state.pace(chat).await;
         self.send(state, chat, None, card, Some(flow), Kind::Regular)
             .await?;
         let mut conn = self.runtime.pg().acquire().await?;
@@ -668,7 +637,7 @@ impl Poll<'_> {
 
     async fn send(
         &self,
-        state: &mut State,
+        state: &State,
         chat: i64,
         edit: Option<i64>,
         card: Value,
@@ -677,6 +646,7 @@ impl Poll<'_> {
     ) -> Result<(), Error> {
         let mut retry = true;
         loop {
+            state.pace(chat).await;
             let mut conn = self.runtime.pg().acquire().await?;
             let active:bool=sqlx::query_scalar(
                 "SELECT EXISTS(SELECT FROM telegram_settings WHERE singleton AND running AND poller=$1
@@ -717,9 +687,8 @@ impl Poll<'_> {
         self.record_sent(state, chat).await
     }
 
-    async fn record_sent(&self, state: &mut State, chat: i64) -> Result<(), Error> {
-        state.last_send = Some(Instant::now());
-        state.chats.insert(chat, Instant::now());
+    async fn record_sent(&self, state: &State, chat: i64) -> Result<(), Error> {
+        state.pacing.lock().await.chats.insert(chat, Instant::now());
         let mut conn = self.runtime.pg().acquire().await?;
         sqlx::query("UPDATE telegram_settings SET last_sent_at=now(),sent=sent+1,last_error=NULL,retry_at=NULL
              WHERE singleton AND poller=$1 AND revision=$2")

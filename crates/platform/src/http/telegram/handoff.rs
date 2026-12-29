@@ -100,6 +100,11 @@ pub(in crate::http) async fn verify_for(
     let invalid = || pg::Error::TelegramExpired;
     let mut conn = runtime.pg().acquire().await?;
     let settings = Settings::read(&mut conn).await?;
+    // A consumed code has no draft. Resolve the authenticated account first,
+    // before parsing the proof or querying Telegram about an unrelated chat.
+    if let (Some(user), Some(bot)) = (existing, settings.bot_id) {
+        telegram::check_login_binding(&mut conn, bot, user, true).await?;
+    }
     let proof = match input {
         Proof::Code { code } => telegram::Proof::Code(code_digest(&code).ok_or_else(invalid)?),
         Proof::Ticket { ticket, init_data } => {

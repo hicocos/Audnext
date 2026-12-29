@@ -38,15 +38,19 @@ python3 app.py https://books.example.org reader
 
 先读 `GET /api/v1/site`。如果 `setup_required` 为 true，先在网页创建管理员，客户端无需代为初始化。登录前关注 `maintenance`、`registration`、`registration_email_required` 和可选的 `geetest`。`web_playback`、可选的 `web_download` 与 `media_notice` 描述网页策略，App 不用它们判断自身权限。
 
-Telegram 有两种独立的公开信号。返回 `telegram_service` 时，私聊服务正在运行，客户端可以提供机器人入口。返回 `telegram_bot` 时，新注册还需绑定。后者可能仅约束新账号，已有读者应先正常登录。收到 `403 TELEGRAM_BINDING_REQUIRED` 后，用原登录请求补交 `"telegram":{"code":"绑定码"}`。绑定成功后再次登录省略这个字段。网站邮箱验证、注册和手动绑定沿用原有 12 位码或注册票据。不要记录密码、绑定码、票据或完整链接。
+Telegram 有两种独立的公开信号。返回 `telegram_service` 时，私聊服务正在运行，客户端可以提供机器人入口。返回 `telegram_bot` 时，新注册还需绑定。后者可能仅约束新账号。登录时先省略 `telegram`，收到 `403 TELEGRAM_BINDING_REQUIRED` 后再显示绑定码输入框，用原登录请求补交 `"telegram":{"code":"绑定码"}`。绑定成功后再次登录省略这个字段。收到 `409 TELEGRAM_ALREADY_BOUND` 时清除绑定码，返回普通登录。切换站点或用户名时也应清除绑定码。校验 12 位长度前先去除空白和短横线。网站邮箱验证、注册和手动绑定沿用原有 12 位码或注册票据。不要记录密码、绑定码、票据或完整链接。
 
 - `GET /api/v1/me/telegram/pair` 返回当前账号的 `bound`、`required` 和机器人的 `running`、`username`。站点返回 `telegram_bot`、当前机器人运行且账号未绑定时，若普通读者的 `required=false`，可提示自愿绑定并允许稍后处理。管理员的工单授权另行办理。
 - 已登录读者向 `POST /api/v1/me/telegram/pair` 提交 `{"action":"bind","password":"当前网站密码","code":"本人私聊获取的12位绑定码"}`，使用当前会话并发送同源 `Origin`。成功返回 `{"bound":true}`，不会创建或替换会话。密码错误返回 `422 CURRENT_PASSWORD_INCORRECT`，码无效或过期返回 `422 TELEGRAM_PROOF_INVALID`，已绑定返回 `409 TELEGRAM_ALREADY_BOUND`。受限的未绑定账号仍须使用登录接口。
 - 也可用 `action=issue` 验证密码，十分钟内在私聊使用 `/bind TG-…` 或 `?start=bind_TG-…`。这个码只允许在私聊消费。绑定后通过 `GET /api/v1/me/telegram` 查看提醒。
+- `GET /api/v1/me/telegram` 返回当前读者的到期提醒 `subscribed` 和站点通知 `announcements`。新绑定默认均开启，退订后换绑也会保留关闭状态。是否可以实际投递仍受服务开关、会籍和社群状态限制。
 - `PUT /api/v1/me/telegram` 保留原有 `revision`、`subscribed`。只有同时提交 `series=true` 才订阅多次提醒，具体日期用 `schedule.days` 展示。旧客户端无需改动。配置已变化时重新获取后确认。
 - `PUT /api/v1/me/telegram` 也接受当前 `revision` 搭配单个字段 `announcements` 或 `leaderboard`，分别管理公告或匿名榜。用 `auto_renew=false` 关闭自动续期。只有私聊报价确认可以开启。`GET /api/v1/me/telegram` 返回授权上限 `auto_renew_limit` 及各服务可用状态。
 - 站点返回 `book_requests=true` 时，允许 `POST /api/v1/me/feedback` 使用 `category=request`、`source=personal`。第一行是作品名称，全文最多 1200 字。重复或达到三张未完成工单上限分别返回 `409 REQUEST_DUPLICATE` 和 `409 REQUEST_LIMIT`。读取工单时 `source` 还可能为 `telegram`。原有状态、通知和版本判断不变。
 - 管理端凭据、策略、菜单、频道、工单授权、广播预览确认见[接口契约](../../api/openapi.json)和[机器人说明](../telegram.md)。
+- `PUT /api/v1/admin/telegram/menu` 中的 `lines` 按钮仍以 `urls` 保存纯 HTTPS 网址。可选的 `url_prefixes` 与网址一一对应，存放名称及分隔符。机器人逐项拼接前缀和网址，再以换行连接各项。省略前缀时保持每行一个网址。编辑其他设置时请原样回传这两个字段。
+
+### Bearer 登录示例
 
 向 `POST /api/v1/auth/login` 发送以下 JSON。所有 JSON 请求使用 `Content-Type: application/json`。首次省略 `device_id`，再次登录时传回服务端登记的设备号。
 
