@@ -7,7 +7,7 @@
 **A self-hosted audiobook server with a web player, offline listening and cross-device sync**
 
 <p>
-  <a href="https://github.com/hicocos/Audnext/releases/latest"><img src="https://img.shields.io/badge/release-v0.2.3-326fe8?style=flat-square" alt="Release v0.2.3" /></a>
+  <a href="https://github.com/hicocos/Audnext/releases/latest"><img src="https://img.shields.io/badge/release-v0.2.4-326fe8?style=flat-square" alt="Release v0.2.4" /></a>
   <a href="https://docs.audnext.com/"><img src="https://img.shields.io/badge/docs-docs.audnext.com-27a979?style=flat-square" alt="Documentation" /></a>
   <a href="https://github.com/hicocos/Audnext/actions/workflows/docker.yml"><img src="https://img.shields.io/badge/docker-amd64%20%7C%20arm64-2496ed?style=flat-square&logo=docker&logoColor=white" alt="Docker amd64 / arm64" /></a>
   <a href="docs/plugins/audiobookshelf.md"><img src="https://img.shields.io/badge/Audiobookshelf-API-6e56cf?style=flat-square" alt="Audiobookshelf API" /></a>
@@ -43,9 +43,7 @@
 | **👥&nbsp;Access** | Set library access, download rights, device limits and concurrent streams by group. Manage invitations, email verification, points and memberships. |
 | **🤖&nbsp;Telegram** | Readers can link accounts, search for books, resume listening, request titles and renew memberships. Operators can reply to requests and send announcements to subscribers. |
 
-**Stable release [v0.2.3](CHANGELOG.md#v023)** adds a shared dashboard for [invitation and renewal codes](docs/accounts.md#邀请码与续期码), Telegram book requests and update checks. The installer below uses the latest stable release by default.
-
-**Deploying from `main`?** Review the [unreleased changes](CHANGELOG.md#未发布) and [database upgrade guide](deploy/README.md#升级到-0075) in Chinese. The new inbox, Telegram notification preferences and Audiobookshelf playback improvements are available on `main` ahead of the next release.
+**[New in v0.2.4](CHANGELOG.md#v024)** — Send [site messages](docs/accounts.md#站内消息), share server addresses through the [Telegram bot](docs/telegram.md#配置线路) and resume or switch books more reliably in Audiobookshelf clients. Before upgrading, review the [database migration and changes to Telegram notification defaults](deploy/README.md#升级到-0075) in Chinese.
 
 ## 🚀 Quick start
 
