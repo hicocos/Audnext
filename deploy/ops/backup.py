@@ -566,13 +566,19 @@ def restore(args):
 END $$;""")
         # --no-privileges discards the source ACLs, including explicit PUBLIC
         # revocations. PostgreSQL otherwise creates routines with PUBLIC EXECUTE.
-        # Protect owner-privileged routines before commit. The membership
-        # erasure helper also lost its explicit REVOKE, despite running as
-        # INVOKER. deploy/grants.sql reinstalls named service privileges.
+        # Protect definer routines and the invoker functions whose migrations
+        # revoke PUBLIC before commit. Older schemas lack some signatures.
+        # deploy/grants.sql reinstalls the named service privileges.
         updates.append("""DO $$ DECLARE routine regprocedure; BEGIN
  FOR routine IN SELECT oid::regprocedure FROM pg_proc
      WHERE pronamespace='public'::regnamespace
-       AND (prosecdef OR oid=to_regprocedure('public.erase_reader_account(uuid)')) LOOP
+       AND (prosecdef OR oid IN (
+           to_regprocedure('public.erase_reader_account(uuid)'),
+           to_regprocedure('public.account_limits(uuid)'),
+           to_regprocedure('public.telegram_binding_required(uuid)'),
+           to_regprocedure('public.clear_removed_site_message()'),
+           to_regprocedure('public.deliver_site_messages_on_signup()')
+       )) LOOP
    EXECUTE format('REVOKE EXECUTE ON ROUTINE %s FROM PUBLIC',routine);
  END LOOP;
 END $$;""")

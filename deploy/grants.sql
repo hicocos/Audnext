@@ -136,6 +136,7 @@ SELECT to_regclass('public.access_group_limits') IS NOT NULL AS have_group_limit
 \if :have_group_limits
 GRANT SELECT, UPDATE (revision,device_limit,playback_limit,download_limit,download_seconds,
     scan_queue,transcode_queue,sync_batch,admin_batch) ON access_group_limits TO :"api_role";
+REVOKE ALL ON FUNCTION account_limits(uuid) FROM PUBLIC, :"worker_role";
 GRANT EXECUTE ON FUNCTION account_limits(uuid) TO :"api_role";
 GRANT SELECT ON automatic_scan_limits TO :"worker_role";
 \else
@@ -144,17 +145,20 @@ GRANT UPDATE (device_limit,playback_limit,download_limit,download_seconds,scan_q
 \endif
 SELECT to_regclass('public.site_messages') IS NOT NULL AS have_site_messages \gset
 \if :have_site_messages
+REVOKE ALL ON FUNCTION forget_site_messages() FROM PUBLIC, :"api_role", :"worker_role";
 GRANT SELECT, INSERT, UPDATE (recalled_at, recalled_by) ON site_messages TO :"api_role";
 GRANT SELECT, INSERT, UPDATE (read_at, dismissed) ON site_message_recipients TO :"api_role";
 GRANT SELECT ON account_inbox TO :"api_role";
 SELECT EXISTS (SELECT FROM information_schema.columns WHERE table_schema='public'
     AND table_name='site_messages' AND column_name='include_future_users') AS have_future_users \gset
 \if :have_future_users
+REVOKE ALL ON FUNCTION deliver_site_messages_on_signup() FROM PUBLIC, :"api_role", :"worker_role";
 GRANT UPDATE (include_future_users, future_users_revision) ON site_messages TO :"api_role";
 \endif
 SELECT EXISTS (SELECT FROM information_schema.columns WHERE table_schema='public'
     AND table_name='site_messages' AND column_name='removed_at') AS have_message_removal \gset
 \if :have_message_removal
+REVOKE ALL ON FUNCTION clear_removed_site_message() FROM PUBLIC, :"api_role", :"worker_role";
 GRANT UPDATE (removed_at) ON site_messages TO :"api_role";
 \endif
 \endif
@@ -333,6 +337,7 @@ SELECT to_regclass('public.telegram_inputs') IS NOT NULL AS have_telegram_portal
 GRANT UPDATE (running,new_users_only) ON telegram_settings TO :"api_role";
 GRANT UPDATE (community_grace_until) ON telegram_registrations TO :"api_role";
 GRANT SELECT,INSERT,DELETE ON telegram_required_users TO :"api_role";
+REVOKE ALL ON FUNCTION telegram_binding_required(uuid) FROM PUBLIC, :"worker_role";
 GRANT EXECUTE ON FUNCTION telegram_binding_required(uuid) TO :"api_role";
 GRANT UPDATE (leaderboard,announcements,auto_renew_limit,auto_renew_after,expiry_series) ON telegram_registrations TO :"api_role";
 GRANT SELECT,INSERT,DELETE ON telegram_inputs,telegram_pair_codes,telegram_operators TO :"api_role";
@@ -350,6 +355,11 @@ GRANT SELECT,INSERT,UPDATE (redeemed_at,revoked_at) ON telegram_vouchers TO :"ap
 GRANT SELECT,INSERT,DELETE,UPDATE (confirmed_at) ON telegram_broadcasts TO :"api_role";
 GRANT SELECT,INSERT,DELETE,UPDATE (attempts,due_at,state,error_code) ON telegram_outbox TO :"api_role";
 REVOKE ALL ON FUNCTION revoke_telegram_credentials() FROM PUBLIC, :"api_role", :"worker_role";
+SELECT to_regclass('public.telegram_notification_opt_outs') IS NOT NULL AS have_tg_opt_outs \gset
+\if :have_tg_opt_outs
+REVOKE ALL ON telegram_notification_opt_outs FROM PUBLIC, :"api_role", :"worker_role";
+REVOKE ALL ON FUNCTION telegram_notification_defaults() FROM PUBLIC, :"api_role", :"worker_role";
+\endif
 \endif
 SELECT to_regprocedure('public.erase_departed_telegram_reader(uuid,bigint,timestamptz)') IS NOT NULL AS have_community \gset
 \if :have_community
