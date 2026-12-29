@@ -60,6 +60,7 @@ credentials.json
 *.pfx
 
 # Editor and workspace files
+/AGENTS.md
 /.t3/
 /PROJECT_STATUS.md
 .idea/
