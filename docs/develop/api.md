@@ -135,7 +135,7 @@ unset ACCESS_TOKEN
 当 `GET /api/v1/site` 返回 `site_messages=true`，可在以下操作中传 `include_messages=true`。旧站点省略这个参数。新站点默认仍只返回反馈通知，旧版客户端进行批量操作时不会影响管理员消息。
 
 - `GET /api/v1/me/notifications/summary` 读取未读总数和最多五条摘要。`GET /api/v1/me/notifications?recent=true` 按创建时间和编号倒序分页，可加 `unread=true`。用上一页最后的 `notification_id` 作为 `after`，翻页时保留其余参数。
-- `kind=message` 的条目显示 `title`，用 `GET /api/v1/me/messages/{notification_id}` 读取正文。其他条目沿用 `GET /api/v1/me/feedback/{feedback_id}`。成功打开详情后再调用 `PUT /api/v1/me/notifications/{notification_id}/read`。已撤回、已删除或无权查看时返回 404，请刷新列表。
+- `kind=message` 的条目显示 `title`，用 `GET /api/v1/me/messages/{message_id}` 读取正文，`message_id` 取该条目的 `notification_id`。其他条目沿用 `GET /api/v1/me/feedback/{feedback_id}`。成功打开详情后再调用 `PUT /api/v1/me/notifications/{notification_id}/read`。已撤回、已删除或无权查看时返回 404，请刷新列表。
 - `PUT /api/v1/me/notifications/{notification_id}/read-through` 的查询参数控制标记范围。以已展示的最新消息为界，之后到达的仍未读。批量清理时，在 `POST /api/v1/me/notifications/cleanup` 预览和确认的 JSON 中传入相同的 `include_messages` 与 `unread`。
 
 管理员先向 `POST /api/v1/admin/messages/preview` 提交 `title`、`body`、`audience` 和 `target_ids`。标题最多 100 字，正文最多 4,000 字，均按纯文本展示。全站选 `all`，编号数组留空。角色组选 `groups`，指定用户选 `users`，编号数量受管理员批量限额约束。
