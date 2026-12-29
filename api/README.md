@@ -130,7 +130,9 @@ App 用设备证书和原生 Bearer 从 App 入口调用 `GET /api/v1/items/{ite
 | 扫描状态 | `deferred` 是本次自动执行的终态，后续检查已合并到目录变动中。局部扫描提供 `local_count`。原自动任务仅有覆盖中断时，成功核对相同目录后会从待处理记录收起，按 ID 查询仍可通过 `reconciled_by` 追溯恢复任务。 |
 | 扫描设置 | 管理员通过 `GET/PUT /admin/rules` 读取和修改全站 `scanner_parse_subtitle`，默认关闭。更新需提交当前 `version` 和其他必填的站点规则字段。省略开关时保留原值。所有书库下次扫描使用新设置。 |
 | 有声书识别 | `GET /operations/libraries` 返回每座书库的 `metadata_precedence`。使用 `PUT /operations/libraries/{library_id}/review` 提交 `review_new_items` 时可同时更新来源顺序，省略时保留原值。来源数组按优先级从低到高排列，默认值为 `["folderStructure","audioMetatags","nfoFile","txtFiles","opfFile","absMetadata"]`。六种来源各出现一次，下次扫描生效。详见[识别规则](../docs/audiobook-scanning.md)。 |
-| 书目与专辑收藏 | `GET /operations/items` 与单本详情可选 `include_cover=true` 和 `include_audio=true`。封面链接要求读权且书目可见。`GET /me/shelf?cards=true&recent=true` 按收藏时间倒序返回整张专辑。 |
+| 书库与最近入库 | `GET /items` 列出有权查看的书目。站点声明 `recent_item_sort: true` 后可用 `sort=recent` 按[入库时间分页](../docs/develop/api.md#用少量请求搭建首页)。旧站点省略该排序。 |
+| 书目管理 | `GET /operations/items` 与单本详情可选 `include_cover=true` 和 `include_audio=true`。封面链接要求读权且书目可见。 |
+| 专辑收藏 | `GET /me/shelf?cards=true&recent=true` 只返回个人收藏的专辑，按收藏时间倒序排列。 |
 | 音频收藏 | 站点声明 `track_favorites: true` 后，`GET /me/track-favorites/albums` 按专辑汇总，`GET /me/track-favorites` 读取全部音频，可加 `item_id` 限定专辑。通过 `PUT`、`DELETE /me/track-favorites/{item_id}/{track_id}` 收藏或取消。参见[专辑与音频收藏](../docs/develop/api.md#专辑与音频收藏)。 |
 | 续听与书单 | `GET /me/continue` 和 `GET /me/collections` 可加 `preview=true` 取得封面、时长和播放状态。书单可用 `summary=true` 查询可见数量，用 `collection_id` 只读指定书单。 |
 | 片头片尾 | 用 `GET /items/{item_id}/skip-settings` 读取个人设置，`PUT` 保存两项秒数和预期修订号。详见[按专辑跳过片头片尾](../docs/develop/playback.md#按专辑跳过片头片尾)。 |

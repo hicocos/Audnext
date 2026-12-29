@@ -161,6 +161,8 @@ unset ACCESS_TOKEN
 
 书目查询可加 `library_id`、`q` 和 `sort=relevance`，用 URL 编码传中文。省略 `sort` 时按标题排序、按字面子串匹配。需要按卷序查书时同时传 `sort=volume` 和 `series_id`。
 
+当 `GET /api/v1/site` 返回 `recent_item_sort: true` 时，`GET /api/v1/items?sort=recent&cards=true` 按最近入库分页，可叠加 `library_id`、`q` 和 `listening`。与首页一样，按最早保留的媒体版本创建时间从新到旧排列，同一时间按书目 ID 升序，无媒体版本的书目排在最后。旧站点未声明该能力时请沿用原排序。
+
 书库和书目页的 `limit` 为 1–100，默认 50。将 `next_cursor` 原样交给 URL 编码器作为下次的 `cursor`，值为 `null` 时停止。换账号、筛选或排序时清空游标。某些个人和管理接口使用 `after`，请按[接口速查](reference.md)分别处理。
 
 ## 专辑与音频收藏

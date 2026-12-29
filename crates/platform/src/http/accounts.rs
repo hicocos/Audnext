@@ -189,6 +189,7 @@ async fn site(State(api): State<Api>) -> Result<Json<Value>, Problem> {
     .map_err(pg::Error::from)?;
     let mut site = settings.rules.public();
     site["setup_required"] = json!(api.web_setup && !settings.initialized);
+    site["recent_item_sort"] = json!(true);
     site["track_favorites"] = json!(true);
     site["collection_tracks"] = json!(true);
     site["site_messages"] = json!(true);

@@ -15,6 +15,7 @@ pub(super) fn routes() -> Router<Api> {
 pub(super) enum Sort {
     Title,
     Relevance,
+    Recent,
     Volume,
     Approximate,
 }
@@ -192,10 +193,22 @@ pub(super) async fn items(
     } else {
         "0"
     };
-    let order = if literal {
-        "i.title_key"
+    // Use the same first retained edition as the home shelf. A negative epoch
+    // keeps the existing ascending keyset, with undated items after all dates.
+    let (dates, order, boundary) = if matches!(query.sort, Some(Sort::Recent)) {
+        (
+            "LEFT JOIN (SELECT item_id,min(created_at) AS added_at FROM media_versions GROUP BY item_id)
+             first_version ON first_version.item_id=i.item_id",
+            "coalesce(-extract(epoch FROM first_version.added_at),'Infinity'::numeric)",
+            "$12::text::numeric",
+        )
     } else {
-        "i.discovery_title"
+        let title = if literal {
+            "i.title_key"
+        } else {
+            "i.discovery_title"
+        };
+        ("", title, r#"$12::text COLLATE "C""#)
     };
     // Applying a state filter requires snapshot health before LIMIT. Other
     // requests only need the scan location to establish the same membership.
@@ -211,7 +224,7 @@ pub(super) async fn items(
     let select = format!(
         "WITH summary AS NOT MATERIALIZED ({PAGE_VIEW}), ranked AS NOT MATERIALIZED (
             SELECT i.item_id, {rank} AS rank, {volume} AS volume, {order} AS order_key
-            FROM catalog_items i {entities} {membership} {FILTERS} AND {predicate} AND {availability}
+            FROM catalog_items i {entities} {dates} {membership} {FILTERS} AND {predicate} AND {availability}
                 AND (i.snapshot_only OR l.item_id IS NOT NULL){extra})"
     );
     // Include the lookahead row when deciding whether to skip the unrestricted
@@ -240,15 +253,16 @@ pub(super) async fn items(
     } else {
         (String::new(), "", "")
     };
-    let remaining = r#"$9::uuid IS NULL
-        OR (rank,volume,order_key,item_id)>($10::int,$11::int,$12::text COLLATE "C",$9)"#;
+    let remaining = format!(
+        "$9::uuid IS NULL OR (rank,volume,order_key,item_id)>($10::int,$11::int,{boundary},$9)"
+    );
     let page_sql = format!(
         "{select}{window}, page AS MATERIALIZED (
             {page_prefix}
             SELECT * FROM ranked WHERE {remaining}
             ORDER BY rank,volume,order_key,item_id LIMIT $13
             {page_suffix}
-         ) SELECT s.*,p.rank,p.volume,p.order_key FROM page p JOIN summary s USING(item_id)
+         ) SELECT s.*,p.rank,p.volume,p.order_key::text AS order_key FROM page p JOIN summary s USING(item_id)
            ORDER BY p.rank,p.volume,p.order_key,p.item_id"
     );
     let bind = |stmt| {
@@ -274,7 +288,9 @@ pub(super) async fn items(
                 .ok_or(Problem::Invalid)?;
             (uuid(id)?, fingerprint.to_owned())
         };
-        anchor_sql = format!("{select} SELECT * FROM ranked WHERE item_id=$9");
+        anchor_sql = format!(
+            "{select} SELECT rank,volume,order_key::text AS order_key FROM ranked WHERE item_id=$9"
+        );
         let key = bind(&anchor_sql)
             .bind(id)
             .try_map(|row| OrderKey::from_row(&row))

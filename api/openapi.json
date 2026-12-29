@@ -2039,13 +2039,13 @@
         "operationId": "listItems",
         "tags": ["书库与条目"],
         "summary": "书目分页与搜索",
-        "description": "游标绑定用户及筛选。省略 sort 时按归一化标题和书目 ID 排序，q 按字面子串匹配。指定 sort 时对宽度、大小写、空白与标点归一，查询词跨字段取交集，归一后最多 12 个不同词、256 个字符，书名中的十进制数字按数值排序。卷序使用 series_id 对应关系。approximate 同时为 6 至 32 个 ASCII 拉丁字母的单词返回受限的相似词。原排序游标锚点不可见或指定 sort 的锚点排序键改变时返回 400，可重新查询。",
+        "description": "游标绑定用户及筛选。省略 sort 时按归一化标题和书目 ID 排序，q 按字面子串匹配。指定 sort 时对宽度、大小写、空白与标点归一，查询词跨字段取交集，归一后最多 12 个不同词、256 个字符，书名中的十进制数字按数值排序。recent 按最早保留的媒体版本创建时间倒序排列，时间相同按书目 ID 升序，无媒体版本的书目排在最后。卷序使用 series_id 对应关系。approximate 同时为 6 至 32 个 ASCII 拉丁字母的单词返回受限的相似词。原排序游标锚点不可见或指定 sort 的锚点排序键改变时返回 400，可重新查询。",
         "parameters": [
           {"$ref": "#/components/parameters/include_total"},
           {"$ref": "#/components/parameters/limit"},
           {"$ref": "#/components/parameters/cursor"},
           {"$ref": "#/components/parameters/q"},
-          {"name": "sort", "in": "query", "schema": {"type": "string", "enum": ["title", "relevance", "volume", "approximate"]}},
+          {"name": "sort", "in": "query", "schema": {"type": "string", "enum": ["title", "relevance", "recent", "volume", "approximate"]}},
           {
             "name": "cards", "in": "query", "schema": {"type": "boolean", "default": false},
             "description": "为本页每本书附加 card 字段，包含作者、演播者、音频和当前用户的收藏与收听状态。"
@@ -6089,6 +6089,7 @@
           "maintenance": {"type": "boolean"},
           "site_messages": {"type": "boolean", "description": "支持管理员发送站内消息。收件箱传 include_messages=true 时同时列出此类消息。"},
           "collection_tracks": {"type": "boolean", "description": "支持选集书单。旧站点缺省时只提供整本书单，不展示播放页单集添加入口。"},
+          "recent_item_sort": {"type": "boolean", "description": "支持在 GET /api/v1/items 传入 sort=recent，按最近入库排序。"},
           "track_favorites": {"type": "boolean", "description": "支持独立的音轨收藏。旧站点省略此项时按不支持处理。"},
           "web_playback": {"type": "boolean", "description": "网页是否允许播放，未启用媒体策略时为 true。"},
           "registration_email_required": {"type": "boolean", "description": "开启后注册必须同时填写邮箱及验证码。可与邀请制并用。"},
