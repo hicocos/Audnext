@@ -1929,8 +1929,8 @@
       "post": {
         "operationId": "postAbsPlay",
         "tags": ["播放会话"],
-        "summary": "创建直接播放会话",
-        "description": "要求有效的兼容访问令牌、书库播放权限、可用的播放名额和音频。默认直接播放。forceDirectPlay 优先。请求转码或 supportedMimeTypes 不含原音频格式时返回 HLS 播放列表。强制直放时格式不可用会返回 409 DIRECT_UNSUPPORTED。音频不可用、版本变化或旧进度无法映射时也可能返回 409，典型错误码为 MEDIA_UNAVAILABLE、MEDIA_VERSION_CHANGED 和 RESUME_POSITION_REQUIRED。会话初始有效期为 2 小时，同步窗口最长 30 天。起播沿用已有未完成进度。使用 audioTracks[].contentUrl 获取可播放音轨。",
+        "summary": "创建或复用播放会话",
+        "description": "要求有效的兼容访问令牌、书库播放权限和可用音频。同一次登录在进度未变化时重复请求相同书目、媒体版本和播放方式，可复用尚未提交进度的有效会话。同一次登录新起播成功后会结束该登录的旧会话，原音频链接失效，已同步进度保留。切换失败保留原会话。不同登录独立计入账号同时播放上限。默认直接播放。forceDirectPlay 优先。请求转码或 supportedMimeTypes 不含原音频格式时返回 HLS 播放列表。强制直放时格式不可用会返回 409 DIRECT_UNSUPPORTED。音频不可用、版本变化或旧进度无法映射时也可能返回 409，典型错误码为 MEDIA_UNAVAILABLE、MEDIA_VERSION_CHANGED 和 RESUME_POSITION_REQUIRED。会话初始有效期为 2 小时，同步窗口最长 30 天。起播沿用已有未完成进度。使用 audioTracks[].contentUrl 获取可播放音轨。",
         "security": [{"absAccessBearer": []}],
         "requestBody": {
           "required": false,
@@ -1943,7 +1943,7 @@
         },
         "responses": {
           "200": {
-            "description": "当前登录的直接播放会话。",
+            "description": "当前登录的直放或转码会话。重试时可能返回同一个 id。",
             "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}},
             "content": {"application/json": {"schema": {"$ref": "#/components/schemas/PlaybackSession"}}}
           },
@@ -2021,7 +2021,7 @@
         "operationId": "postAbsSync",
         "tags": ["播放会话"],
         "summary": "报告播放进度",
-        "description": "currentTime 为书级时间，即轨道 startOffset 加轨内位置。成功同步可续期或恢复会话，但不能突破会话的同步截止时间。并发进度等待解决时返回 409 CONFLICT_PENDING，details.conflict_id 给出冲突 UUID。成功为 200 空正文。timeListened 为自上次同步以来的听时增量，单位为秒。",
+        "description": "currentTime 为书级时间，即轨道 startOffset 加轨内位置。成功同步可续期或恢复会话，但不能突破会话的同步截止时间。若其他进度接口已保存完全相同的版本、音轨和毫秒位置，本次同步会记录听时并沿用已确认的进度修订。被新播放接替的会话返回 409 SESSION_CLOSED。并发进度等待解决时返回 409 CONFLICT_PENDING，details.conflict_id 给出冲突 UUID。成功为 200 空正文。timeListened 为自上次同步以来的听时增量，单位为秒。",
         "security": [{"absAccessBearer": []}],
         "requestBody": {
           "required": true,
@@ -2062,7 +2062,7 @@
         "operationId": "postAbsClose",
         "tags": ["播放会话"],
         "summary": "结束播放会话",
-        "description": "可同时提交最后一次进度。若提交 timeListened，须同时提交 currentTime。存在进度冲突时仍可关闭会话，响应为 409 CONFLICT_PENDING 并带 details.conflict_id。成功为 200 空正文。",
+        "description": "可同时提交最后一次进度。会话已经关闭或已被同一登录的新播放接替时，重复关闭不会修改进度。若提交 timeListened，须同时提交 currentTime。存在进度冲突时仍可关闭会话，响应为 409 CONFLICT_PENDING 并带 details.conflict_id。成功为 200 空正文。",
         "security": [{"absAccessBearer": []}],
         "requestBody": {
           "required": false,
@@ -2127,7 +2127,7 @@
         "operationId": "getAbsSessionTrack",
         "tags": ["播放会话"],
         "summary": "读取播放会话中的音轨",
-        "description": "使用会话返回的 contentUrl。要求登录设备的有效兼容访问凭据。会话结束或暂停返回 409。快照或字节不可用返回 410 MEDIA_GONE。",
+        "description": "兼容旧版直放路径。要求发起播放的登录提供有效的兼容访问凭据。会话结束或暂停返回 409。快照或字节不可用返回 410 MEDIA_GONE。",
         "security": [{"absAccessBearer": []}, {"absAccessQuery": []}],
         "responses": {
           "200": {
@@ -2254,7 +2254,7 @@
         "operationId": "getAbsPlayerTrack",
         "tags": ["播放会话"],
         "summary": "凭临时会话 ID 读取音轨",
-        "description": "供自动拼接此路径的播放器使用。路径中的随机会话 ID 仅允许读取本次已获准播放的音轨，可省略访问头。提供 Authorization 或 token 时还要通过当前设备的校验。会话关闭、过期、退出登录、停用插件或收回播放授权后无法继续读取。请勿分享或记录该地址。",
+        "description": "直放时 audioTracks[].contentUrl 使用此路径。路径中的临时会话 ID 仅允许读取本次已获准播放的音轨，可省略访问头。提供 Authorization 或 token 时还要通过当前设备的校验。会话关闭、过期、退出登录、停用插件或收回播放授权后无法继续读取。请勿分享或记录该地址。",
         "security": [{}, {"absAccessBearer": []}, {"absAccessQuery": []}],
         "responses": {
           "200": {
@@ -4498,8 +4498,8 @@
           "isActive": {"type": "boolean", "const": true},
           "isLocked": {"type": "boolean", "const": false},
           "hasOpenIDLink": {"type": "boolean", "const": false},
-          "lastSeen": {"type": "null"},
-          "createdAt": {"type": "null"},
+          "lastSeen": {"$ref": "#/components/schemas/EpochMillis"},
+          "createdAt": {"$ref": "#/components/schemas/EpochMillis", "description": "最早的设备登记时间。"},
           "librariesAccessible": {"type": "array", "items": {"$ref": "#/components/schemas/Id"}},
           "itemTagsSelected": {"type": "array", "items": {}, "maxItems": 0},
           "mediaProgress": {"type": "array", "items": {"$ref": "#/components/schemas/Progress"}},
@@ -4539,7 +4539,7 @@
             "type": "object",
             "required": ["accessToken", "refreshToken"],
             "properties": {
-              "accessToken": {"type": "string", "description": "插件访问令牌，供 Authorization: Bearer 使用。"},
+              "accessToken": {"type": "string", "description": "短期 ABS 访问令牌。配置持久密钥时含 JWT exp 到期时间（Unix 秒），不透明凭据仍可在有效期内使用。请求时以原值发送 Authorization: Bearer。"},
               "refreshToken": {"type": ["string", "null"], "description": "响应采用 Cookie 模式时为 null。"}
             }
           }
@@ -4553,9 +4553,15 @@
           "user": {"$ref": "#/components/schemas/Reader"},
           "serverSettings": {
             "type": "object",
-            "required": ["version", "language", "timeZone", "authActiveAuthMethods"],
+            "required": ["id", "version", "sortingIgnorePrefix", "sortingPrefixes", "language", "timeZone", "authActiveAuthMethods"],
             "properties": {
+              "id": {"type": "string", "const": "server-settings"},
               "version": {"type": "string", "const": "2.39.0"},
+              "sortingIgnorePrefix": {"type": "boolean", "const": false},
+              "sortingPrefixes": {"type": "array", "items": {"type": "string"}},
+              "dateFormat": {"type": "string"},
+              "timeFormat": {"type": "string"},
+              "authLoginCustomMessage": {"type": "null"},
               "language": {"type": "string", "const": "en-us"},
               "timeZone": {"type": "string", "const": "UTC"},
               "authActiveAuthMethods": {"type": "array", "items": {"type": "string", "const": "local"}, "minItems": 1, "maxItems": 1}
@@ -4585,13 +4591,27 @@
           "icon": {"type": "string", "const": "books-1"},
           "displayOrder": {"type": "integer", "minimum": 0},
           "folders": {"type": "array", "items": {}, "maxItems": 0},
-          "provider": {"type": "null"},
+          "provider": {"type": "string", "const": "local"},
+          "lastScan": {"type": "null"},
+          "lastScanVersion": {"type": "null"},
+          "createdAt": {"$ref": "#/components/schemas/EpochMillis"},
+          "lastUpdate": {"$ref": "#/components/schemas/EpochMillis"},
           "settings": {
             "type": "object",
-            "required": ["audiobooksOnly", "coverAspectRatio"],
+            "required": ["audiobooksOnly", "coverAspectRatio", "disableWatcher", "skipMatchingMediaWithAsin", "skipMatchingMediaWithIsbn", "hideSingleBookSeries"],
             "properties": {
               "audiobooksOnly": {"type": "boolean", "const": true},
-              "coverAspectRatio": {"type": "integer", "const": 0}
+              "coverAspectRatio": {"type": "integer", "const": 0},
+              "disableWatcher": {"type": "boolean"},
+              "autoScanCronExpression": {"type": "null"},
+              "skipMatchingMediaWithAsin": {"type": "boolean"},
+              "skipMatchingMediaWithIsbn": {"type": "boolean"},
+              "hideSingleBookSeries": {"type": "boolean"},
+              "onlyShowLaterBooksInContinueSeries": {"type": "boolean"},
+              "epubsAllowScriptedContent": {"type": "boolean"},
+              "metadataPrecedence": {"type": "array", "items": {"type": "string"}},
+              "markAsFinishedPercentComplete": {"type": "null"},
+              "markAsFinishedTimeRemaining": {"type": "integer", "minimum": 0}
             }
           },
           "stats": {
@@ -4804,12 +4824,15 @@
           "duration": {"$ref": "#/components/schemas/Seconds"},
           "metadata": {
             "type": "object",
-            "required": ["filename", "ext", "path", "relPath", "size"],
+            "required": ["filename", "ext", "path", "relPath", "size", "birthtimeMs", "mtimeMs", "ctimeMs"],
             "properties": {
               "filename": {"type": "string", "description": "用于显示及本地保存的可读音轨文件名。按标题生成，缺失时使用集序号。获取文件请用 ino。"},
               "ext": {"type": "string"},
               "path": {"type": "string", "const": ""},
               "relPath": {"type": "string", "const": ""},
+              "birthtimeMs": {"type": "integer", "const": 0},
+              "mtimeMs": {"type": "integer", "const": 0},
+              "ctimeMs": {"type": "integer", "const": 0},
               "size": {"type": "integer", "minimum": 0}
             }
           }
@@ -5252,7 +5275,7 @@
           "duration": {"$ref": "#/components/schemas/Seconds"},
           "title": {"type": "string"},
           "mimeType": {"type": ["string", "null"]},
-          "contentUrl": {"type": "string", "description": "以 /api/session/ 或 /hls/ 开头。拼接在包含 /abs 的服务器地址后。"},
+          "contentUrl": {"type": "string", "description": "直放使用 /public/session/，转码使用 /hls/。兼容旧站点时也应接受 /api/session/。拼接在包含 /abs 的服务器地址后。"},
           "metadata": {"type": "null"},
           "isLocal": {"type": "boolean", "const": false}
         }

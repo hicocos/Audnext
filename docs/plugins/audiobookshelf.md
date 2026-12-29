@@ -1,10 +1,14 @@
-# 连接 Audiobookshelf 客户端
+# 启用 Audiobookshelf 兼容插件
 
-兼容接口默认关闭，管理员可在「管理后台 → 插件中心」启用「Audiobookshelf 协议兼容层」。在浏览器打开站点 HTTPS 地址加 `/abs`，例如 `https://library.example.org/abs`。点击「复制服务器地址」，在听书 App 里添加 Audiobookshelf 服务器，粘贴地址并使用普通读者账号登录。浏览和播放共用这个地址，无需安装设备证书。管理员账号不能在兼容客户端登录。同一账号下，能识别为同一次安装的重复登录只占一个设备名额，使用该读者的服务期和设备额度。接口关闭时，包括匿名状态探测在内的兼容路由返回 `404`。
+## 连接客户端
 
-启用[Telegram 强制绑定](../telegram.md)的站点，读者须先在网站完成绑定，再登录兼容客户端。
+1. 管理员在「管理后台 → 插件中心」启用「Audiobookshelf 协议兼容层」。如果启用了媒体策略，请分别给播放和下载开放 `audiobookshelf` 通道，并确认读者有对应书库权限。
+2. 读者用浏览器打开站点的 `/abs` 页面，例如 `https://library.example.org/abs`，点击「复制服务器地址」。
+3. 在听书 App 里添加 Audiobookshelf 服务器，粘贴完整地址，用普通读者账号登录。浏览和播放共用这个地址，无需安装设备证书。站点管理员无法在兼容客户端登录。若账号需要[绑定 Telegram](../telegram.md#注册绑定与找回密码)，请先在网页完成绑定。
 
-停用插件会撤销该插件的读者及播放会话。重新开启后，客户端需要再次登录。插件的访问和刷新凭据仅可用于 `/abs` 下的对应接口。
+插件默认关闭，此时包括 `GET /abs/status` 在内的兼容接口均返回 `404`。停用插件会结束兼容登录和播放会话。重新启用后，读者需要再次登录。
+
+## 兼容范围
 
 | 客户端操作 | 已实现的范围 |
 | --- | --- |
@@ -18,7 +22,7 @@
 
 接口对照 Audiobookshelf 2.39.0，`GET /abs/status` 返回固定的 `serverVersion: "2.39.0"`。部分客户端请求封面时没有附加登录凭据，可能显示占位封面。
 
-首次接入可按[客户端配置与联调步骤](../develop/audiobookshelf.md)验证。若站点启用媒体策略，播放和下载须分别在策略的 `playback` 和 `download` 中允许 `audiobookshelf`。下载暂停开关同样生效。完整的接口、请求字段、错误和示例见 [Audiobookshelf 兼容 OpenAPI 规范](../../api/audiobookshelf.openapi.json)。
+开发者可按[客户端接入指南](../develop/audiobookshelf.md)联调，在 [Audiobookshelf 兼容 OpenAPI](../../api/audiobookshelf.openapi.json) 中查询请求字段、响应和错误码。
 
 对照资料见 [上游接口源码](https://github.com/advplyr/audiobookshelf/tree/59fedc7ebd3f1b623a335ec14736de6f6d8c0331/server)和[官方移动端](https://github.com/advplyr/audiobookshelf-app)。
 
@@ -28,49 +32,31 @@
 
 ## 设备名额
 
-继续使用原来的 `/abs` 地址。提供安装 ID 的 App 按安装计数。没有可识别的安装 ID 时，同一账号的所有 ABS 客户端合计只占 **1 个设备名额**，与登录间隔、网络地址、客户端版本无关。例如一个网页登录和三台无标识 ABS 手机合计占 2 个名额。播放、下载的并发上限仍按账号执行。
+提供安装 ID 的 App 按安装计数。没有可识别的安装 ID 时，同一账号的所有 ABS 客户端合计只占 **1 个设备名额**，与登录间隔、网络地址、客户端版本无关。例如一个网页登录和三台无标识 ABS 手机合计占 2 个名额。播放、下载的并发上限仍按账号执行。
 
 共享名额下，各次登录独立续期、退出。最后一个有效登录退出时释放共享名额。在网页「我的 → 设备安全」撤销「Audiobookshelf（共享名额）」会退出所有无标识 ABS 客户端。只想退出一台时，请在对应 App 内退出。详见[客户端接入](../develop/audiobookshelf.md#登录和浏览)。
 
-若 App 显示旧目录、封面空白或提示书库加载失败，先检查 `/abs/login` 的响应。出现 `429` 且 `details.reason` 为 `devices` 时，在网页「我的 → 设备安全」检查有效设备，撤销不再使用的 Audiobookshelf 登记。撤销会使该设备上的兼容会话全部失效，已同步进度和书签会保留。若原因为 `authentication_rate`，请停止反复刷新，按 Retry-After 等待。
-
 ## 登录和浏览
 
-`POST /abs/login` 接收 `username` 和 `password`。响应始终在 `user.accessToken` 返回访问令牌。为兼容旧版客户端，登录和刷新时 `user.token` 返回同一枚短期令牌。带 `x-return-tokens: true` 登录时，`user.refreshToken` 包含刷新令牌，随后用 `x-refresh-token` 调用 `POST /abs/auth/refresh`。默认通过 `refresh_token` Cookie 返回刷新令牌，响应中的 `user.refreshToken` 为 `null`。发起基于 Cookie 的刷新和退出时，`Origin` 必须与部署配置完全一致。
-
-每次刷新后使用新令牌。访问令牌默认有效 15 分钟，凭据族默认自登录起有效 30 天。用 `POST /abs/api/authorize` 恢复会话信息，或用 `POST /abs/logout` 退出。带安装 ID 的设备会退出该安装的全部登录，共享名额下只退出当前登录。
-
-以下示例需要设置 `ABS_BASE`（如 `https://library.example.org/abs`），并将 `ABS_USERNAME`、`ABS_PASSWORD` 导出到环境。
-
-```sh
-session=$(jq -n '{username:env.ABS_USERNAME,password:env.ABS_PASSWORD}' |
-  curl --fail --silent --show-error \
-    -H 'Content-Type: application/json' -H 'x-return-tokens: true' \
-    --data-binary @- "${ABS_BASE}/login")
-access_token=$(printf '%s\n' "$session" | jq -er '.user.accessToken')
-
-curl --fail --silent --show-error \
-  -H "Authorization: Bearer ${access_token}" \
-  "${ABS_BASE}/api/libraries?include=stats"
-```
-
-封面路径 `media.coverPath` 以 `/api/items/` 开头，须拼接在 `ABS_BASE` 之后。受保护的 `GET` 和 `HEAD` 优先使用 `Authorization`，未提供该头时接受单个 `token` 查询参数。
+| 遇到的问题 | 处理方式 |
+| --- | --- |
+| 添加服务器时提示找不到站点 | 检查兼容插件是否启用，地址末尾是否保留 `/abs`。 |
+| 登录返回 `429` | 若 `details.reason` 为 `devices`，在「我的 → 设备安全」撤销不用的设备。若为 `authentication_rate`，请按 `Retry-After` 等待后再试。 |
+| 能看到目录，封面却为空 | 检查图片请求是否保留 `/abs` 并附带访问凭据。部分客户端缺少凭据时会显示占位图。 |
+| 更改密码后其他设备无法继续播放 | 改密需要当前密码。成功后旧登录凭据失效，其他设备请重新登录。 |
 
 ## 播放
 
-向 `POST /abs/api/items/{id}/play` 发送访问 Bearer。从响应读取 `audioTracks[].contentUrl`，拼接在同一个服务器地址（含 `/abs`）后，携带同一设备的访问凭据请求音轨。可发送 `Range: bytes=0-1023` 获取音轨的前 1,024 字节。
+同一次登录续播或换书只占一路播放。换书成功后，旧会话自动结束，已同步的进度保留。切换失败时，原会话仍可用。其他登录各自计入同时播放上限，即使它们共用一个设备名额。
 
-客户端请求转码或声明不支持原格式时，服务器返回整书 HLS 播放列表。播放器按需请求音频片段。兼容客户端与原生端共用转码队列和缓存限额。
+遇到 `429 QUOTA_EXCEEDED` 且 `details.reason` 为 `active_playback` 时，先在原登录中重新播放。若名额已被其他登录占满，请在对应客户端结束播放。删除设备会同时影响该设备的其他登录。
 
-部分播放器会自动请求 `/abs/public/session/{id}/track/{index}`。这里的会话 ID 是本次播放的临时凭据，只能读取这次获准的音轨。关闭会话、过期、退出登录、撤销播放授权或停用插件后，原链接无法再次读取音频。只分享服务器地址，不要分享音轨链接或将完整请求地址写入日志。
+服务器默认直放原音频。客户端请求转码或声明不支持原格式时，服务器返回整书 HLS 播放列表。兼容客户端与原生端共用转码队列和缓存限额。
 
-`currentTime` 是相对整本书起点的秒数，计算时将音轨的 `startOffset` 加到轨内位置。向 `POST /abs/api/session/{id}/sync` 报告进度，结束时调用 `POST /abs/api/session/{id}/close`。
-
+**请只分享服务器地址。** 直放地址里的会话 ID 是临时凭据。关闭会话、会话过期、退出登录、撤销播放授权或停用插件后，原链接失效。请勿分享音轨链接或将完整请求地址写入日志。播放器开发者请参考[音频链接和进度上报](../develop/audiobookshelf.md#播放与上报进度)。
 
 ## 离线和下载
 
-单轨下载可续传。整本多轨书和同一书库的多本书会打包为 ZIP，只含当前授权的音轨。一次下载多本书时，按书占用下载名额，名额不足时可减少所选书目。下载权限由管理员分别授权。
+单轨下载可续传。整本多轨书和同一书库的多本书会打包为 ZIP，只含当前授权的音轨。一次下载多本书时，按书占用下载名额，名额不足时可减少所选书目。下载权限由管理员分别授权，站点暂停下载时同样受限。
 
 离线记录按同一会话的累计听时合并。重复同步不会叠加听时，过期的离线记录不会覆盖较新的进度或撤销清空操作。离线听时用于个人统计，不参与站点听书奖励。
-
-在兼容端修改密码需要当前密码。修改后旧登录凭据失效。使用刷新令牌的客户端应保存新凭据，其他设备请重新登录。

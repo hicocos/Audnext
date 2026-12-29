@@ -56,9 +56,36 @@ impl Library {
     fn value(&self, order: usize) -> Value {
         json!({
             "id": self.id, "name": self.name, "mediaType": "book", "icon": "books-1",
-            "displayOrder": order, "folders": [], "provider": null,
-            "settings": {"audiobooksOnly": true, "coverAspectRatio": 0}
+            "displayOrder": order, "folders": [], "provider": "local",
+            "lastScan": null, "lastScanVersion": null, "createdAt": 0, "lastUpdate": 0,
+            "settings": {
+                "audiobooksOnly": true, "coverAspectRatio": 0,
+                "disableWatcher": false, "autoScanCronExpression": null,
+                "skipMatchingMediaWithAsin": false, "skipMatchingMediaWithIsbn": false,
+                "hideSingleBookSeries": false, "onlyShowLaterBooksInContinueSeries": false,
+                "epubsAllowScriptedContent": false, "metadataPrecedence": [],
+                "markAsFinishedPercentComplete": null, "markAsFinishedTimeRemaining": 0
+            }
         })
+    }
+}
+
+#[test]
+fn library_includes_ios_reader_settings() {
+    let library = Library {
+        id: Uuid::new_v4(),
+        name: "Books".into(),
+    }
+    .value(0);
+    assert!(library["provider"].is_string());
+    for key in [
+        "skipMatchingMediaWithAsin",
+        "skipMatchingMediaWithIsbn",
+        "disableWatcher",
+        "audiobooksOnly",
+        "hideSingleBookSeries",
+    ] {
+        assert!(library["settings"][key].is_boolean(), "{key}");
     }
 }
 

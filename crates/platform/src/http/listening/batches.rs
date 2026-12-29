@@ -211,7 +211,7 @@ pub(super) async fn commit(
     let (mut conn, principal, _) = api.authenticate(&headers, true, false).await?;
     let mut tx = conn.begin().await.map_err(pg::Error::from)?;
     api.lock_write(&mut tx, &headers, &principal).await?;
-    let value = apply(&mut tx, &principal, &batch, &raw).await?;
+    let value = apply(&mut tx, &principal, &batch, &raw, BatchSource::Native).await?;
     trace
         .phase("commit", tx.commit())
         .await
@@ -250,7 +250,12 @@ pub(in crate::http) async fn record_report(
         }],
     };
     let raw = serde_json::to_value(&batch).map_err(|_| Problem::Unavailable("playback_event"))?;
-    apply(conn, principal, &batch, &raw).await
+    apply(conn, principal, &batch, &raw, BatchSource::AbsReport).await
+}
+
+enum BatchSource {
+    Native,
+    AbsReport,
 }
 
 async fn apply(
@@ -258,6 +263,7 @@ async fn apply(
     principal: &Principal,
     batch: &Batch,
     raw: &Value,
+    origin: BatchSource,
 ) -> Result<Value, Problem> {
     let session = match store::session(conn, principal, batch.branch_id, true, false).await {
         Ok(session) => session,
@@ -355,6 +361,13 @@ async fn apply(
     }
 
     let server = store::progress(conn, principal.user_id, session.item_id).await?;
+    // Some ABS players PATCH progress (or upload a local session) before
+    // syncing that exact position. Preserve the listening event and catch
+    // the branch up without a second progress write or a spurious conflict.
+    // Native batches have an explicit base revision and keep strict checks.
+    let already_confirmed = matches!(origin, BatchSource::AbsReport)
+        && current_version == Some(session.version_id)
+        && server.position == Some(previous);
     let mut reasons = Vec::new();
     let mapped = if cursor.branch_mode == BranchMode::Progress {
         let mapped = match current_version {
@@ -369,7 +382,7 @@ async fn apply(
             }
             None => None,
         };
-        if server.revision != batch.base_revision {
+        if server.revision != batch.base_revision && !already_confirmed {
             reasons.push("stale_revision");
         }
         if mapped.is_none() {
@@ -394,16 +407,20 @@ async fn apply(
         value["next_base_revision"] = json!(revision);
         value["position"] = json!(server.position);
     } else if let Some(position) = mapped.filter(|_| reasons.is_empty()) {
-        revision = server.revision + 1;
         conflict = None;
-        store::set_progress(
-            conn,
-            principal.user_id,
-            session.item_id,
-            revision,
-            Some(position),
-        )
-        .await?;
+        if already_confirmed {
+            revision = server.revision;
+        } else {
+            revision = server.revision + 1;
+            store::set_progress(
+                conn,
+                principal.user_id,
+                session.item_id,
+                revision,
+                Some(position),
+            )
+            .await?;
+        }
         value["outcome"] = json!("applied");
         value["next_base_revision"] = json!(revision);
         value["position"] = json!(position);

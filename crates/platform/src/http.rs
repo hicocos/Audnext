@@ -331,6 +331,11 @@ async fn request_context(
 ) -> Response {
     let route = request.extensions().get::<MatchedPath>().cloned();
     let route = route.as_ref().map_or("unmatched", MatchedPath::as_str);
+    let abs_client = if route.starts_with("/abs/") || route == "/abs" {
+        abs::client_name(request.headers())
+    } else {
+        None
+    };
     let request_id = Uuid::new_v4();
     request.extensions_mut().insert(RequestId(request_id));
     let started = Instant::now();
@@ -496,7 +501,7 @@ async fn request_context(
     if !probe || code.is_some() {
         tracing::info!(
             event = "request", request_id = %request_id, route, status = status.as_u16(),
-            elapsed_ms = elapsed.as_secs_f64() * 1_000.0, error_code = code, cause,
+            elapsed_ms = elapsed.as_secs_f64() * 1_000.0, error_code = code, cause, abs_client,
         );
     }
     response

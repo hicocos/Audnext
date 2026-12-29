@@ -90,6 +90,11 @@ struct Metadata {
     path: &'static str,
     rel_path: &'static str,
     size: i64,
+    // Use the same unknown-time sentinel as the parent ABS item, without
+    // exposing timestamps or paths from the host filesystem.
+    birthtime_ms: i64,
+    mtime_ms: i64,
+    ctime_ms: i64,
 }
 
 impl From<FileRow> for AudioFile {
@@ -115,6 +120,25 @@ impl From<FileRow> for AudioFile {
             }),
         }
     }
+}
+
+#[test]
+fn file_metadata_includes_times_but_no_source_paths() {
+    let file = AudioFile::from(FileRow {
+        ordinal: 1,
+        track_id: Uuid::new_v4(),
+        label: None,
+        offset_ms: 0,
+        duration_ms: 1000,
+        size_bytes: 1234,
+        container: Some("mp4".into()),
+    });
+    let metadata = serde_json::to_value(file.metadata).unwrap();
+    for field in ["birthtimeMs", "mtimeMs", "ctimeMs"] {
+        assert_eq!(metadata[field], 0);
+    }
+    assert_eq!(metadata["path"], "");
+    assert_eq!(metadata["relPath"], "");
 }
 
 #[derive(Serialize)]

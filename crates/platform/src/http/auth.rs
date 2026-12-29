@@ -29,6 +29,7 @@ pub(super) struct Api {
     pub(super) web_setup: bool,
     dynamic_origin: bool,
     pub(super) invite_key: Arc<ring::hmac::Key>,
+    abs_key: Option<Arc<ring::hmac::Key>>,
     pub(super) geetest: Arc<super::geetest::Service>,
     pub(super) reporting_zones: Arc<pg::operations::ReportingZones>,
     passwords: Arc<Semaphore>,
@@ -40,6 +41,7 @@ pub(super) fn routes(runtime: Runtime, origin: String) -> anyhow::Result<Router>
     let config = runtime.config();
     let invite_secret = crate::config::secret_key("AB_INVITE_KEY_FILE")?;
     let geetest = super::geetest::Service::new(invite_secret.as_ref())?;
+    let persistent_keys = invite_secret.is_some();
     let invite_key = match invite_secret {
         Some(bytes) => ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &bytes),
         None => {
@@ -53,6 +55,9 @@ pub(super) fn routes(runtime: Runtime, origin: String) -> anyhow::Result<Router>
     let api = Api {
         geetest,
         reporting_zones: Arc::default(),
+        // Without a persistent key, keep issuing the pre-existing opaque
+        // credentials so that restarting the API does not log out readers.
+        abs_key: persistent_keys.then(|| Arc::new(identity::abs_token::signing_key(&invite_key))),
         invite_key: Arc::new(invite_key),
         dynamic_origin: crate::config::http_listener()? && origin.starts_with("http://"),
         origin: origin.into(),
@@ -179,7 +184,7 @@ pub(super) async fn issue_session(
                     device_name,
                     channel: identity::SignInChannel::Native(transport),
                     telegram,
-                    access_ttl: ttl.access_ttl,
+                    access: api.access_tokens(),
                     family_ttl: ttl.refresh_ttl,
                 },
             ),
@@ -221,7 +226,10 @@ async fn refresh(State(api): State<Api>, request: Request) -> Result<Response, P
     let ttl = api.runtime.config().access_ttl;
     let mut conn = pg.acquire().await?;
     let issued = pg
-        .measure("refresh", identity::refresh(&mut conn, &credential, ttl))
+        .measure(
+            "refresh",
+            identity::refresh(&mut conn, &credential, api.access_tokens()),
+        )
         .await?;
     Ok(auth_response(issued, ttl, cookies))
 }
@@ -304,6 +312,28 @@ async fn metrics(State(api): State<Api>, headers: HeaderMap) -> Result<Response,
 impl Api {
     pub(super) fn is_audiobookshelf(&self) -> bool {
         self.audiobookshelf
+    }
+
+    pub(super) fn access_tokens(&self) -> identity::Access<'_> {
+        identity::Access {
+            ttl: self.runtime.config().access_ttl,
+            abs_key: self.abs_key.as_deref().filter(|_| self.audiobookshelf),
+        }
+    }
+
+    pub(super) fn abs_access(&self, value: &str) -> Result<Credential, Problem> {
+        if value.starts_with(identity::ABS_TOKEN_PREFIX) {
+            // Access tokens issued before the JWT transition.
+            return audiobookshelf_credential(value);
+        }
+        let key = self.abs_key.as_deref().ok_or(Problem::Unauthorized)?;
+        if !identity::abs_token::signed_by(key, value) {
+            return Err(Problem::Unauthorized);
+        }
+        Ok(Credential {
+            kind: CredentialKind::Audiobookshelf,
+            hash: identity::digest(value),
+        })
     }
 
     pub(super) fn for_audiobookshelf(mut self) -> Self {
@@ -457,7 +487,7 @@ impl Api {
             return Err(Problem::Unauthorized);
         };
         if self.audiobookshelf {
-            audiobookshelf_credential(value)
+            self.abs_access(value)
         } else {
             session_credential(transport, value)
         }

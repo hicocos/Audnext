@@ -41,6 +41,45 @@ const REFRESH_COOKIE: &str = "refresh_token";
 const REFRESH_HEADER: header::HeaderName = header::HeaderName::from_static("x-refresh-token");
 const RETURN_TOKENS: header::HeaderName = header::HeaderName::from_static("x-return-tokens");
 
+// A media framework may make its own requests. Keep only recognized product
+// names in diagnostics, never the raw agent, version, model or credentials.
+pub(super) fn client_name(headers: &HeaderMap) -> Option<&'static str> {
+    let product = headers
+        .get(header::USER_AGENT)?
+        .to_str()
+        .ok()?
+        .split(['/', ' '])
+        .next()?;
+    [
+        "Absorb",
+        "AudioBooth",
+        "Audiobookshelf",
+        "DenPlayer",
+        "Lomic",
+        "plappa",
+        "Tonspur",
+        "AppleCoreMedia",
+    ]
+    .into_iter()
+    .find(|name| product.eq_ignore_ascii_case(name))
+}
+
+#[test]
+fn client_labels_do_not_copy_untrusted_headers() {
+    let mut headers = HeaderMap::new();
+    assert_eq!(client_name(&headers), None);
+    headers.insert(
+        header::USER_AGENT,
+        HeaderValue::from_static("Plappa/1.0 CFNetwork"),
+    );
+    assert_eq!(client_name(&headers), Some("plappa"));
+    headers.insert(
+        header::USER_AGENT,
+        HeaderValue::from_static("plappa-private/1.0"),
+    );
+    assert_eq!(client_name(&headers), None);
+}
+
 pub(super) fn routes(api: Api) -> Router<Api> {
     let api = api.for_audiobookshelf();
     let protected = Router::new()
@@ -143,7 +182,7 @@ async fn require_access(
             if tokens.next().is_some() {
                 return Err(Problem::Unauthorized);
             }
-            audiobookshelf_credential(&token)?;
+            api.abs_access(&token)?;
             let mut auth = HeaderValue::from_str(&format!("Bearer {token}"))
                 .map_err(|_| Problem::Unauthorized)?;
             auth.set_sensitive(true);
@@ -226,7 +265,7 @@ async fn login(State(api): State<Api>, request: Request) -> Result<Response, Pro
                     device_name: "Audiobookshelf",
                     channel: SignInChannel::Audiobookshelf(hint),
                     telegram: None,
-                    access_ttl: ttl.access_ttl,
+                    access: api.access_tokens(),
                     family_ttl: ttl.refresh_ttl,
                 },
             ),
@@ -262,11 +301,13 @@ async fn refresh(State(api): State<Api>, headers: HeaderMap) -> Result<Response,
     let (credential, return_tokens) =
         refresh_credential(&api, &headers)?.ok_or(Problem::Unauthorized)?;
     let pg = api.runtime.pg();
-    let ttl = api.runtime.config().access_ttl;
     let mut conn = pg.acquire().await?;
     let mut tx = conn.begin().await.map_err(pg::Error::from)?;
     let issued = pg
-        .measure("abs_refresh", identity::refresh(&mut tx, &credential, ttl))
+        .measure(
+            "abs_refresh",
+            identity::refresh(&mut tx, &credential, api.access_tokens()),
+        )
         .await?;
     let allow_cookie = !headers.contains_key(header::ORIGIN) || api.check_origin(&headers).is_ok();
     let response = session_response(
@@ -372,9 +413,15 @@ fn login_payload(user: Value) -> Value {
         "userDefaultLibraryId": library,
         "user": user,
         "serverSettings": {
+            "id": "server-settings",
             "version": VERSION,
+            "sortingIgnorePrefix": false,
+            "sortingPrefixes": [],
+            "dateFormat": "MM/dd/yyyy",
+            "timeFormat": "HH:mm",
             "language": "en-us",
             "timeZone": "UTC",
+            "authLoginCustomMessage": null,
             "authActiveAuthMethods": ["local"]
         },
         "ereaderDevices": [],
@@ -382,12 +429,32 @@ fn login_payload(user: Value) -> Value {
     })
 }
 
+#[test]
+fn ios_authorization_includes_required_server_settings() {
+    let library = Uuid::new_v4();
+    let login = login_payload(json!({"librariesAccessible":[library]}));
+    assert_eq!(login["userDefaultLibraryId"], library.to_string());
+    assert_eq!(login["serverSettings"]["id"], "server-settings");
+    assert_eq!(login["serverSettings"]["version"], VERSION);
+    assert_eq!(login["serverSettings"]["sortingIgnorePrefix"], false);
+    assert!(login["ereaderDevices"].is_array());
+    assert!(login["serverSettings"].get("tokenSecret").is_none());
+}
+
 async fn user_payload(conn: &mut PgConnection, user: Uuid) -> Result<Value, Problem> {
-    let username: String = sqlx::query_scalar("SELECT username FROM users WHERE user_id=$1")
-        .bind(user)
-        .fetch_one(&mut *conn)
-        .await
-        .map_err(pg::Error::from)?;
+    // Audnext has no registration timestamp on users. The first device is
+    // the earliest known sign-in. ABS decoders expect integer milliseconds.
+    let (username, created_at, last_seen): (String, i64, i64) = sqlx::query_as(
+        "SELECT username,
+                COALESCE((SELECT floor(extract(epoch FROM min(created_at))*1000)::bigint
+                          FROM devices WHERE user_id=$1),0),
+                floor(extract(epoch FROM statement_timestamp())*1000)::bigint
+         FROM users WHERE user_id=$1",
+    )
+    .bind(user)
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(pg::Error::from)?;
     let libraries = catalog::libraries_for_user(conn, user).await?;
     let library_ids: Vec<_> = libraries.into_iter().map(|library| library.id).collect();
     // ABS exposes a single user flag. A file request always checks its own
@@ -406,8 +473,8 @@ async fn user_payload(conn: &mut PgConnection, user: Uuid) -> Result<Value, Prob
         "isActive": true,
         "isLocked": false,
         "hasOpenIDLink": false,
-        "lastSeen": null,
-        "createdAt": null,
+        "lastSeen": last_seen,
+        "createdAt": created_at,
         "librariesAccessible": library_ids,
         "itemTagsSelected": [],
         "mediaProgress": media::progress_for_user(conn, user).await?,

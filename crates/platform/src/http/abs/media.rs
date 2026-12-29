@@ -15,6 +15,8 @@ use serde_json::{Value, json};
 use sqlx::{Connection, PgConnection};
 use uuid::Uuid;
 
+mod start;
+
 use super::{
     catalog::{book_details, book_for_user},
     detail::{Chapter, Detail},
@@ -258,7 +260,6 @@ async fn play(
         ));
     }
     playback::require_snapshot(&mut tx, version).await?;
-    pg::accounts::playback_admission(&mut tx, principal.user_id).await?;
     let progress = store::progress(&mut tx, principal.user_id, item).await?;
     let finished = progress_rows(&mut tx, principal.user_id, Some(item), None)
         .await?
@@ -266,28 +267,15 @@ async fn play(
         .is_some_and(|row| row.finished);
     let start = if finished { None } else { progress.position };
     let position = playback::resume_position(&mut tx, item, &layout, start).await?;
-    let book = book_for_user(&mut tx, principal.user_id, item, true, Some(&layout)).await?;
-    let ticket = Uuid::new_v4();
-    let session = store::create_session(
-        &mut tx,
-        &principal,
+    let (ticket, session) = start::Start {
         item,
-        progress.revision,
+        revision: progress.revision,
         position,
-        store::SessionOptions {
-            session_id: session_key(ticket),
-            channel: Channel::Audiobookshelf.name(),
-            target: Uuid::new_v4(),
-            mode: if direct { "direct" } else { "transcode" },
-            hls: !direct,
-            mp4: false,
-            formats: None,
-        },
-    )
-    .await?;
-    if !direct {
-        super::hls::prepare(&api, &mut tx, &session, position.book_ms, false).await?;
+        direct,
     }
+    .open(&api, &mut tx, &principal)
+    .await?;
+    let book = book_for_user(&mut tx, principal.user_id, item, true, Some(&layout)).await?;
     tx.commit().await.map_err(pg::Error::from)?;
     drop(conn);
     Ok(Json(session_json(
@@ -413,7 +401,9 @@ fn session_json(
                         .clone()
                         .unwrap_or_else(|| format!("Track {index}")),
                     mime_type: track.content_type.clone(),
-                    content_url: format!("/api/session/{id}/track/{index}"),
+                    // Native players can fetch this URL without forwarding
+                    // the app's Bearer header to their media framework.
+                    content_url: format!("/public/session/{id}/track/{index}"),
                     metadata: (),
                     is_local: false,
                 }

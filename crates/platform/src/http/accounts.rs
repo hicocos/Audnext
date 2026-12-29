@@ -452,7 +452,7 @@ pub(super) async fn change_password(
                     device_name: "Audiobookshelf",
                     channel: SignInChannel::Audiobookshelf(identity::AbsDevice::Shared),
                     telegram: None,
-                    access_ttl: config.access_ttl,
+                    access: api.access_tokens(),
                     family_ttl: config.refresh_ttl,
                 },
             )

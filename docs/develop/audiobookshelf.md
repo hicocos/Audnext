@@ -1,6 +1,6 @@
-# 连接 Audiobookshelf 客户端
+# 接入 Audiobookshelf 兼容 API
 
-已有 Audiobookshelf（ABS）客户端时使用这个入口。开发新播放器可从[原生 API 入门](api.md)开始，需要搬迁书库和个人记录请看[数据导入](../abs-import.md)。
+使用已有 Audiobookshelf（ABS）客户端时，先查看[插件配置与兼容范围](../plugins/audiobookshelf.md)。开发新播放器可从[原生 API 入门](api.md)开始，需要搬迁书库和个人记录请看[数据导入](../abs-import.md)。
 
 ## 在客户端填写地址
 
@@ -18,7 +18,7 @@ curl --fail --silent --show-error https://books.example.org/abs/status
 
 ## 登录和浏览
 
-开启 Telegram 强制绑定的站点，读者首次使用前需要在网站完成绑定。遇到 `TELEGRAM_BINDING_REQUIRED` 时先在网页绑定，再用已有账号登录兼容客户端。
+如果登录返回 `TELEGRAM_BINDING_REQUIRED`，请读者先在网站完成绑定，再用原账号登录兼容客户端。
 
 `POST /abs/login` 发送 `{"username":"reader","password":"replace-with-reader-password"}`，请求头带 `Content-Type: application/json` 和 `x-return-tokens: true`。取响应里的 `user.accessToken`、`user.refreshToken`。需要登录验证的站点还须按[极验流程](api.md#登录刷新与退出)提交 `geetest`。
 
@@ -39,6 +39,35 @@ curl --fail --silent --show-error https://books.example.org/abs/status
 | 退出 | `POST /abs/logout`，空正文。依次优先使用刷新请求头、刷新 Cookie、访问 Bearer，退出当前登录。有安装 ID 时撤销该安装 |
 
 默认登录方式把刷新凭据写到 `refresh_token` Cookie，JSON 中 `user.refreshToken` 为 `null`。使用 Cookie 刷新或退出时需要精确同源的 `Origin`。受保护的 GET、HEAD 缺少 Authorization 时也兼容单个 `token` 查询参数。优先使用请求头，避免令牌进入 URL 和日志。
+
+站点配置了持久密钥 `AB_INVITE_KEY_FILE` 时，新版兼容入口签发的访问令牌包含 JWT `exp`（Unix 秒），客户端可以据此提前续期。没有持久密钥的站点继续签发不透明凭据。升级前发出的短期访问令牌在原有效期内仍可用。刷新令牌按原样保存并发送，每次续期后替换两枚凭据。服务端仍逐次检查登录状态、过期时间和书库权限。
+
+### 用 curl 验证登录和书库权限
+
+以下 Bash 示例使用 curl 和 jq，适用于无需人机验证的测试账号。将示例地址换成自己的站点。示例只输出书库名称，退出时注销本次登录。不要开启命令跟踪。
+
+```bash
+(
+  set -euo pipefail
+  base='https://books.example.org/abs'
+  read -rp '用户名 ' username
+  read -rsp '密码 ' password
+  printf '\n'
+  session=$(printf '%s\n' "$username" "$password" |
+    jq -Rn '{username: input, password: input}' |
+    curl -fsS -H 'Content-Type: application/json' -H 'x-return-tokens: true' \
+      --data-binary @- "$base/login")
+  unset password
+  access=$(jq -er '.user.accessToken' <<<"$session")
+  refresh=$(jq -er '.user.refreshToken' <<<"$session")
+  logout() {
+    printf 'x-refresh-token: %s\n' "$refresh" | curl -fsS -H @- -X POST "$base/logout" -o /dev/null
+  }
+  trap logout EXIT
+  printf 'Authorization: Bearer %s\n' "$access" |
+    curl -fsS -H @- "$base/api/libraries?include=stats" | jq -r '.libraries[].name'
+)
+```
 
 ## 作者、播放列表和书签
 
@@ -72,19 +101,23 @@ curl --fail --silent --show-error https://books.example.org/abs/status
 
 ## 播放与上报进度
 
-使用登录时的同一个 HTTPS 地址。会话控制和返回的音轨地址都需要发起播放时的兼容登录凭据。书库需要允许收听，站点媒体策略也要允许 `audiobookshelf`。向 `POST /abs/api/items/{id}/play` 发送播放器实际支持的 MIME 类型。
+使用登录时的同一个 HTTPS 地址。创建、查询、同步和关闭会话需要同一次兼容登录的访问凭据。书库需要允许收听，站点媒体策略也要允许 `audiobookshelf`。向 `POST /abs/api/items/{id}/play` 发送播放器实际支持的 MIME 类型。
 
 ```json
 {"supportedMimeTypes":["audio/mpeg","audio/mp4"],"mediaPlayer":"example-player"}
 ```
 
-保存响应的 `id` 作为会话 ID。用 `currentTime` 与 `audioTracks[].startOffset` 选择起播轨。把返回的 `contentUrl` 或 `coverPath` **追加**到含 `/abs` 的基地址，避免 URL 解析器丢掉前缀。以下示例同样适用于封面。
+保存响应的 `id` 作为会话 ID。同一次登录只保留一路播放，刷新令牌后仍是同一次登录。起播超时后，以相同播放方式重试相同书目和版本，只要起始进度未变、尚未提交进度且会话有效，就可以返回同一 ID。拿到相同 ID 时请保留该会话。
+
+续播、换书或切换播放方式时，若返回新 ID，之前的会话和音频链接随即失效。请改用新 ID 和新地址。切换前请先同步进度，旧会话迟到的关闭请求不会改写当前进度。起播失败会保留原会话。其他登录独立计数，即使共用一个设备名额也不会互相结束播放。
+
+用 `currentTime` 与 `audioTracks[].startOffset` 选择起播轨。把返回的 `contentUrl` 或 `coverPath` **追加**到含 `/abs` 的基地址，避免 URL 解析器丢掉前缀。以下示例同样适用于封面。
 
 ```js
 function absUrl(base, path) {
-  if (!/^\/(api|hls)\//.test(path)) throw new Error("无效的 ABS 路径")
+  if (!/^\/(api|hls|public\/session)\//.test(path)) throw new Error("无效的 ABS 路径")
   const url = new URL(base.replace(/\/$/, "") + path)
-  if (!/^\/abs\/(api|hls)\//.test(url.pathname)) throw new Error("路径超出 ABS 入口")
+  if (!/^\/abs\/(api|hls|public\/session)\//.test(url.pathname)) throw new Error("路径超出 ABS 入口")
   return url
 }
 // absUrl("https://books.example.org/abs", session.audioTracks[0].contentUrl)
@@ -92,7 +125,9 @@ function absUrl(base, path) {
 
 当 `playMethod` 为 0 时，按原轨播放。请求 `forceTranscode: true` 或客户端不支持原格式时，`playMethod` 为 2，唯一音轨的 `contentUrl` 指向 `/hls/{id}/output.m3u8`。按播放列表的相对路径取 TS 片段，支持跳转。强制直放 `forceDirectPlay` 优先。HLS 地址同样只在有效的播放会话内可用。
 
-部分播放器自动构造 `GET /abs/public/session/{id}/track/{index}`，可以省略访问头。这里的 `id` 是本次播放的临时凭据，`index` 直接取自 `audioTracks[].index`。该链接仅用于当前会话的音轨，无法浏览书库或修改进度。会话结束、过期、退出登录、收回播放授权或停用插件后链接失效。请勿分享或记录完整的播放地址。
+新版直放地址使用 `GET /abs/public/session/{id}/track/{index}`，可供无法转发登录头的系统播放器使用。`id` 是本次播放的临时凭据，`index` 取自 `audioTracks[].index`。可用 `Range: bytes=0-1023` 读取音轨前 1,024 字节。显式提交的访问头或 `token` 必须有效且属于发起播放的登录。旧站点返回的 `/api/session/{id}/track/{index}` 仍须带访问凭据。临时链接只允许读取当前会话的音轨，无法浏览书库或修改进度。会话结束、过期、退出登录、收回播放授权或停用插件后链接失效。请勿分享或记录完整的播放地址。
+
+部分系统播放器解析以 `/` 开头的地址时会舍弃基地址里的 `/abs`。随附的 Nginx 入口会将站点根目录下带会话 ID 的 `/public/session/{id}/track/{index}`、`/hls/{id}/output.m3u8` 和 `/hls/{id}/output-{毫秒}.ts` 的 GET 和 HEAD 请求转回原兼容入口，沿用相同的鉴权和并发限制。客户端仍应保留 `/abs`，以兼容其他反向代理。
 
 ABS 播放时间用**整书秒数**。第二轨从 60 秒开始，轨内已经播放 15.5 秒，`currentTime` 就是 75.5。向 `POST /abs/api/session/{id}/sync` 提交本次增量，`timeListened` 只填自上次上报以来的实际听时，单次最多记 120 秒。跳转时只提交 `currentTime`。
 
@@ -100,7 +135,7 @@ ABS 播放时间用**整书秒数**。第二轨从 60 秒开始，轨内已经�
 {"currentTime":75.5,"timeListened":12}
 ```
 
-结束时调用 `POST /abs/api/session/{id}/close`，可空正文或附最后一次进度。同步与关闭成功都返回 **200 空正文**，不要强制解析 JSON。发生 `409 CONFLICT_PENDING` 时保存 `details.conflict_id`，由读者在原生端[解决进度冲突](playback.md#两台设备同时收听)。
+结束时调用 `POST /abs/api/session/{id}/close`，可空正文或附最后一次进度。同步与关闭成功都返回 **200 空正文**，不要强制解析 JSON。若其他进度接口已经保存了相同版本、音轨和毫秒位置，同步会保留这次听时并沿用已确认的进度修订。不同位置并发更新仍可能返回 `409 CONFLICT_PENDING`，此时保存 `details.conflict_id`，由读者在原生端[解决进度冲突](playback.md#两台设备同时收听)。
 
 ## 离线同步和个人记录
 
@@ -119,6 +154,7 @@ ABS 播放时间用**整书秒数**。第二轨从 60 秒开始，轨内已经�
 | 登录返回 429 | `details.reason=devices` 表示设备名额用完，可用已有刷新令牌续期，或在网页「我的 → 设备安全」撤销不用的设备。`authentication_rate` 表示重试过密，按 Retry-After 等待后再试 |
 | 登录成功但封面为空 | 检查 `coverPath` 是否为空，是否保留 `/abs`，图片加载器是否附加了兼容访问凭据 |
 | 可浏览、无法起播 | 检查播放授权、同时播放数量、媒体策略和音频格式。确保客户端保留了地址里的 `/abs`，且使用了本次播放的会话 ID |
+| 创建播放会话返回 429 | `details.reason=active_playback` 表示同时播放的名额已满。先用当前登录重新起播，无需删除设备。若其他登录占满名额，请在对应客户端结束播放或退出，反复登录不会释放旧名额 |
 | `409 DIRECT_UNSUPPORTED` | 取消强制直放，提交播放器支持的 MIME 类型 |
 | 登录后频繁掉线 | 检查刷新后是否替换了两枚令牌，以及是否误用原生凭据。优先刷新，避免反复创建登录会话 |
 

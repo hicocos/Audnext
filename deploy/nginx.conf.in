@@ -215,6 +215,19 @@ http {
             proxy_pass http://@API_UPSTREAM@;
         }
 
+        # Some players resolve a leading slash against the origin, losing
+        # the /abs base path. Only recover session media, never arbitrary
+        # file or account URLs. Re-enter the normal media locations below
+        # with the original Range, credentials and query string.
+        location ~ "^/public/session/[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}/track/[1-9][0-9]{0,9}$" {
+            if ($request_method !~ ^(GET|HEAD)$) { return 404; }
+            rewrite ^ /abs$uri last;
+        }
+        location ~ "^/hls/[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}/output(?:[.]m3u8|-[0-9]{1,16}[.]ts)$" {
+            if ($request_method !~ ^(GET|HEAD)$) { return 404; }
+            rewrite ^ /abs$uri last;
+        }
+
         location ^~ /abs/hls/ {
             limit_conn ab_plugin_media @MEDIA_CONNECTIONS@;
             proxy_read_timeout 20s;

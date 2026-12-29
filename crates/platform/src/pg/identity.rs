@@ -10,6 +10,8 @@ use uuid::Uuid;
 use super::{Error, accounts, plugins};
 use serde_json::json;
 
+pub(crate) mod abs_token;
+
 #[derive(Clone, Copy, PartialEq, Deserialize, Serialize, sqlx::Type)]
 #[serde(rename_all = "lowercase")]
 #[sqlx(type_name = "credential_transport", rename_all = "lowercase")]
@@ -319,8 +321,13 @@ pub(crate) struct SignIn<'a> {
     pub device_name: &'a str,
     pub channel: SignInChannel,
     pub telegram: Option<super::telegram::Proof>,
-    pub access_ttl: u32,
+    pub access: Access<'a>,
     pub family_ttl: u32,
+}
+
+pub(crate) struct Access<'a> {
+    pub ttl: u32,
+    pub abs_key: Option<&'a ring::hmac::Key>,
 }
 
 pub(crate) async fn login(conn: &mut PgConnection, input: SignIn<'_>) -> Result<Issued, Error> {
@@ -330,7 +337,7 @@ pub(crate) async fn login(conn: &mut PgConnection, input: SignIn<'_>) -> Result<
         device_name,
         channel,
         telegram,
-        access_ttl,
+        access,
         family_ttl,
     } = input;
     let user = account.user_id;
@@ -487,7 +494,7 @@ pub(crate) async fn login(conn: &mut PgConnection, input: SignIn<'_>) -> Result<
     .bind(f64::from(family_ttl))
     .fetch_one(&mut *tx)
     .await?;
-    let issued = issue(&mut tx, family, expiry, user, device, kind, access_ttl).await?;
+    let issued = issue(&mut tx, family, expiry, user, device, kind, access).await?;
     accounts::audit(
         &mut tx,
         Some(user),
@@ -503,7 +510,7 @@ pub(crate) async fn login(conn: &mut PgConnection, input: SignIn<'_>) -> Result<
 pub(crate) async fn refresh(
     conn: &mut PgConnection,
     refresh: &Credential,
-    access_ttl: u32,
+    access: Access<'_>,
 ) -> Result<Issued, Error> {
     let mut tx = conn.begin().await?;
     if let Some(plugin) = refresh.kind.plugin() {
@@ -551,16 +558,7 @@ pub(crate) async fn refresh(
         created_at,
         revoked_at: None,
     };
-    let issued = issue(
-        &mut tx,
-        family,
-        expiry,
-        user,
-        device,
-        refresh.kind,
-        access_ttl,
-    )
-    .await?;
+    let issued = issue(&mut tx, family, expiry, user, device, refresh.kind, access).await?;
     tx.commit().await?;
     Ok(issued)
 }
@@ -596,15 +594,25 @@ async fn issue(
     user: Uuid,
     device: Device,
     kind: CredentialKind,
-    access_ttl: u32,
+    options: Access<'_>,
 ) -> Result<Issued, Error> {
-    let access = kind.token()?;
+    let (access, signed_expiry) = match (kind, options.abs_key) {
+        (CredentialKind::Audiobookshelf, Some(key)) => {
+            let now: DateTime<Utc> = sqlx::query_scalar("SELECT statement_timestamp()")
+                .fetch_one(&mut *conn)
+                .await?;
+            let until = expiry.min(now + chrono::TimeDelta::seconds(i64::from(options.ttl)));
+            (abs_token::issue(key, user, now, until), Some(until))
+        }
+        (_, None) => (kind.token()?, None),
+        _ => return Err(Error::Credentials),
+    };
     let refresh = kind.token()?;
     let transport = kind.transport();
     // Use the database clock and clamp the access lifetime to the family's absolute deadline.
     let (access_expires_at, refresh_max_age): (DateTime<Utc>, i64) = sqlx::query_as(
         "INSERT INTO credentials (access_hash, refresh_hash, family_id, access_expires_at)
-         SELECT $1, $2, $3, LEAST($4, statement_timestamp() + make_interval(secs => $5))
+         SELECT $1, $2, $3, COALESCE($6,LEAST($4, statement_timestamp() + make_interval(secs => $5)))
          WHERE $4 > statement_timestamp()
          RETURNING access_expires_at,
                    ceil(EXTRACT(epoch FROM ($4 - statement_timestamp())))::bigint",
@@ -613,7 +621,8 @@ async fn issue(
     .bind(digest(&refresh).as_slice())
     .bind(family)
     .bind(expiry)
-    .bind(f64::from(access_ttl))
+    .bind(f64::from(options.ttl))
+    .bind(signed_expiry)
     .fetch_optional(conn)
     .await?
     .ok_or(Error::Credentials)?;
