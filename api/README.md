@@ -4,10 +4,10 @@
 
 | 调用方 | 入口 | 认证方式 |
 | --- | --- | --- |
-| 同源网页 | `/api/v1` | 登录选择 `transport: "web"`，由浏览器管理 Cookie。持有书库播放权限且站点允许网页播放时可直接使用网页播放器。 |
-| 原生客户端 | `/api/v1` | 登录选择 `transport: "bearer"`，以 `Authorization: Bearer …` 访问。受保护的播放操作同时要求部署配置的 mTLS App 入口。 |
+| 同源网页和[官方客户端](../README.md#-连接客户端) | `/api/v1` | 登录选择 `transport: "web"`，使用同源 Cookie，写请求带匹配的 `Origin`。播放和下载需同时满足书库权限与网页通道策略。 |
+| 自建 Bearer 客户端 | `/api/v1` | 登录选择 `transport: "bearer"`，以 `Authorization: Bearer …` 访问。受保护的播放操作同时要求部署配置的 mTLS App 入口。 |
 | Audiobookshelf 客户端 | `/abs` | 管理员开启兼容插件后，普通读者在同一 HTTPS 地址登录、浏览、同步离线进度、书签和单库整本书单、查询个人统计、直放或转码播放及按授权下载音轨和整书，无需设备证书。停用后返回 404，再次开启需重新登录。[兼容范围](../docs/plugins/audiobookshelf.md) |
-| [Telegram 机器人](../docs/telegram.md) | `/admin/telegram`、`/admin/telegram/operations`、`/me/telegram/pair`、`/me/telegram`、`/auth/telegram` | 绑定、私聊服务与运营。原生客户端兼容方式见[身份接入](../docs/develop/api.md#登录刷新与退出)。 |
+| [Telegram 机器人](../docs/telegram.md) | `/api/v1` 下的 `/admin/telegram`、`/me/telegram` 和 `/auth/telegram` 等 | 绑定、私聊服务与运营。触发绑定的条件、通知偏好与旧客户端兼容方式见[身份接入](../docs/develop/api.md#登录刷新与退出)。 |
 | 第三方目录插件 | `/extensions/{id}/{endpoint}` | 插件已安装且启用时可用，读取需要 Audnext 原生 Bearer。端点名称和输出字段由插件包声明。[插件包格式](../docs/plugins/README.md) |
 
 首次部署时，网页根据 `GET /api/v1/site` 返回的 `setup_required` 显示初始化表单。向 `POST /api/v1/auth/setup` 提交 `username`、`password` 和可选的 `site_name` 后，收到 `204` 即可登录。已经完成初始化的实例返回 `409 SETUP_COMPLETE`。
@@ -24,7 +24,9 @@
 
 ## 第一次调用
 
-先访问站点的 `GET /api/v1/site` 读取公开规则。登录时向 `POST /api/v1/auth/login` 提交 JSON，填写 `username`、`password`、`transport` 和 `device_name`。已登记的客户端可将上次响应的 `device.device_id` 作为登录请求的 `device_id`。App 向 `POST /api/v1/auth/refresh` 发送仅含 `refresh_token` 的 JSON，不附加 Authorization 或刷新 Cookie。刷新后同时替换两枚凭据。
+先访问站点的 `GET /api/v1/site` 读取公开规则。登录时向 `POST /api/v1/auth/login` 提交 JSON，填写 `username`、`password`、`transport` 和 `device_name`。已登记的客户端可将上次响应的 `device.device_id` 作为登录请求的 `device_id`。
+
+Bearer 会话向 `POST /api/v1/auth/refresh` 发送仅含 `refresh_token` 的 JSON，不附加 Authorization 或刷新 Cookie。刷新后同时替换两枚凭据。
 
 Web 使用同源 HTTPS。访问 Cookie 的路径是 `/api/v1`，刷新 Cookie 的路径是 `/api/v1/auth/refresh`。两者均设置 `Secure`、`HttpOnly` 和 `SameSite=Strict`。浏览器会为同源写请求发送 `Origin`。如同时发送 `Authorization`，服务端优先校验该请求头。
 
@@ -82,14 +84,14 @@ if (library) {
 
 ## 从书目到播放
 
-App 用设备证书和原生 Bearer 从 App 入口调用 `GET /api/v1/items/{item_id}`，核对 `permissions.play` 和 `availability`。普通站点的 Bearer 请求不具备播放入口条件。`GET /api/v1/site` 的 `web_playback` 与可选的 `web_download` 只表示网页策略。启用媒体策略时，客户端还须满足相应的通道与设备绑定要求，见[媒体策略](../docs/develop/plugins.md#媒体策略与书目插件的区别)。
+从实际播放入口调用 `GET /api/v1/items/{item_id}`，核对 `permissions.play` 和 `availability`。网页和官方客户端使用站点的同源 Cookie，遵循 `web_playback` 与 `web_download` 策略。使用设备 Bearer 播放时，请通过独立的 mTLS 入口同时提交设备证书。普通站点入口上的 Bearer 只能用于浏览等获准操作。详见[媒体策略](../docs/develop/plugins.md#媒体策略与书目插件的区别)。
 
 1. 从书目列表取得 `item_id`。向 `POST /api/v1/playback/sessions` 提交当前设备 ID、播放偏好及支持的格式，并附上 `Idempotency-Key`。网络中断后重试同一次创建时，复用原键和请求内容。
 2. 读取 `201` 响应中的 `session.session_id`、`target_id` 和 `state`。如果是 `preparing`，按 `retry_after_seconds` 等待，再请求 `GET /api/v1/playback/sessions/{session_id}/playback?target_id=…`。如果返回 `409 MEDIA_UNAVAILABLE`，当前媒体不可播放。
 3. 当 `state` 为 `ready`，使用响应中 `resources[].url` 提供的地址。音轨支持字节范围请求，例如 `Range: bytes=0-1023`。成功的部分响应为 `206`，范围越界为 `416`。原生播放位置用毫秒，ABS 的整书播放时间用秒。
 4. 通过 `POST /api/v1/sync/batches` 提交播放进度，结束播放时调用 `POST /api/v1/playback/sessions/{session_id}/close` 释放会话。关闭会话只释放播放名额和当前目标。原设备仍可在会话返回的 `sync_deadline_at` 之前补传已暂存的进度事件。服务端接受批次后，再从本地待同步队列移除。
 
-网页使用同源 Cookie 读取音轨，App 使用设备 Bearer 并连接 mTLS 入口。原始封面在站点入口接受同源 Cookie 或设备 Bearer。下载清单和文件默认也支持这两种凭据，站点媒体策略可进一步限制入口。封面要求书库读权，下载还要求该书库的下载组授权。交付整本离线音频需按下载端点的认证和权限要求访问。[离线客户端说明](../clients/offline/README.md)
+原始封面在站点入口接受同源 Cookie 或设备 Bearer。下载清单和文件默认也支持这两种凭据，站点媒体策略可进一步限制入口。封面要求书库读权，下载还要求该书库的下载组授权。交付整本离线音频需按下载端点的认证和权限要求访问。[离线客户端说明](../clients/offline/README.md)
 
 ## 注册、续期和通知
 

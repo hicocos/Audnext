@@ -9,7 +9,9 @@
 | 我想做什么 | 按顺序查看 |
 | --- | --- |
 | 登录 App | `GET /api/v1/site` → `POST /api/v1/auth/login` → `GET /api/v1/me` → `POST /api/v1/auth/refresh` |
-| 搜索和续听 | `GET /api/v1/libraries` → `GET /api/v1/items` → `GET /api/v1/items/{item_id}`，首页用 `GET /api/v1/me/continue` |
+| [书库和续听](api.md#用少量请求搭建首页) | `GET /api/v1/libraries` → `GET /api/v1/items` → `GET /api/v1/items/{item_id}`。站点支持 `recent_item_sort` 时可按入库时间排序。个人在听用 `GET /api/v1/me/continue` |
+| [站内消息](api.md#站内消息和反馈通知) | 站点支持 `site_messages` 时，用 `GET /api/v1/me/notifications?include_messages=true` 读取收件箱，用 `GET /api/v1/me/messages/{message_id}` 查看消息 |
+| [Telegram 绑定与通知](api.md#登录刷新与退出) | `GET /api/v1/me/telegram/pair` 查看绑定状态，已绑定读者用 `GET /api/v1/me/telegram` 和 `PUT /api/v1/me/telegram` 管理偏好 |
 | [专辑与音频收藏](api.md#专辑与音频收藏) | 整张专辑用 `GET /api/v1/me/shelf`，单集用 `GET /api/v1/me/track-favorites`，按专辑分组用 `GET /api/v1/me/track-favorites/albums` |
 | [书单选集](api.md#书单选集) | `GET /api/v1/me/collections?named_only=true&include_tracks=true` → `PUT /api/v1/me/collections/{collection_id}` |
 | [跳过片头片尾](playback.md#按专辑跳过片头片尾) | `GET /api/v1/items/{item_id}/skip-settings` → `PUT /api/v1/items/{item_id}/skip-settings` |
@@ -28,7 +30,7 @@
 
 ## 如何阅读认证要求
 
-认证条件之间的「或」表示任选一种，同一组内的「+」表示必须同时满足。原生 App 需要在播放入口同时使用设备 Bearer 和 mTLS。ABS 客户端在站点 HTTPS 地址加 `/abs` 后登录和播放，无需设备证书。刷新请求走各自的专用流程，避免统一的 HTTP 拦截器自动附加访问令牌。书库读、播放、下载、管理权限分别校验。
+认证条件之间的「或」表示任选一种，同一组内的「+」表示必须同时满足。使用原生 Bearer 播放时，设备证书与访问令牌须同时提供。网页和官方客户端使用站点同源 Cookie。ABS 客户端在站点 HTTPS 地址加 `/abs` 后登录和播放，无需设备证书。刷新请求走各自的专用流程，避免统一的 HTTP 拦截器自动附加访问令牌。书库读、播放、下载、管理权限分别校验。
 
 原生位置用整书毫秒，ABS 播放位置用整书秒数。原生列表通常读 `next_cursor`，ABS 书目列表按 `page` 从 0 翻页，v1 插件的 `has_more` 只表示结果被截断。
 

@@ -4,7 +4,7 @@
 
 # Audnext
 
-**A self-hosted audiobook server with a web player and listening progress that follows you across devices**
+**A self-hosted audiobook server with a web player, offline listening and cross-device sync**
 
 <p>
   <a href="https://github.com/hicocos/Audnext/releases/latest"><img src="https://img.shields.io/badge/release-v0.2.3-326fe8?style=flat-square" alt="Release v0.2.3" /></a>
@@ -19,10 +19,11 @@
 </p>
 
 <p>
+  <a href="https://audnext.com/en/">Website</a> ·
   <a href="https://docs.audnext.com/">Docs (中文)</a> ·
+  <a href="https://docs.audnext.com/docs/reader/clients/">Download apps</a> ·
   <a href="#-quick-start">Quick start</a> ·
   <a href="#-library-layout">Library layout</a> ·
-  <a href="#-clients">Clients</a> ·
   <a href="CHANGELOG.md">Changelog (中文)</a> ·
   <a href="https://github.com/hicocos/Audnext/releases">Releases</a>
 </p>
@@ -34,14 +35,17 @@
 | Feature | What you can do |
 | :--- | :--- |
 | **📚&nbsp;Libraries** | Mount your audio folders read-only. Audnext indexes files in place and picks up chapters, cover art and series order. Each book can be scanned as soon as its upload finishes. |
-| **🔎&nbsp;Discovery** | Search by title, alias, author, narrator or series. Open an author or narrator to see their other books in your library. |
+| **🔎&nbsp;Discovery** | Search by title, alias, author or narrator. From a book's details, browse the series in volume order or explore other works by the same author or narrator. |
 | **🎧&nbsp;Web player** | Stream the original audio or use HLS transcoding. Jump to a chapter, bookmark a passage, adjust the speed or stop after a few episodes. |
+| **📱&nbsp;[Official apps](#-clients)** | Listen on Android, HarmonyOS, iOS, Windows or macOS. Readers with download access can listen offline while their license is valid. |
 | **🔖&nbsp;Continue listening** | Pick up on your phone where you left off on your computer. Put a series in a playlist to listen in order. |
-| **📱&nbsp;Audiobookshelf** | Connect a compatible client to manage bookmarks and playlists, sync offline listening and download books when allowed. |
+| **🔌&nbsp;Audiobookshelf** | Connect a compatible client to manage bookmarks and playlists, sync offline listening and download books when allowed. |
 | **👥&nbsp;Access** | Set library access, download rights, device limits and concurrent streams by group. Manage invitations, email verification, points and memberships. |
-| **🤖&nbsp;Telegram** | Readers can link accounts, search books, resume listening, request titles and renew memberships. Operators can reply to requests and send opt-in announcements. |
+| **🤖&nbsp;Telegram** | Readers can link accounts, search for books, resume listening, request titles and renew memberships. Operators can reply to requests and send announcements to subscribers. |
 
-**New in v0.2.3** — Manage [invitation and renewal codes](docs/accounts.md#邀请码与续期码) together, search for books and handle book requests through the [Telegram bot](docs/telegram.md), and check for updates in the admin dashboard. Before upgrading, read the [release notes](CHANGELOG.md#v023) and [database upgrade guide](deploy/README.md#升级到-0071) in Chinese.
+**Stable release [v0.2.3](CHANGELOG.md#v023)** adds a shared dashboard for [invitation and renewal codes](docs/accounts.md#邀请码与续期码), Telegram book requests and update checks. The installer below uses the latest stable release by default.
+
+**Deploying from `main`?** Review the [unreleased changes](CHANGELOG.md#未发布) and [database upgrade guide](deploy/README.md#升级到-0075) in Chinese. The new inbox, Telegram notification preferences and Audiobookshelf playback improvements are available on `main` ahead of the next release.
 
 ## 🚀 Quick start
 
@@ -80,19 +84,27 @@ The installer mounts your library read-only at the same absolute path on the hos
 
 ## 📱 Clients
 
-| Client | How to connect | Guide |
+[Download the app](https://docs.audnext.com/docs/reader/clients/) and enter your library's base URL, such as `https://books.example.org`. On a phone, you can also scan a QR code for the site's HTTPS URL. Sign in with the same library account to sync your progress and favorites.
+
+| Official app (source) | Requirements | Downloads and guides |
 | :--- | :--- | :--- |
-| **Web** | Open the installation URL or your own domain on a phone or computer. | [Player controls](https://docs.audnext.com/docs/reader/player/) |
-| **Android** | On Android 8.0 or later, enter your site's HTTPS URL or scan a sign-in QR code. Use the same account to sync progress and favorites. | [Audnext-App](https://github.com/hicocos/Audnext-App) · [Download APK](https://github.com/hicocos/Audnext-App/releases/latest) |
-| **Audiobookshelf** | Enable the compatibility plugin in the admin panel. Visit `/abs` on your site, copy the full URL into your client and sign in with a reader account. | [Supported features and devices](docs/plugins/audiobookshelf.md) |
-| **Custom app** | Sign in and browse with the native API. Playback uses a separate endpoint with a client certificate. | [API example](docs/develop/api.md) · [Playback and sync](docs/develop/playback.md) |
-| **Linux offline client** | Download an authorized book, listen offline and sync when reconnected. | [Reference client](clients/offline/README.md) |
+| **[Android](https://github.com/hicocos/Audnext-App)** | Android 8.0+ | [APK](https://github.com/hicocos/Audnext-App/releases/latest) · [Install or update](https://docs.audnext.com/docs/reader/android/) |
+| **[HarmonyOS](https://github.com/hicocos/Audnext-HarmonyOS)** | HarmonyOS NEXT 5.0+ | [Unsigned HAP](https://github.com/hicocos/Audnext-HarmonyOS/releases/latest) · [Sign and install with DevEco Studio](https://docs.audnext.com/docs/reader/harmonyos/) |
+| **[iOS](https://github.com/hicocos/AudioBooth-audnext)** | iPhone with iOS 17+ | [Unsigned IPA](https://github.com/hicocos/AudioBooth-audnext/releases/latest) · [Sign or re-sign](https://docs.audnext.com/docs/reader/ios/) |
+| **[Windows](https://github.com/hicocos/Audnext-Desktop)** | Windows 10 version 2004 or later, x64 | [EXE installer and portable ZIP](https://github.com/hicocos/Audnext-Desktop/releases/latest) · [Install or update](https://docs.audnext.com/docs/reader/windows/) |
+| **[macOS](https://github.com/hicocos/Audnext-Desktop)** | macOS 13+ on Apple Silicon | [macOS ZIP](https://github.com/hicocos/Audnext-Desktop/releases/latest) · [Install and launch](https://docs.audnext.com/docs/reader/macos/) |
+
+The official apps use the same playback and download settings as the web player. If you can sign in but can't play or download books, check [site settings and library permissions](https://docs.audnext.com/docs/reader/clients/#权限).
+
+- **Web** — Open your library URL in a browser to [start listening](https://docs.audnext.com/docs/reader/start/), [adjust playback speed or set a sleep timer](https://docs.audnext.com/docs/reader/player/).
+- **Audiobookshelf** — Once an admin enables the [compatibility plugin](docs/plugins/audiobookshelf.md), append `/abs` to the library URL in your client and sign in with a reader account.
+- **Custom clients** — See the [native API example](docs/develop/api.md) and [Linux offline reference client](clients/offline/README.md). Playback with a device bearer token requires a [separate endpoint with a client certificate](docs/develop/playback.md).
 
 ## 🔌 Extensions
 
 - **[Avatar search](docs/plugins/avatar-search.md)** lets admins look up authors and narrators, check their works and crop a portrait. Uploads and HTTPS image links are also supported.
 - **[Telegram bot](docs/telegram.md)** supports voluntary linking, one-time password reset links, audiobook requests and notifications. Operators can require channel or group membership and set a grace period.
-- **[Plugins](docs/develop/plugins.md)** can be installed from a file or an HTTPS URL. Start with the [catalog export example](docs/plugins/catalog-export.abplugin.json) or configure playback and download policies by client.
+- **[Plugins](docs/develop/plugins.md)** can be installed from a file or an HTTPS URL. Start with the [catalog export example](docs/plugins/catalog-export.abplugin.json) or configure playback and download policies by access channel.
 
 ## 📚 Documentation
 
@@ -102,7 +114,7 @@ The detailed guides are in Simplified Chinese.
 | :--- | :--- |
 | **[Online docs](https://docs.audnext.com/docs/)** · [Reader quick reference](https://docs.audnext.com/audnext-reader.pdf) | Search, playback, downloads and sync |
 | **[Docker](deploy/docker/README.md)** · [Native deployment](deploy/README.md) | Installation, storage, domains, certificates and database upgrades |
-| **[Accounts](docs/accounts.md)** | Invitations, renewal codes, groups, rewards, verification and email |
+| **[Accounts](docs/accounts.md)** · [Site messages](docs/accounts.md#站内消息) | Invitations, renewal codes, groups, rewards, sending and recalling messages |
 | **[Integration guides](docs/develop/README.md)** · [API directory](docs/develop/reference.md) | [Native OpenAPI](api/openapi.json), [Audiobookshelf OpenAPI](api/audiobookshelf.openapi.json) and offline docs |
 | **[Rust backend](docs/backend.md)** · [Web frontend](web/README.md) | Building from source, development and troubleshooting |
 | **[Operations](deploy/ops/README.md)** | [Docker builds](https://github.com/hicocos/Audnext/actions/workflows/docker.yml), [releases](https://github.com/hicocos/Audnext/actions/workflows/release.yml), monitoring and recovery |

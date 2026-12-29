@@ -7,10 +7,10 @@ const featured = [
   ["publicSiteRules", "login", "refresh", "listLibraries", "listItems", "getItem",
    "createPlaybackSession", "getPlaybackDescription", "commitBatch", "closePlaybackSession"],
   ["getAbsStatus", "postAbsLogin", "postAbsRefresh", "getAbsLibraries", "getAbsLibraryItems",
-   "getAbsItem", "postAbsPlay", "getAbsSessionTrack", "postAbsSync", "postAbsClose"],
+   "getAbsItem", "postAbsPlay", "getAbsPlayerTrack", "postAbsSync", "postAbsClose"],
 ];
 const authLabels = {
-  accessBearer: "设备 Bearer", accessCookie: "网页 Cookie", appMutualTLS: "设备 mTLS",
+  accessBearer: "设备 Bearer", accessCookie: "同源 Cookie", appMutualTLS: "设备 mTLS",
   metricsBearer: "监控 Bearer", refreshCookie: "刷新 Cookie",
   absAccessBearer: "ABS Bearer", absAccessQuery: "ABS token 参数",
   absRefreshHeader: "x-refresh-token", absRefreshCookie: "refresh_token Cookie",

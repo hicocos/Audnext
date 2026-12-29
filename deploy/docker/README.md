@@ -56,7 +56,7 @@ location / {
 }
 ```
 
-同机代理可把监听地址改为 `127.0.0.1`。如果希望固定站点地址，或让 Telegram 中的链接使用正式域名，可运行 `sudo audnext configure` 填写 `https://books.example.org`。此后请使用该地址登录。清空站点地址时输入 `-`。网页及 Audiobookshelf 兼容层共用该入口。需要原生 App 设备证书入口时，请参考[手动部署](#使用原生-app)。
+同机代理可把监听地址改为 `127.0.0.1`。如果希望固定站点地址，或让 Telegram 中的链接使用正式域名，可运行 `sudo audnext configure` 填写 `https://books.example.org`。此后请使用该地址登录。清空站点地址时输入 `-`。网页、官方客户端和 Audiobookshelf 兼容层共用该入口。自建客户端使用设备 Bearer 播放时，请参考[手动部署](#使用原生-app)。
 
 ### 自定义安装
 
@@ -197,7 +197,9 @@ AB_LIBRARY_DIR=/srv/audnext/books
 
 ## 使用原生 App
 
-网页播放使用上面的 HTTPS 入口。原生 App 播放需要独立的 mTLS 端口。先为设备签发客户端证书，将公开的设备 CA 证书链 `ca.pem` 和有效吊销列表 `crl.pem` 放入独立目录。在仓库根目录的 `.env` 中增加：
+[官方客户端](../../README.md#-连接客户端)与网页共用站点 HTTPS 地址和播放策略，无需增加端口。
+
+以下配置适用于使用设备 Bearer 播放的自建客户端，需要独立的 mTLS 端口。先为设备签发客户端证书，将公开的设备 CA 证书链 `ca.pem` 和有效吊销列表 `crl.pem` 放入独立目录。在仓库根目录的 `.env` 中增加：
 
 ```dotenv
 COMPOSE_FILE=compose.yaml:deploy/docker/compose.app.yaml
@@ -220,6 +222,8 @@ AB_APP_PORT=8444
 | 更新 main 分支 | 完成停机备份后，在原项目目录执行 `git pull --ff-only && bash deploy/docker/pull-image.sh && docker compose up -d` |
 
 如果 `.env` 显式固定了 `AUDNEXT_IMAGE`，请同步更新镜像版本，例如 `ghcr.io/hicocos/audnext:v0.2.3`。升级后执行 `docker compose ps -a`，核对迁移任务已成功退出，API、worker 和入口服务均已就绪。
+
+从 `v0.2.3` 切换到 `main` 时，先查看[未发布变更](../../CHANGELOG.md#未发布)。当前开发版会将数据库从 `0071` 升至 [0075](../README.md#升级到-0075)。保留 `api-secrets` 卷，确保所有服务使用同一提交的镜像。回到正式版时须一起恢复升级前的数据和密钥。
 
 从 `v0.2.2` 升级到 `v0.2.3` 时，Compose 自动执行 [0070](../README.md#升级到-0070) 和 [0071](../README.md#升级到-0071) 迁移并更新授权。请保留 `api-secrets` 卷，使用同一镜像更新所有服务。旧邀请码和 Telegram 续期码继续有效，原有绑定和提醒设置保留。
 

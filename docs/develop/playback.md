@@ -4,6 +4,8 @@
 
 ## 先验证设备证书和音频
 
+本节以 Bearer 客户端为例。网页和官方客户端使用同源会话，可直接查看[创建会话](#创建会话并等待就绪)。
+
 按[原生 API 入门](api.md)取得读者的设备号和书目 ID。向管理员索取 App 入口及设备证书。站点需启用[独立 mTLS 端口](../../deploy/docker/README.md#使用原生-app)，设备私钥只保留在设备端。若策略要求 `bound_app`，客户端证书的完整主题必须是 `CN=<当前 device_id>`，换设备号后要重新配对。
 
 在 [app.py](../../api/examples/app.py) 所在目录运行，替换示例地址、两个 ID 和证书路径。
@@ -20,7 +22,9 @@ python3 app.py https://books.example.org reader \
 
 ## 创建会话并等待就绪
 
-所有 `/api/v1/playback/sessions` 下的请求和播放资源都通过 App 入口，携带设备证书和 `Authorization: Bearer <access_token>`。网页使用站点同源 Cookie。创建、选目标和续期分别使用新的 UUID 作为 `Idempotency-Key`，同一次请求重试沿用原键和原文。
+使用 Bearer 时，`/api/v1/playback/sessions` 下的请求和播放资源都通过 App 入口，携带设备证书和 `Authorization: Bearer <access_token>`。网页和官方客户端走站点同源入口，使用访问 Cookie，写请求带同源 `Origin`。
+
+创建、选目标和续期分别使用新的 UUID 作为 `Idempotency-Key`，同一次请求重试沿用原键和原文。
 
 向 `POST /api/v1/playback/sessions` 发送 JSON。用登录的 `device.device_id` 和书目列表的 `item_id` 替换示例值，按播放器实际能力填写格式。
 
@@ -92,7 +96,7 @@ python3 app.py https://books.example.org reader \
 
 ## 提交一段真实收听
 
-`POST /api/v1/sync/batches` 使用原设备的访问 Bearer，可走普通站点。每批只含一个分支，发送前把批次 ID、事件 ID、序号与完整正文持久化。按分支串行提交，使用 `batch_id` 和 `event_id` 去重。每批 1–100 个事件，同时遵守 `GET /api/v1/me` 的 `limits.sync_batch` 和部署的正文上限。
+`POST /api/v1/sync/batches` 可走普通站点，使用原设备的访问 Bearer 或同源会话。每批只含一个分支，发送前把批次 ID、事件 ID、序号与完整正文持久化。按分支串行提交，使用 `batch_id` 和 `event_id` 去重。每批 1–100 个事件，同时遵守 `GET /api/v1/me` 的 `limits.sync_batch` 和部署的正文上限。
 
 假设 `session.initial_base_revision` 为 7，`session.start_position` 正是上面的 75000 毫秒。用户以 1 倍速连续听了 10 秒，首批请求如下。实际接入时从 `session` 原样复制设备、会话、分支、书目和媒体版本 ID，批次和事件各生成新 UUID。
 

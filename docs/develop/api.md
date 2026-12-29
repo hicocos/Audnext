@@ -21,22 +21,22 @@ python3 app.py https://books.example.org reader
 
 ## 选对请求入口
 
-将**站点源地址**与**App 源地址**分开配置，只包含 HTTPS 协议、主机和端口。表中路径均从根路径开始。实际 App 端口由管理员提供，不能从站点端口推算。
+先确定登录方式。[官方客户端](../../README.md#-连接客户端)与网页使用同源 Cookie。下文的 Python 示例使用 Bearer 会话。自建 Bearer 播放器需要分别配置**站点源地址**与**设备证书入口**，只包含 HTTPS 协议、主机和端口。实际 App 端口由管理员提供，不能从站点端口推算。
 
 | 请求 | 入口与凭据 |
 | --- | --- |
 | 站点规则、登录、刷新 | 站点 `/api/v1`，按下文传请求体，不加访问令牌 |
 | 书库、搜索、封面、个人进度与同步 | 站点 `/api/v1`，请求头 `Authorization: Bearer <access_token>` |
-| App 书目详情、播放会话、音轨、HLS 清单与分段 | 使用独立 App 入口，如 `https://books.example.org:8444`。同时提供设备证书（mTLS）和原生 Bearer |
+| Bearer 播放所需的书目详情、会话、音轨和 HLS 资源 | 使用独立 App 入口，如 `https://books.example.org:8444`。同时提供设备证书（mTLS）和原生 Bearer |
 | 下载清单及文件 | 需要书库读权和下载组资格。按站点媒体策略选允许的入口，清单与文件使用同一身份 |
-| 同源网页 | 站点 `/api/v1`，以 `transport: "web"` 登录，浏览器管理 Cookie，写请求带精确同源的 `Origin` |
+| 同源网页和官方客户端 | 站点 `/api/v1`，以 `transport: "web"` 登录，按路径分别使用访问和刷新 Cookie，写请求带精确同源的 `Origin` |
 | [书目插件](plugins.md)与 [ABS](audiobookshelf.md) | `/extensions` 只用原生访问 Bearer，`/abs` 只用兼容入口签发的凭据 |
 
 **判断能否播放时，请从实际播放入口读取书目详情。** 同一设备用 Bearer 在普通站点读到的 `permissions.play` 会是 `false`。只接入目录浏览时可以在普通站点读详情，无需设备证书。
 
 ## 登录、刷新与退出
 
-先读 `GET /api/v1/site`。如果 `setup_required` 为 true，先在网页创建管理员，客户端无需代为初始化。登录前关注 `maintenance`、`registration`、`registration_email_required` 和可选的 `geetest`。`web_playback`、可选的 `web_download` 与 `media_notice` 描述网页策略，App 不用它们判断自身权限。
+先读 `GET /api/v1/site`。如果 `setup_required` 为 true，先在网页创建管理员，客户端无需代为初始化。登录前关注 `maintenance`、`registration`、`registration_email_required` 和可选的 `geetest`。`web_playback`、可选的 `web_download` 与 `media_notice` 描述网页和使用同源会话的官方客户端所遵循的媒体策略。使用设备 Bearer 播放时，请以设备证书入口返回的书目权限为准。
 
 Telegram 有两种独立的公开信号。返回 `telegram_service` 时，私聊服务正在运行，客户端可以提供机器人入口。返回 `telegram_bot` 时，新注册还需绑定。后者可能仅约束新账号。登录时先省略 `telegram`，收到 `403 TELEGRAM_BINDING_REQUIRED` 后再显示绑定码输入框，用原登录请求补交 `"telegram":{"code":"绑定码"}`。绑定成功后再次登录省略这个字段。收到 `409 TELEGRAM_ALREADY_BOUND` 时清除绑定码，返回普通登录。切换站点或用户名时也应清除绑定码。校验 12 位长度前先去除空白和短横线。网站邮箱验证、注册和手动绑定沿用原有 12 位码或注册票据。不要记录密码、绑定码、票据或完整链接。
 
@@ -71,7 +71,7 @@ Telegram 有两种独立的公开信号。返回 `telegram_service` 时，私聊
 | `access_token`、`access_expires_at` | 业务请求使用的短期凭据及到期时间 |
 | `refresh_token`、`refresh_expires_at` | 一次性刷新凭据及本次登录的最终到期时间 |
 
-1. 在访问凭据临近到期时，向 `POST /api/v1/auth/refresh` 提交 `{"refresh_token":"当前刷新令牌"}`。**移除 Authorization 头和网页刷新 Cookie**。Web 刷新单独使用 Cookie、同源 Origin 和空请求体。
+1. 在访问凭据临近到期时，向 `POST /api/v1/auth/refresh` 提交 `{"refresh_token":"当前刷新令牌"}`。**移除 Authorization 头和网页刷新 Cookie**。同源会话刷新则单独使用刷新 Cookie、同源 `Origin` 和空请求体。
 2. 同一登录只允许一个刷新请求在途。成功后原子替换两枚令牌和过期时间，再唤醒等待的请求。旧访问和刷新凭据均失效。收到 `401` 时最多刷新一次，刷新失败则重新登录。结果不明的写入先查回执。
 3. 退出前先保存待同步事件、关闭播放会话。用当前访问 Bearer 调用 `POST /api/v1/auth/logout`，空请求体，成功为 `204`。清除本机凭据，保留未确认事件与设备号。
 
@@ -144,7 +144,7 @@ unset ACCESS_TOKEN
 
 管理员先向 `POST /api/v1/admin/messages/preview` 提交 `title`、`body`、`audience` 和 `target_ids`。标题最多 100 字，正文最多 4,000 字，均按纯文本展示。全站选 `all`，编号数组留空。角色组选 `groups`，指定用户选 `users`，编号数量受管理员批量限额约束。
 
-全站消息可在草稿中传 `include_future_users=true`，默认关闭。角色组和指定用户消息传 true 会返回 422。启用后，新账号注册成功时会自动收到未读消息。网页和安卓沿用同一收件箱接口。
+全站消息可在草稿中传 `include_future_users=true`，默认关闭。角色组和指定用户消息传 true 会返回 422。启用后，新账号注册成功时会自动收到未读消息。网页和支持站内消息的客户端共用收件箱接口。
 
 预览返回 `recipient_count` 和 `snapshot`。核对后将原草稿作为 `draft`，与 `snapshot` 一起发给 `POST /api/v1/admin/messages`，请求头 `Idempotency-Key` 使用新的 UUID。网络重试复用原键和原请求体。范围或内容变化返回 409，重新预览后再确认。使用 `GET /api/v1/admin/messages` 查看发送记录，使用 `DELETE /api/v1/admin/messages/{message_id}` 撤回。
 

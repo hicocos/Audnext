@@ -16,11 +16,11 @@
 只维护 [migrations/schema.sql](../migrations/schema.sql)。普通界面、业务逻辑和查询调整无需迁移。需要持久变更表、索引、视图、函数或已有数据时才追加一节。
 
 - 同一轮开发中，还没发布、也没应用到需要保留的数据库的关联改动，尽量合在一节。必须分阶段上线或分开提交的改动可分节。
-- 新段从独立一行开始，编号接续文件末段。例如在 0074 之后使用 `-- migration: 0075_short_name`，替换为简短的小写英文名称。编号连续递增，使用 LF 换行，SQL 末尾保留换行。段标记只用于划分版本。
+- 新段从独立一行开始，编号接续文件末段。例如在 0075 之后使用 `-- migration: 0076_short_name`，替换为简短的小写英文名称。编号连续递增，使用 LF 换行，SQL 末尾保留换行。段标记只用于划分版本。
 - 已发布或已部署的段保持原样，包括注释、空行和结尾换行。修正时追加新段。个人开发库已执行过仍在编辑的段时，使用新的临时库复测。
 - 构建时会检查编号和已发布部分的摘要。发布含新迁移的版本前，核对旧段未改，完成下方检查，再将 `crates/platform/build.rs` 的 `PUBLISHED_THROUGH` 与 `PUBLISHED_SHA256` 更新为新的最后版本和 `sha256sum migrations/schema.sql` 的结果。重新构建并验证后发布。
 
-部署使用 `audiobook-api migrate` 或 Compose 的 `migrate` 服务。详见[部署步骤](../deploy/README.md#升级到-0074)。
+部署使用 `audiobook-api migrate` 或 Compose 的 `migrate` 服务。详见[部署步骤](../deploy/README.md#升级到-0075)。
 
 ### 空库初始化与旧库升级
 
@@ -48,13 +48,19 @@ SELECT max(version) AS latest, count(*) FILTER (WHERE success) AS applied
 FROM public._sqlx_migrations;
 ```
 
-验证当前版本时，空库初始化和从 `v0.2.2` 升级都应返回 `71`、`71`。在临时库执行 `migrate --through 70` 后写入测试邀请码和不同状态的 Telegram 续期码。升级后核对原码摘要、次数和领取记录，重复授权并验证两个角色的就绪检查。
+当前分支的空库和从 `v0.2.3`（0071）升级的临时库都应返回 `75`、`75`。重跑迁移和授权，确认结果不变。做[逻辑恢复演练](../deploy/ops/README.md)后，用两个服务各自的角色复查就绪状态。
+
+| 起始版本 | 升级前的测试数据 | 升级后核对 |
+| --- | --- | --- |
+| `0074` | 近 180 天和更早的 Telegram 绑定、单项退订、两项退订及重新订阅 | [默认通知](telegram.md#提醒公告与投递)逐项生效。明确的退订在重新绑定后保留，较早的绑定保持原值。 |
+| `0071` | 读者、反馈通知及已读记录 | 旧客户端仍可单独处理反馈。新客户端能查看[站内消息](accounts.md#站内消息)，全站消息可选择后续投递，撤回后停止投递。 |
+| `0070` | 邀请码和不同状态的 Telegram 续期码 | 原码摘要、使用次数和领取记录保留。 |
 
 验证 Telegram 升级时，先执行 `migrate --through 69`，在临时库中写入测试机器人、绑定和旧菜单。验证新迁移保留原开关与单次提醒，未启用的站点不会自行启动。复测读者和管理员权限、工单版本冲突、退群宽限、续期确认和广播退订。
 
 验证书单升级时，在临时库用 `audiobook-api migrate --through 64` 准备旧版本，写入空队列、非空队列和已有「待听」书单的测试数据，再执行完整迁移及授权。确认空队列未生成书单，同名且内容、顺序相同的书单未重复创建，重名但内容不同的书单保留原内容，新副本使用可用编号。重复执行迁移，核对书单数量、顺序和修订号不变。
 
-升级到 0063 后，使用同一读者账号在两个无安装标识的 ABS 客户端登录。确认网页只显示一个共享名额，退出其中一个后另一个仍能播放。在网页撤销共享名额后，两端都应要求重新登录。详见[兼容端设备管理](plugins/audiobookshelf.md#设备名额)。
+验证 Audiobookshelf 兼容性时，使用同一读者账号在两个无安装标识的 ABS 客户端登录。确认网页只显示一个共享名额，退出其中一个后另一个仍能播放。在网页撤销共享名额后，两端都应要求重新登录。同一登录中重复起播、换书、同步进度和关闭旧会话时，检查[会话与音轨链接](develop/audiobookshelf.md#播放与上报进度)是否按预期失效。详见[兼容端设备管理](plugins/audiobookshelf.md#设备名额)。
 
 ### Telegram 私聊与站点联调
 
@@ -68,7 +74,7 @@ FROM public._sqlx_migrations;
 
 ```bash
 cargo test --locked --workspace telegram -- --include-ignored --test-threads=1
-node --test web/test/telegram.test.mjs
+node --test web/test/telegram*.test.mjs
 ```
 
 检查实际私聊交互时使用独立测试机器人。按[配置指南](telegram.md)先验收自愿绑定、工单授权和退订，再测试强制范围和宽限期。不要让测试实例与正式站点争用同一个令牌。
@@ -82,4 +88,4 @@ node --test web/test/telegram.test.mjs
 - 按 `result` 查看 `ab_cover_requests_total`。通过用户权限和封面文件检查后，`hit` 表示内存命中，`coalesced` 表示等候同一缩略图后命中，`validated` 表示仅读磁盘索引就能返回 304，`disk` 表示从持久缓存取图，`miss` 表示需要现场生成。内存命中也可返回 304。
 - 默认开启预生成和磁盘缓存（`AB_THUMBNAIL_PREBUILD=1`）。worker 在就绪后、扫描写入书目后和每 24 小时核对可见书目的当前封面。查找日志事件 `thumbnail_cache_reconciled`，`skipped` 表示超出指定的缓存配额，`failed` 包括封面不可读和解码失败。遇到 `thumbnail_cache_unavailable` 时核对 `cause`、`$AB_MEDIA_DIR/thumbnails` 的权限及可用空间。启动和每日核对会校验各档内容。API 发现损坏时按需回退，保持媒体卷只读。
 - 检查 `ab_scan_work_total` 的文件计数、探测次数和缓存命中数。任务的 `scan_counts.walked_entries` 包括非音频文件和子目录，`enumerated` 只统计音频，`books` 分别报告可用、待复查与无效的书目。出现 `SCAN_POOL_TIMEOUT`、`SCAN_LOCK_TIMEOUT` 或 `SCAN_STATEMENT_TIMEOUT` 时，分别排查连接占用、锁冲突和慢查询。重扫核对原文件属性。原文件绑定不变时保留播放校验标识，修复或变更后更新，旧请求的幂等回执保留当时的标识。
-- 部署升级和回退按[单机部署指南](../deploy/README.md#升级到-0074)执行。
+- 部署升级和回退按[单机部署指南](../deploy/README.md#升级到-0075)执行。
