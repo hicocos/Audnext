@@ -122,14 +122,14 @@ function useMembership() {
 
 function TelegramShortcut() {
   const { data } = useTelegramPairing();
-  if (data && !data.running) return null;
+  if (data && !data.running && !data.bound) return null;
   return (
     <Link
-      to={data?.bound ? "/reader/personal?tab=security" : telegramBindingPath}
+      to={data?.bound ? "/reader/personal?tab=security&section=telegram" : telegramBindingPath}
       className="glass-surface glass-interactive flex min-h-14 items-center gap-3 rounded-2xl px-5 py-3 font-semibold"
     >
       <Send size={18} className="text-[var(--accent)]" aria-hidden />
-      {data?.bound ? "管理 Telegram 绑定" : "绑定 Telegram"}
+      {data?.bound ? "Telegram 绑定与通知" : "绑定 Telegram"}
       <ChevronRight size={17} className="ml-auto text-[var(--ink-muted)]" aria-hidden />
     </Link>
   );

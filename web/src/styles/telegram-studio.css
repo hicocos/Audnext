@@ -1,4 +1,4 @@
-.tg-settings:not([data-tab="connection"]) {
+.tg-settings {
   max-width: 68rem;
 }
 .tg-studio {
@@ -243,6 +243,7 @@
 }
 .tg-bubble {
   white-space: pre-wrap;
+  overflow-wrap: anywhere;
   background: #fff;
   font-size: 0.875rem;
   line-height: 1.65;
@@ -336,11 +337,11 @@
   }
 }
 @container (width < 30rem) {
-  .tg-main-tabs,
+
   .tg-message-tabs {
     width: 100%;
   }
-  .tg-main-tabs button,
+
   .tg-message-tabs button {
     padding-inline: 0.3rem;
     font-size: 0.795rem;
@@ -387,22 +388,12 @@
     padding: 0.75rem;
   }
 }
-@container (width < 23rem) {
-  .tg-main-tabs .tabs-label {
-    display: none;
-  }
-  .tg-main-tabs .tabs-compact {
-    display: inline;
-  }
-}
 @container (width < 21rem) {
-  .tg-main-tabs button,
+
   .tg-presets button {
     font-size: 0.75rem;
   }
-  .tg-main-tabs button {
-    padding-inline: 0.125rem;
-  }
+
   .tg-save .glass-button {
     padding-inline: 0.45rem;
   }
@@ -498,15 +489,6 @@
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 0.875rem;
 }
-.tg-main-tabs {
-  width: 100%;
-}
-@container (width < 47rem) {
-  .tg-main-tabs .tabs-label { display: none; }
-  .tg-main-tabs .tabs-compact { display: inline; }
-  .tg-main-tabs button { padding-inline: 0.4rem; }
-}
 @container (width < 23rem) {
   .tg-number-pair { grid-template-columns: minmax(0, 1fr); }
-  .tg-main-tabs button { padding-inline: 0.125rem; }
 }

@@ -68,7 +68,7 @@ export function TelegramShare({ username, registration }: { username: string; re
           <p className="tg-small text-center">{url}</p>
           <p className="tg-small">
             {current === "bind"
-              ? "已有账号扫码获取绑定码，登录时填写。无需邀请码。"
+              ? "扫码获取绑定码。已登录可直接绑定，无需退出或填写邀请码。"
               : current === "register"
                 ? "扫码在私聊开始注册。邀请制站点仍需使用邀请码。"
                 : "扫码打开机器人私聊，点「开始」进入菜单。"}

@@ -11,6 +11,7 @@ import {
   ChevronDown,
   Dices,
   Gamepad2,
+  Globe2,
   Headphones,
   Link2,
   LockKeyhole,
@@ -30,10 +31,12 @@ import {
   GlassSelect,
   GlassSwitch,
   GlassTabs,
+  GlassTextarea,
 } from "@/components/glass";
 import {
   applyPreset,
   features,
+  savedLineText,
   menuPresets,
   reason,
   styleLabels,
@@ -46,6 +49,7 @@ import {
   type TelegramTemplate,
   type TelegramLink,
 } from "@/lib/telegramMenu";
+import { featureGroups, telegramPath } from "@/lib/telegramAdmin";
 import { renewalCost } from "@/lib/membership";
 
 const icons = {
@@ -62,92 +66,88 @@ const icons = {
   feedback: MessageSquare,
   help: BookOpenText,
   site: ArrowUpRight,
+  lines: Globe2,
 };
 type Props = {
   menu: TelegramMenu;
   context: TelegramContext;
-  change: (menu: TelegramMenu, view?: TelegramTemplate) => void;
+  change: (menu: TelegramMenu, view?: TelegramTemplate | "lines") => void;
 };
 
-export function TelegramButtons({ menu, context, change }: Props) {
-  const [open, expand] = useState<Feature>();
+function previewFor(id: Feature) {
+  if (id === "lines") return "lines";
+  return id === "bind" || id === "register" ? "welcome" : "greeting";
+}
+
+const layouts = [
+  { value: "home" as const, label: "首页按钮" },
+  { value: "more" as const, label: "分组按钮" },
+  { value: "links" as const, label: "外部链接" },
+];
+
+export function TelegramButtons({ menu, context, change, item }: Props & { item: string }) {
+  const focus = menu.buttons.find((b) => b.id === item)?.id;
+  const [open, expand] = useState<Feature | undefined>(focus);
+  const [layout, select] = useState<(typeof layouts)[number]["value"]>(item === "links" ? "links" : "home");
   const { buttons } = menu;
-  const setFeature = (id: Feature, values: Partial<TelegramButton>) =>
+  const setFeature = (id: Feature, values: Partial<Omit<TelegramAction, "id">>) =>
     change(
       {
         ...menu,
         buttons: buttons.map((b) => (b.id === id ? { ...b, ...values } : b)),
       },
-      id === "bind" || id === "register" ? "welcome" : "greeting",
+      previewFor(id),
     );
   const move = (id: Feature, other: Feature) => {
     const a = buttons.findIndex((b) => b.id === id);
     const b = buttons.findIndex((b) => b.id === other);
     const next = buttons.slice();
     [next[a], next[b]] = [next[b], next[a]];
-    change({ ...menu, buttons: next }, id === "bind" || id === "register" ? "welcome" : "greeting");
+    change({ ...menu, buttons: next }, previewFor(id));
   };
-  const guest = (b: TelegramAction) => b.id === "bind" || b.id === "register";
+  const sections = Object.entries(featureGroups).filter(([key, group]) => {
+    if (item === "layout") return false;
+    if (focus) return (group.ids as Feature[]).includes(focus);
+    return layout === "home"
+      ? key === "guest" || key === "home"
+      : layout === "more" && key !== "guest" && key !== "home";
+  });
   const pointsOff =
     buttons.some(
       (b) => b.enabled && ["checkin", "listening", "renew"].includes(b.id) && reason(b.id, context),
     ) && !context.site.maintenance;
   return (
     <>
-      <GlassCard className="space-y-3">
-        <div className="tg-line">
-          <h2 className="tg-subtitle">
-            <WandSparkles size={17} aria-hidden /> 快速搭配
-          </h2>
-          <GlassTabs
-            size="sm"
-            ariaLabel="按钮列数"
-            value={menu.columns === 2 ? "two" : "one"}
-            items={[
-              { label: "单列", value: "one" },
-              { label: "双列", value: "two" },
-            ]}
-            onChange={(v) => change({ ...menu, columns: v === "two" ? 2 : 1 })}
-          />
-        </div>
-        <div className="tg-presets">
-          {menuPresets.map((p) => {
-            const next = applyPreset(menu, p.ids);
-            return (
-              <button
-                type="button"
-                key={p.label}
-                aria-pressed={buttons.every((b, i) => b.enabled === next.buttons[i].enabled)}
-                onClick={() => change(next, "greeting")}
-              >
-                {p.label}
-              </button>
-            );
-          })}
-        </div>
-        <p className="tg-small">保留注册、绑定、公告和自定义内容</p>
-        {pointsOff && (
-          <div className="tg-soft tg-small">
-            未开放的积分功能会自动隐藏。
-            <Link target="_blank" className="tg-inline-link" to="/admin/points">
-              设置积分
-              <ArrowUpRight size={13} aria-hidden />
-            </Link>
-          </div>
-        )}
-      </GlassCard>
-      {[true, false].map((isGuest) => {
-        const group = buttons.filter((b) => guest(b) === isGuest);
+      {focus || item === "layout" ? (
+        <Link className="tg-inline-link text-sm" to={telegramPath("menu")}>
+          查看所有菜单按钮
+        </Link>
+      ) : (
+        <GlassTabs
+          ariaLabel="编辑菜单"
+          className="tg-editor-tabs"
+          value={layout}
+          items={layouts}
+          onChange={(next) => {
+            select(next);
+            expand(undefined);
+          }}
+        />
+      )}
+      {sections.map(([key, section]) => {
+        const isGuest = key === "guest";
+        const group = buttons.filter((b) => (section.ids as Feature[]).includes(b.id));
         return (
-          <GlassCard key={String(isGuest)} className="tg-features">
+          <GlassCard key={key} className="tg-features">
             <div className="tg-line">
-              <h2 className="tg-subtitle">{isGuest ? "注册与绑定" : "读者菜单"}</h2>
+              <h2 className="tg-subtitle">{section.title}</h2>
               <span className="tg-small">
-                {isGuest ? "未绑定时显示" : group.filter((b) => b.enabled).length + " 项已选"}
+                {isGuest ? "未绑定时显示" : key === "home" ? "已绑定读者可见" : "位于同名子菜单"}
               </span>
             </div>
             {group.map((b, i) => {
               const id = b.id;
+              if (focus && id !== focus) return null;
               const title = features[id];
               const Icon = icons[id];
               const issue = reason(id, context);
@@ -158,10 +158,11 @@ export function TelegramButtons({ menu, context, change }: Props) {
                     <button
                       type="button"
                       className="tg-feature-edit"
+                      aria-label={"编辑" + title}
                       aria-expanded={expanded}
                       onClick={() => {
                         expand(expanded ? undefined : id);
-                        if (!expanded) change(menu, isGuest ? "welcome" : "greeting");
+                        if (!expanded) change(menu, previewFor(id));
                       }}
                     >
                       <span className="tg-feature-symbol">
@@ -171,9 +172,12 @@ export function TelegramButtons({ menu, context, change }: Props) {
                         <span className="tg-feature-title">
                           <span className="sr-only">编辑</span>
                           {title}
-                          {b.label !== title && <span className="tg-custom-label">{b.label}</span>}
+                          {b.label !== title && !b.label.endsWith(title) && (
+                            <span className="tg-custom-label">{b.label}</span>
+                          )}
                           {b.enabled && issue && <GlassBadge tone="warning">{issue}</GlassBadge>}
                         </span>
+                        {id === "lines" && <span className="tg-small">点击后回复线路名称和网址</span>}
                         {id === "checkin" && context.checkin_challenge && (
                           <span className="tg-small">已开启人机验证，需在网页签到</span>
                         )}
@@ -189,38 +193,69 @@ export function TelegramButtons({ menu, context, change }: Props) {
                       <GlassSwitch
                         ariaLabel={title}
                         checked={b.enabled}
-                        onChange={(enabled) => setFeature(id, { enabled })}
+                        onChange={(enabled) => {
+                          if (id === "lines" && enabled) expand(id);
+                          setFeature(id, { enabled });
+                        }}
                       />
                     )}
                   </div>
                   {expanded && (
                     <div className="tg-feature-detail">
-                      <ButtonFields value={b} name={title} update={(v) => setFeature(id, v)} />
-                      <div className="tg-line">
-                        <span className="tg-small">
-                          菜单顺序 · {i + 1} / {group.length}
-                        </span>
-                        <div className="flex gap-1">
-                          <GlassButton
-                            size="sm"
-                            aria-label={"上移" + title}
-                            disabled={!i}
-                            onClick={() => move(id, group[i - 1].id)}
-                          >
-                            <ArrowUp size={14} />
-                            上移
-                          </GlassButton>
-                          <GlassButton
-                            size="sm"
-                            aria-label={"下移" + title}
-                            disabled={i === group.length - 1}
-                            onClick={() => move(id, group[i + 1].id)}
-                          >
-                            <ArrowDown size={14} />
-                            下移
-                          </GlassButton>
+                      {id === "lines" && (
+                        <GlassTextarea
+                          label="线路网址"
+                          hint="可在 HTTPS 网址上方写名称，也可只填网址。机器人会保留分组空行。"
+                          placeholder={
+                            "直连线路：\nhttps://books.example.org/\n\n备用线路：\nhttps://backup.example.org/"
+                          }
+                          rows={7}
+                          value={b.lineDraft ?? savedLineText(b)}
+                          autoCapitalize="none"
+                          autoCorrect="off"
+                          autoComplete="off"
+                          spellCheck={false}
+                          onChange={(e) =>
+                            setFeature(id, {
+                              lineDraft: e.target.value === savedLineText(b) ? undefined : e.target.value,
+                            })
+                          }
+                        />
+                      )}
+                      <details
+                        className="tg-disclosure"
+                        open={id !== "lines" && id !== "quiz" && id !== "renew"}
+                      >
+                        <summary>名称、颜色与位置</summary>
+                        <div className="space-y-3 pt-3">
+                          <ButtonFields value={b} name={title} update={(v) => setFeature(id, v)} />
+                          <div className="tg-line">
+                            <span className="tg-small">
+                              菜单顺序 · {i + 1} / {group.length}
+                            </span>
+                            <div className="flex gap-1">
+                              <GlassButton
+                                size="sm"
+                                aria-label={"上移" + title}
+                                disabled={!i}
+                                onClick={() => move(id, group[i - 1].id)}
+                              >
+                                <ArrowUp size={14} />
+                                上移
+                              </GlassButton>
+                              <GlassButton
+                                size="sm"
+                                aria-label={"下移" + title}
+                                disabled={i === group.length - 1}
+                                onClick={() => move(id, group[i + 1].id)}
+                              >
+                                <ArrowDown size={14} />
+                                下移
+                              </GlassButton>
+                            </div>
+                          </div>
                         </div>
-                      </div>
+                      </details>
                       {id === "renew" && <Plans menu={menu} context={context} change={change} />}
                       {id === "quiz" && (
                         <>
@@ -257,12 +292,12 @@ export function TelegramButtons({ menu, context, change }: Props) {
                         </>
                       )}
                       {id === "remind" && (
-                        <p className="tg-small">提醒时间和文案见「消息与提醒」</p>
+                        <Link className="tg-inline-link text-sm" to={telegramPath("messages", "reminder")}>
+                          设置提醒时间和文案
+                        </Link>
                       )}
                       {id === "register" && (
-                        <p className="tg-small">
-                          关闭将取消未完成的私聊注册，网页注册不受影响。
-                        </p>
+                        <p className="tg-small">关闭将取消未完成的私聊注册，网页注册不受影响。</p>
                       )}
                     </div>
                   )}
@@ -272,7 +307,56 @@ export function TelegramButtons({ menu, context, change }: Props) {
           </GlassCard>
         );
       })}
-      <CustomLinks menu={menu} context={context} change={change} />
+      {layout === "links" && !focus && <CustomLinks menu={menu} context={context} change={change} />}
+      {!focus && layout !== "links" && (
+        <>
+          {pointsOff && (
+            <p className="tg-small">
+              未开放的积分功能会自动隐藏。
+              <Link className="tg-inline-link" to="/admin/points">
+                设置积分
+                <ArrowUpRight size={13} />
+              </Link>
+            </p>
+          )}
+          <GlassCard>
+            <details className="tg-disclosure" open={item === "layout"}>
+              <summary>
+                <WandSparkles size={16} />
+                菜单布局和预设
+              </summary>
+              <div className="space-y-3 pt-3">
+                <GlassTabs
+                  size="sm"
+                  ariaLabel="按钮列数"
+                  value={menu.columns === 2 ? "two" : "one"}
+                  items={[
+                    { label: "单列", value: "one" },
+                    { label: "双列", value: "two" },
+                  ]}
+                  onChange={(v) => change({ ...menu, columns: v === "two" ? 2 : 1 })}
+                />
+                <div className="tg-presets">
+                  {menuPresets.map((preset) => {
+                    const next = applyPreset(menu, preset.ids);
+                    return (
+                      <button
+                        type="button"
+                        key={preset.label}
+                        aria-pressed={buttons.every((b, i) => b.enabled === next.buttons[i].enabled)}
+                        onClick={() => change(next, "greeting")}
+                      >
+                        {preset.label}
+                      </button>
+                    );
+                  })}
+                </div>
+                <p className="tg-small">预设仅调整按钮开关，保留注册、绑定、帮助、线路和外部链接。</p>
+              </div>
+            </details>
+          </GlassCard>
+        </>
+      )}
     </>
   );
 }
@@ -354,12 +438,7 @@ function Plans({ menu, context, change }: Props) {
       <GlassButton
         size="sm"
         disabled={plans.length >= 6}
-        onClick={() =>
-          edit(
-            plans.length,
-            [1, 7, 30, 90, 180, 365, 14].find((d) => !plans.includes(d))!,
-          )
-        }
+        onClick={() => edit(plans.length, [1, 7, 30, 90, 180, 365, 14].find((d) => !plans.includes(d))!)}
       >
         <Plus size={15} />
         添加方案
@@ -381,7 +460,7 @@ function CustomLinks({ menu, change }: Props) {
         <h2 className="tg-subtitle">自定义链接</h2>
         <span className="tg-small">{links.length} / 3</span>
       </div>
-      <p className="tg-small">仅限 HTTPS 链接，请勿包含密钥或个人信息。</p>
+      <p className="tg-small">读者点击后直接打开网页。需要回复网址时，请使用「线路」按钮。</p>
       {links.map((l, i) => {
         const title = "链接 " + (i + 1);
         return (

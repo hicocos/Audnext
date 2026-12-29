@@ -4,6 +4,7 @@ import { GlassTabs } from "@/components/glass";
 import type { TelegramSettings } from "@/lib/telegram";
 import {
   previewText,
+  lineReply,
   visibleButtons,
   type TelegramMenu,
   type TelegramTemplate,
@@ -26,12 +27,12 @@ const examples = {
   library: "📚 我的书库\n\n名著有声书 · 87 本\n历史故事 · 32 本",
   tickets: "📮 我的工单\n\n选择工单查看详情和管理员回复。",
   points: "💎 我的积分\n\n可用余额   320 分\n累计获得   620 分\n连续签到   7 天",
-  news: "站点通知 · 未订阅\n\n订阅后可接收管理员发送的站点公告，随时可以退订。",
+  news: "站点通知 · 已订阅\n\n可在下方退订，或发送「退订通知」。到期提醒和工单回复不受影响。",
   reset: "🔑 重置登录密码\n\n重置链接仅供本人使用。密码修改后所有设备都要重新登录。",
   voucher: "🎟️ 使用续期码\n\n请发送管理员发放的续期码。预览后需要再次确认，邀请码无法续期。",
   board: "🏆 匿名积分榜\n\n1. 读者 3D87F2   715 分\n2. 读者 5BC26E   540 分",
 };
-type Screen =
+export type Screen =
   | TelegramTemplate
   | Exclude<Feature, "help">
   | "link"
@@ -52,13 +53,15 @@ export function TelegramPreview({
   menu,
   view,
   setView,
+  initial,
 }: {
+  initial?: Screen;
   config: TelegramSettings;
   menu: TelegramMenu;
   view: TelegramTemplate;
   setView: (value: TelegramTemplate) => void;
 }) {
-  const [page, go] = useState<Screen>();
+  const [page, go] = useState<Screen | undefined>(initial);
   const [quiz, setQuiz] = useState({ round: 0, score: 0, result: "" });
   const { context } = config;
   const { points, site } = context;
@@ -142,8 +145,8 @@ export function TelegramPreview({
     case "rewards":
     case "settings":
     case "support":
-      text = groups[screen].label;
       buttons = sectionButtons(screen);
+      text = groups[screen].label + (buttons.length ? "" : "\n\n没有可用功能，读者首页将隐藏此分组。");
       columns = menu.columns;
       break;
     case "request":
@@ -176,7 +179,7 @@ export function TelegramPreview({
       text = examples[screen];
       if (screen === "reset") buttons = [open("link", "生成一次性链接")];
       if (screen === "board") buttons = [open("link", "自愿加入排行榜")];
-      if (screen === "news") buttons = [open("link", "订阅站点通知")];
+      if (screen === "news") buttons = [open("link", "退订通知")];
       if (screen === "tickets") buttons = [open("link", "1 · 已受理 · 史记")];
       break;
     case "help":
@@ -286,7 +289,7 @@ export function TelegramPreview({
     }
     case "remind":
       text =
-        "到期提醒 · 未订阅\n\n会员到期前 " +
+        "到期提醒 · 已订阅单次提醒\n\n会员到期前 " +
         menu.lead_days +
         " 天内，北京时间 " +
         clock(menu.hour) +
@@ -297,8 +300,15 @@ export function TelegramPreview({
         text +=
           "\n可选多次提醒 · " +
           s.reminder_days.map((day) => (day ? "提前 " + day + " 天" : "到期后")).join("、");
-      buttons = [open("reminder", "查看提醒示例")];
+      buttons = [open("reminder", "查看提醒示例"), open("link", "退订提醒")];
       break;
+    case "lines": {
+      const button = menu.buttons.find((b) => b.id === "lines");
+      text = button?.enabled
+        ? lineReply(button).text || "请先填写线路网址。"
+        : "线路按钮已关闭，启用后读者可以点击查看网址。";
+      break;
+    }
     case "site":
     case "feedback":
       text = screen === "site" ? "读者将在浏览器打开站点。" : "读者将进入个人中心的「消息与反馈」。";

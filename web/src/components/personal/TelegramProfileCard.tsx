@@ -75,7 +75,7 @@ export function TelegramProfileCard() {
       <div className="flex flex-wrap items-center justify-between gap-2">
         <h2 className="inline-flex items-center gap-2 font-semibold">
           <Send size={17} aria-hidden />
-          Telegram 绑定
+          Telegram 绑定与通知
         </h2>
         {bot && (
           <a
@@ -140,7 +140,7 @@ export function TelegramProfileCard() {
               disabled={saving || loading}
               description={
                 data.announcements_available
-                  ? "退订后仍可收到工单回复"
+                  ? "默认接收站点公告。关闭后仍可收到工单回复。"
                   : "站点通知已暂停，仍可退订。"
               }
               onChange={(announcements) =>

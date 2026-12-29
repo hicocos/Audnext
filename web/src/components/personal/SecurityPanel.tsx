@@ -1,3 +1,4 @@
+import { useSearchParams } from "react-router";
 import { eventLabels } from "@/lib/audit";
 import { useEffect, useRef, useState } from "react";
 import { KeyRound, ShieldCheck, Smartphone, Trash2, Monitor, ChevronRight } from "lucide-react";
@@ -23,10 +24,14 @@ import { LoadError } from "@/components/ReaderState";
 
 export function SecurityPanel() {
   const { profile } = useApp();
+  const [params] = useSearchParams();
+  const telegramFirst = params.get("section") === "telegram";
+  const telegram = profile && !profile.administrator && <TelegramProfileCard />;
   const [password, setPassword] = useState(false);
   const [revision, setRevision] = useState(0);
   return (
     <>
+      {telegramFirst && telegram}
       <Devices changed={() => setRevision((n) => n + 1)} />
       <GlassCard padding="none">
         <button
@@ -39,7 +44,7 @@ export function SecurityPanel() {
           <ChevronRight size={17} className="ml-auto text-[var(--ink-muted)]" />
         </button>
       </GlassCard>
-      {profile && !profile.administrator && <TelegramProfileCard />}
+      {!telegramFirst && telegram}
       <Events revision={revision} />
       {password && <ChangePassword close={() => setPassword(false)} />}
     </>

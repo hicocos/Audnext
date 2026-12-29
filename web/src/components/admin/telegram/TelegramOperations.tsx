@@ -82,12 +82,22 @@ const tabs = [
 ];
 type Dialog = { kind: "confirm"; preview: Preview } | { kind: "retry"; item: Failure };
 
-export function TelegramOperations({ config, dirty }: { config: TelegramSettings; dirty: boolean }) {
+export function TelegramOperations({
+  config,
+  dirty,
+  item,
+}: {
+  config: TelegramSettings;
+  dirty: boolean;
+  item: string;
+}) {
   const { accountRequest } = useApp();
   const pairing = useTelegramPairing();
   const { notify } = useToast();
   const { data, error, loading, reload } = useAccountData<Operations>(endpoint);
-  const [view, show] = useState<(typeof tabs)[number]["value"]>("tickets");
+  const [view, show] = useState<(typeof tabs)[number]["value"]>(
+    tabs.find((t) => t.value === item)?.value ?? "tickets",
+  );
   const [audience, target] = useState<Audience>("active");
   const [body, write] = useState("");
   const [dialog, open] = useState<Dialog>();
@@ -138,7 +148,10 @@ export function TelegramOperations({ config, dirty }: { config: TelegramSettings
   const notice = (tip: string) => (
     <p className="tg-note">
       {tip}{" "}
-      <Link className="tg-link" to="/admin/telegram?tab=services">
+      <Link
+        className="tg-link"
+        to={"/admin/telegram?tab=services&item=" + (view === "tickets" ? "support" : "settings")}
+      >
         前往读者服务 <ArrowUpRight size={14} />
       </Link>
     </p>
@@ -186,9 +199,7 @@ export function TelegramOperations({ config, dirty }: { config: TelegramSettings
                 已授权管理员 <strong>{data.operators}</strong>
               </div>
             </div>
-            <p className="tg-note">
-              授权后通过私聊接收新工单，发送 /admin 查看队列。
-            </p>
+            <p className="tg-note">授权后通过私聊接收新工单，发送 /admin 查看队列。</p>
           </GlassCard>
           <GlassCard className="space-y-4">
             <h2 className="tg-subtitle">
@@ -251,7 +262,7 @@ export function TelegramOperations({ config, dirty }: { config: TelegramSettings
                 </div>
               </>
             ) : (
-              notice("请先启动机器人并开放站点通知订阅。")
+              notice("请先启动机器人，并在「账号与通知」中开启发送站点通知。")
             )}
           </GlassCard>
           <GlassCard className="space-y-3">
@@ -356,9 +367,7 @@ export function TelegramOperations({ config, dirty }: { config: TelegramSettings
       >
         <div className="space-y-3">
           {dialog?.kind === "retry" && (
-            <p className="text-sm">
-              重发{kinds[dialog.item.kind]}消息？如已送达，收件人会重复收到。
-            </p>
+            <p className="text-sm">重发{kinds[dialog.item.kind]}消息？如已送达，收件人会重复收到。</p>
           )}
           {dialog?.kind === "confirm" && (
             <>
